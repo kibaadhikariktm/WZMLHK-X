@@ -113,6 +113,8 @@ if UPSTREAM_REPO:
     else:
         log_error("Something went Wrong ! Recheck your details or Ask Support !")
     log_info(f"UPSTREAM_REPO: {UPSTREAM_REPO} | UPSTREAM_BRANCH: {UPSTREAM_BRANCH}")
+else:
+    log_info("UPSTREAM_REPO is empty. Skipping Git fetch/update.")    
 
 
 UPDATE_PKGS = config_file.get("UPDATE_PKGS", True)
@@ -123,3 +125,5 @@ if isinstance(UPDATE_PKGS, str):
 if UPDATE_PKGS:
     scall("uv pip install -U -r requirements.txt", shell=True)
     log_info("Successfully Updated all the Packages !")
+else:
+    log_info("UPDATE_PKGS is False. Skipping package updates.")

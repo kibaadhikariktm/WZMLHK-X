@@ -7,6 +7,7 @@ from functools import lru_cache
 from pathlib import Path
 from urllib.parse import urljoin, quote
 from datetime import datetime, timedelta
+from time import monotonic
 from pyrogram import Client
 from pyrogram.enums import ParseMode
 from pyrogram.types import (
@@ -29,6 +30,8 @@ SUDO_USERS = getattr(Config, "SUDO_USERS", "")
 
 # Store search results temporarily
 search_cache = {}
+SEARCH_CACHE_MAX_ENTRIES = 8
+SEARCH_CACHE_TTL = 15 * 60
 
 # Store last 10 searches per user
 search_history = {}
@@ -44,6 +47,35 @@ global_file_index = []
 global_index_timestamp = None
 INDEX_TTL = 600  # Refresh every 10 minutes
 _index_lock = Lock()
+
+
+def _prune_search_cache(now=None):
+    now = monotonic() if now is None else now
+    expired = [
+        key
+        for key, value in search_cache.items()
+        if now - value.get("_cached_at", now) >= SEARCH_CACHE_TTL
+    ]
+    for key in expired:
+        search_cache.pop(key, None)
+    while len(search_cache) > SEARCH_CACHE_MAX_ENTRIES:
+        search_cache.pop(next(iter(search_cache)))
+
+
+def _cache_search_results(key, value):
+    value["_cached_at"] = monotonic()
+    search_cache.pop(key, None)
+    search_cache[key] = value
+    _prune_search_cache()
+
+
+def _get_cached_search(key):
+    _prune_search_cache()
+    value = search_cache.pop(key, None)
+    if value is not None:
+        value["_cached_at"] = monotonic()
+        search_cache[key] = value
+    return value
 
 
 # ---------------- Helper Functions ---------------- #
@@ -593,13 +625,13 @@ async def run_rclone_search(
 
     # Store results in cache with unique key including filters
     cache_key = uuid.uuid4().hex[:8]  # short, safe (8 bytes)
-    search_cache[cache_key] = {
+    _cache_search_results(cache_key, {
         "files": matched_files,
         "query": query or "all files",
         "filters": filters_applied,
         "cmd_msg_id": command_message_id,
         "chat_id": chat_id,
-    }
+    })
 
     # Create first page
     reply, total_pages = create_result_text(
@@ -717,11 +749,11 @@ async def latest_uploads(client: Client, message: Message):
 
     # Cache key for this user
     cache_key = f"latest:{user_id}"
-    search_cache[cache_key] = {
+    _cache_search_results(cache_key, {
         "files": file_list,
         "query": "Latest Uploads",
         "filters": [],
-    }
+    })
 
     # Create first page
     reply, total_pages = create_result_text(file_list, 0, "Latest Uploads", [])
@@ -852,6 +884,12 @@ async def rcldelete_command(client: Client, message: Message):
 
 # CALLBACK HANDLER UPDATE
 async def confirm_delete_callback(client: Client, callback_query: CallbackQuery):
+    if callback_query.from_user.id not in SUDO_USERS_SET:
+        await callback_query.answer(
+            "Only sudo users can confirm deletion.", show_alert=True
+        )
+        return
+
     try:
         # Show "Deleting..." in chat message
         await callback_query.message.edit_text(
@@ -870,12 +908,6 @@ async def confirm_delete_callback(client: Client, callback_query: CallbackQuery)
     matches = data["matches"]
     chat_id = data["chat_id"]
     msg_id = data["msg_id"]
-
-    user_id = callback_query.from_user.id
-
-    # Only sudo users can confirm deletion
-    if user_id not in SUDO_USERS_SET:
-        return
 
     # Delete original command message
     try:
@@ -988,8 +1020,7 @@ async def handle_pagination(client: Client, callback_query: CallbackQuery):
             pass
 
         # Delete original /list command message
-        if cache_key and cache_key in search_cache:
-            data = search_cache.get(cache_key)
+        if cache_key and (data := _get_cached_search(cache_key)):
             try:
                 await client.delete_messages(
                     chat_id=data["chat_id"], message_ids=data["cmd_msg_id"]
@@ -1012,12 +1043,11 @@ async def handle_pagination(client: Client, callback_query: CallbackQuery):
     cache_key = data[3]  # Full cache key with filters
 
     # Get cached results
-    if cache_key not in search_cache:
+    cache_data = _get_cached_search(cache_key)
+    if cache_data is None:
         return await callback_query.answer(
             "❌ Search expired. Please search again.", show_alert=True
         )
-
-    cache_data = search_cache[cache_key]
 
     # Create page text and buttons
     reply, total_pages = create_result_text(

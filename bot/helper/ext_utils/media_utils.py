@@ -1,5 +1,6 @@
 import re
 from contextlib import suppress
+from aiofiles import open as aiopen
 from PIL import Image
 from hashlib import md5
 from aiofiles.os import remove, path as aiopath, makedirs
@@ -68,6 +69,7 @@ async def download_image_thumb(url):
         "video/",
         "audio/",
     )
+    tmp_path = None
     try:
         async with AsyncClient(
             verify=False, follow_redirects=True, timeout=30
@@ -85,29 +87,29 @@ async def download_image_thumb(url):
             except Exception:
                 pass  # HEAD failed, will check during GET
 
-            # Download the image
-            resp = await client.get(url)
-            if resp.status_code != 200:
-                LOGGER.error(f"Failed to download thumb URL: HTTP {resp.status_code}")
-                return ""
-
-            # Only reject known non-image types; unknown types are allowed
-            # PIL will validate the actual image data below
-            content_type = resp.headers.get("content-type", "")
-            if content_type and any(
-                content_type.startswith(t) for t in NON_IMAGE_TYPES
-            ):
-                LOGGER.error(f"Thumb URL is not an image: {content_type}")
-                return ""
-
-            data = resp.content
-
-            # Save and convert to JPEG
+            # Stream the image to disk so its full body is not held in RAM.
             path = f"{DOWNLOAD_DIR}thumbnails"
             await makedirs(path, exist_ok=True)
-            tmp_path = ospath.join(path, f"{time()}_tmp")
-            with open(tmp_path, "wb") as f:
-                f.write(data)
+            async with client.stream("GET", url) as resp:
+                if resp.status_code != 200:
+                    LOGGER.error(
+                        f"Failed to download thumb URL: HTTP {resp.status_code}"
+                    )
+                    return ""
+
+                # PIL validates image data when it is converted below.
+                content_type = resp.headers.get("content-type", "")
+                if content_type and any(
+                    content_type.startswith(t) for t in NON_IMAGE_TYPES
+                ):
+                    LOGGER.error(f"Thumb URL is not an image: {content_type}")
+                    return ""
+
+                tmp_path = ospath.join(path, f"{time()}_tmp")
+                async with aiopen(tmp_path, "wb") as f:
+                    async for chunk in resp.aiter_bytes(chunk_size=64 * 1024):
+                        await f.write(chunk)
+
             output = ospath.join(path, f"{time()}.jpg")
 
             def _process_thumb(src, dst):
@@ -126,6 +128,9 @@ async def download_image_thumb(url):
             return output
     except Exception as e:
         LOGGER.error(f"Error downloading thumb from URL: {e}")
+        if tmp_path:
+            with suppress(Exception):
+                await remove(tmp_path)
         return ""
 
 

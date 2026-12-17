@@ -1,6 +1,5 @@
 from os import getcwd, path as ospath
-from re import search
-from shlex import split
+from urllib.parse import unquote, urlsplit
 
 from aiofiles import open as aiopen
 from aiofiles.os import mkdir, path as aiopath, remove as aioremove
@@ -16,42 +15,59 @@ from ..helper.telegram_helper.message_utils import send_message, edit_message
 
 async def gen_mediainfo(message, link=None, media=None, mmsg=None):
     temp_send = await send_message(message, "<i>Generating MediaInfo...</i>")
+    des_path = None
     try:
         path = "mediainfo/"
         if not await aiopath.isdir(path):
             await mkdir(path)
         file_size = 0
         if link:
-            filename = search(".+/(.+)", link).group(1)
+            filename = ospath.basename(unquote(urlsplit(link).path))
+            if filename in {"", ".", ".."}:
+                filename = "media_download"
             des_path = ospath.join(path, filename)
             headers = {
                 "user-agent": "Mozilla/5.0 (Linux; Android 12; 2201116PI) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/107.0.0.0 Mobile Safari/537.36"
             }
             async with ClientSession() as session:
                 async with session.get(link, headers=headers) as response:
+                    response.raise_for_status()
                     file_size = int(response.headers.get("Content-Length", 0))
+                    downloaded_size = 0
                     async with aiopen(des_path, "wb") as f:
-                        async for chunk in response.content.iter_chunked(10000000):
+                        async for chunk in response.content.iter_chunked(1024 * 1024):
                             await f.write(chunk)
-                            break
+                            downloaded_size += len(chunk)
+                    if not file_size:
+                        file_size = downloaded_size
         elif media:
-            des_path = ospath.join(path, media.file_name)
+            filename = ospath.basename(media.file_name or "media_download")
+            if filename in {"", ".", ".."}:
+                filename = "media_download"
+            des_path = ospath.join(path, filename)
             file_size = media.file_size
             if file_size <= 50000000:
                 await mmsg.download(ospath.join(getcwd(), des_path))
             else:
-                async for chunk in TgClient.bot.stream_media(media, limit=5):
-                    async with aiopen(des_path, "ab") as f:
+                async with aiopen(des_path, "wb") as f:
+                    async for chunk in TgClient.bot.stream_media(media):
                         await f.write(chunk)
-        stdout, _, _ = await cmd_exec(split(f'mediainfo "{des_path}"'))
+        else:
+            raise ValueError("No media or download link was provided")
+        stdout, _, _ = await cmd_exec(["mediainfo", des_path])
         tc = f"<h4>📌 {ospath.basename(des_path)}</h4><br><br>"
         if len(stdout) != 0:
             tc += parseinfo(stdout, file_size)
     except Exception as e:
         LOGGER.error(e)
         await edit_message(temp_send, f"MediaInfo Stopped due to {str(e)}")
+        return
     finally:
-        await aioremove(des_path)
+        if des_path:
+            try:
+                await aioremove(des_path)
+            except FileNotFoundError:
+                pass
     link_id = (await telegraph.create_page(title="MediaInfo X", content=tc))["path"]
     await temp_send.edit(
         f"<b>MediaInfo:</b>\n\n➲ <b>Link :</b> https://graph.org/{link_id}",

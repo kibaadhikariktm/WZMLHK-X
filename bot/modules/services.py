@@ -63,7 +63,7 @@ async def start(_, message):
                 )
             filename = str(filename)[:512]
             await target.reply_text(
-                f"<b>{escape(filename)}</b>,
+                f"<b>{escape(filename)}</b>",
                 quote=True,
                 parse_mode=ParseMode.HTML,
             )

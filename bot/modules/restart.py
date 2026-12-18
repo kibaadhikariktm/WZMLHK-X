@@ -14,7 +14,7 @@ from ..core.config_manager import Config, BinConfig
 from ..core.jdownloader_booter import jdownloader
 from ..core.tg_client import TgClient
 from ..core.torrent_manager import TorrentManager
-from ..helper.ext_utils.bot_utils import new_task
+from ..helper.ext_utils.bot_utils import cmd_exec, new_task
 from ..helper.ext_utils.db_handler import database
 from ..helper.ext_utils.files_utils import clean_all
 from ..helper.listeners.mega_listener import mega_cleanup
@@ -79,6 +79,17 @@ async def restart_notification():
 
     now = datetime.now(timezone("Asia/Kolkata"))
 
+    commit_hash = "N/A"
+    if await aiopath.exists(".git"):
+        try:
+            commit, _, code = await cmd_exec(
+                ["git", "rev-parse", "--short=7", "HEAD"]
+            )
+            if code == 0 and commit:
+                commit_hash = commit
+        except OSError:
+            pass
+
     if (
         Config.INCOMPLETE_TASK_NOTIFIER or Config.INCOMPLETE_TASK_RESUME
     ) and Config.DATABASE_URL:
@@ -89,7 +100,7 @@ async def restart_notification():
 ┟ <b>Date:</b> {now.strftime("%d/%m/%y")}
 ┠ <b>Time:</b> {now.strftime("%I:%M:%S %p")}
 ┠ <b>TimeZone:</b> Asia/Kolkata
-┖ <b>Version:</b> {get_version()}"""
+┖ <b>Version:</b> {get_version()} (<code>{commit_hash}</code>)"""
                 for tag, links in data.items():
                     msg += f"\n\n{tag}: "
                     for index, link in enumerate(links, start=1):
@@ -136,7 +147,7 @@ async def restart_notification():
 ┟ <b>Date:</b> {now.strftime("%d/%m/%y")}
 ┠ <b>Time:</b> {now.strftime("%I:%M:%S %p")}
 ┠ <b>TimeZone:</b> Asia/Kolkata
-┖ <b>Version:</b> {get_version()}""",
+┖ <b>Version:</b> {get_version()} (<code>{commit_hash}</code>)""",
             )
         except Exception as e:
             LOGGER.error(e)

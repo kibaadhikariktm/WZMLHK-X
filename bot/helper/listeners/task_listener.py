@@ -29,7 +29,7 @@ from ...core.tg_client import TgClient
 from ...core.config_manager import Config
 from ...core.torrent_manager import TorrentManager
 from ..ext_utils.bot_utils import sync_to_async
-from ..ext_utils.links_utils import encode_slink
+from ..ext_utils.links_utils import encode_slink, pm_file_token
 from ..ext_utils.db_handler import database
 from ..ext_utils.files_utils import (
     clean_download,
@@ -548,78 +548,118 @@ class TaskListener(TaskConfig):
             if has_custom:
                 files = getattr(self, "custom_msgs_dict", {}) or {}
 
-            if not has_custom and (self.bot_pm or self.private_output):
-                if self.is_super_chat:
+            if getattr(self, "dual_dump_pm", False) and not has_custom and not self.private_output:
+                async def send_file_list(destination, entries, header, buttons=None):
+                    text = header
+                    for entry in entries:
+                        if text != header and len((text + entry).encode()) > 4000:
+                            await send_message(destination, text, buttons)
+                            await sleep(1)
+                            text = header
+                        text += entry
+                    await send_message(destination, text, buttons)
+
+                if self.message.chat.id != self.user_id:
                     pm_button = ButtonMaker()
-                    pm_button.url_button(
-                        "📥 View in Bot PM", f"https://t.me/{TgClient.BNAME}"
-                    )
-                    await send_message(self.message, msg, pm_button.build_menu(1))
+                    pm_button.url_button("📥 View in Bot PM", f"https://t.me/{TgClient.BNAME}")
+                    dump_entries = []
+                    for index, (file_link, name) in enumerate(files.items(), 1):
+                        entry = f"{index}. <a href='{escape(str(file_link), quote=True)}'>{escape(str(name))}</a>\n"
+                        if Config.MEDIA_STORE and "/c/" in file_link:
+                            parts = file_link.split("/c/", 1)[1].split("?", 1)[0].split("/")
+                            if parts[0].isdigit() and parts[-1].isdigit():
+                                token = encode_slink("file-100" + parts[0] + "&&" + parts[-1])
+                                flink = f"https://t.me/{TgClient.BNAME}?start={token}"
+                                entry += f"┖ <b>Get Media</b> → <a href='{flink}'>Store Link</a> | <a href='https://t.me/share/url?url={flink}'>Share Link</a>\n"
+                        dump_entries.append(entry)
+                    await send_file_list(self.message, dump_entries, msg + "〶 <b><u>Files List :</u></b>\n", pm_button.build_menu(1))
 
-            log_chat = (
-                self.user_id
-                if (self.bot_pm or self.private_output)
-                else self.message
-            )
-
-            async def send_summary(text):
-                if not has_custom:
-                    return await send_message(log_chat, text)
-                # Use the same topic-aware send method as TelegramUploader.
-                while True:
-                    try:
-                        return await TgClient.bot.send_message(
-                            chat_id=custom_chat,
-                            text=text,
-                            message_thread_id=custom_thread,
-                            disable_web_page_preview=True,
-                            disable_notification=True,
-                        )
-                    except FloodWait as f:
-                        LOGGER.warning(str(f))
-                        await sleep(f.value * 1.2)
-                    except Exception as e:
-                        LOGGER.error(f"Failed to send custom completion summary: {e}")
-                        return None
-
-            if not files:
-                if has_custom:
-                    await send_summary(msg)
-                elif not self.is_super_chat:
-                    await send_message(self.message, msg)
+                pm_entries = []
+                for index, (file_id, name) in enumerate(self.pm_msgs_dict.items(), 1):
+                    token = pm_file_token(self.user_id, file_id, Config.BOT_TOKEN)
+                    url = f"https://t.me/{TgClient.BNAME}?start={token}"
+                    pm_entries.append(f"{index}. <a href='{url}'>{escape(str(name))}</a>\n")
+                pm_header = msg
+                if self.pm_copy_failures:
+                    pm_header += f"<b>Failed PM copies:</b> {self.pm_copy_failures}\n\n"
+                if pm_entries:
+                    pm_header += "〶 <b><u>Files List :</u></b>\n<i>Tap a filename, then the reply preview to open the file.</i>\n"
+                else:
+                    pm_header += "No files were delivered to Bot PM.\n"
+                await send_file_list(self.user_id, pm_entries, pm_header)
             else:
-                msg += "〶 <b><u>Files List :</u></b>\n"
-                fmsg = ""
-                for index, (link, name) in enumerate(files.items(), start=1):
-                    clean_link = str(link).split("?", 1)[0].split("#", 1)[0]
-                    parts = clean_link.rstrip("/").split("/")
-                    chat_id = parts[-2] if len(parts) >= 2 else ""
-                    msg_id = parts[-1] if parts else ""
-                    if has_custom and "/c/" in clean_link:
-                        # Private supergroup links can include a topic segment.
-                        chat_id = clean_link.split("/c/", 1)[1].split("/", 1)[0]
-                    entry = f"{index}. <a href='{escape(str(link), quote=True)}'>{escape(str(name))}</a>"
-                    if Config.MEDIA_STORE and (
-                        self.is_super_chat or Config.LEECH_DUMP_CHAT
-                    ):
-                        if chat_id.isdigit():
-                            chat_id = f"-100{chat_id}"
-                        # The existing Media Store token expects a resolvable
-                        # numeric chat ID and numeric Telegram message ID.
-                        if chat_id.lstrip("-").isdigit() and msg_id.isdigit():
-                            flink = f"https://t.me/{TgClient.BNAME}?start={encode_slink('file' + chat_id + '&&' + msg_id)}"
-                            entry += f"\n┖ <b>Get Media</b> → <a href='{flink}'>Store Link</a> | <a href='https://t.me/share/url?url={flink}'>Share Link</a>"
+                if not has_custom and (self.bot_pm or self.private_output):
+                    if self.is_super_chat:
+                        pm_button = ButtonMaker()
+                        pm_button.url_button(
+                            "📥 View in Bot PM", f"https://t.me/{TgClient.BNAME}"
+                        )
+                        await send_message(self.message, msg, pm_button.build_menu(1))
 
-                    entry += "\n"
+                log_chat = (
+                    self.user_id
+                    if (self.bot_pm or self.private_output)
+                    else self.message
+                )
 
-                    if fmsg and len((msg + fmsg + entry).encode()) > 4000:
+                async def send_summary(text):
+                    if not has_custom:
+                        return await send_message(log_chat, text)
+                    # Use the same topic-aware send method as TelegramUploader.
+                    while True:
+                        try:
+                            return await TgClient.bot.send_message(
+                                chat_id=custom_chat,
+                                text=text,
+                                message_thread_id=custom_thread,
+                                disable_web_page_preview=True,
+                                disable_notification=True,
+                            )
+                        except FloodWait as f:
+                            LOGGER.warning(str(f))
+                            await sleep(f.value * 1.2)
+                        except Exception as e:
+                            LOGGER.error(f"Failed to send custom completion summary: {e}")
+                            return None
+
+                if not files:
+                    if has_custom:
+                        await send_summary(msg)
+                    elif not self.is_super_chat:
+                        await send_message(self.message, msg)
+                else:
+                    msg += "〶 <b><u>Files List :</u></b>\n"
+                    fmsg = ""
+                    for index, (link, name) in enumerate(files.items(), start=1):
+                        clean_link = str(link).split("?", 1)[0].split("#", 1)[0]
+                        parts = clean_link.rstrip("/").split("/")
+                        chat_id = parts[-2] if len(parts) >= 2 else ""
+                        msg_id = parts[-1] if parts else ""
+                        if has_custom and "/c/" in clean_link:
+                            # Private supergroup links can include a topic segment.
+                            chat_id = clean_link.split("/c/", 1)[1].split("/", 1)[0]
+                        entry = f"{index}. <a href='{escape(str(link), quote=True)}'>{escape(str(name))}</a>"
+                        if Config.MEDIA_STORE and (
+                            self.is_super_chat or Config.LEECH_DUMP_CHAT
+                        ):
+                            if chat_id.isdigit():
+                                chat_id = f"-100{chat_id}"
+                            # The existing Media Store token expects a resolvable
+                            # numeric chat ID and numeric Telegram message ID.
+                            if chat_id.lstrip("-").isdigit() and msg_id.isdigit():
+                                flink = f"https://t.me/{TgClient.BNAME}?start={encode_slink('file' + chat_id + '&&' + msg_id)}"
+                                entry += f"\n┖ <b>Get Media</b> → <a href='{flink}'>Store Link</a> | <a href='https://t.me/share/url?url={flink}'>Share Link</a>"
+
+                        entry += "\n"
+
+                        if fmsg and len((msg + fmsg + entry).encode()) > 4000:
+                            await send_summary(msg + fmsg)
+                            await sleep(1)
+                            fmsg = ""
+
+                        fmsg += entry
+                    if fmsg != "":
                         await send_summary(msg + fmsg)
-                        await sleep(1)
-                        fmsg = ""
-
-                    fmsg += entry
-                if fmsg != "":
-                    await send_summary(msg + fmsg)
         else:
             msg += f"\n│\n┟ <b>Type</b> → {mime_type}"
             if mime_type == "Folder":

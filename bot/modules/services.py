@@ -1,5 +1,5 @@
 from html import escape
-from pyrogram.enums import ButtonStyle
+from pyrogram.enums import ButtonStyle, ParseMode
 from time import monotonic, time
 from uuid import uuid4
 from re import match
@@ -12,7 +12,7 @@ from .. import LOGGER, user_data
 from ..core.config_manager import Config
 from ..core.tg_client import TgClient
 from ..helper.ext_utils.bot_utils import new_task, update_user_ldata
-from ..helper.ext_utils.links_utils import decode_slink
+from ..helper.ext_utils.links_utils import decode_slink, pm_file_message_id
 from ..helper.ext_utils.status_utils import get_readable_time
 from ..helper.ext_utils.db_handler import database
 from ..helper.languages import Language
@@ -38,6 +38,42 @@ async def start(_, message):
     )
     buttons.url_button(lang.START_BUTTON2, "https://t.me/WZML_X")
     reply_markup = buttons.build_menu(2)
+
+    if len(message.command) > 1 and message.command[1].startswith("pmf_"):
+        # Never resolve a private file from another user's chat.
+        if message.chat.type.name != "PRIVATE" or message.chat.id != userid:
+            return await send_message(message, "Open this link in your private bot chat.")
+        try:
+            file_id = pm_file_message_id(message.command[1], userid, Config.BOT_TOKEN)
+            if file_id is None:
+                return await send_message(message, "This private file link is invalid or is not yours.")
+
+            target = await TgClient.bot.get_messages(userid, file_id)
+            if not target or target.empty or not (
+                target.document or target.video or target.audio or target.photo
+            ):
+                return await send_message(message, "This file is no longer available in your private chat.")
+
+            media = target.document or target.video or target.audio or target.photo
+            filename = getattr(media, "file_name", None)
+            if not filename:
+                filename = next(
+                    (line.strip() for line in (target.caption or "").splitlines() if line.strip()),
+                    "Photo" if target.photo else "File",
+                )
+            filename = str(filename)[:512]
+            await target.reply_text(
+                f"<b>{escape(filename)}</b>,
+                quote=True,
+                parse_mode=ParseMode.HTML,
+            )
+        except Exception as e:
+            LOGGER.warning("Private file navigation failed: %s", e)
+            return await send_message(message, "Unable to open this file. It may have been deleted. Please try again later.")
+        finally:
+            # Remove only the command; keep the bot's quoted reply.
+            await delete_message(message)
+        return
 
     if len(message.command) > 1 and message.command[1] == "wzmlx":
         await delete_message(message)

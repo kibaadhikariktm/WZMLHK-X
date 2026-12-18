@@ -72,6 +72,9 @@ class TelegramUploader:
         self._total_files = 0
         self._thumb = self._listener.thumb or f"thumbnails/{listener.user_id}.jpg"
         self._msgs_dict = {}
+        self._pm_msgs_dict = {}
+        self._pm_copy_failures = 0
+        self._dual_dump_pm = False
         self._custom_msgs_dict = {}
         self._custom_log_msg = None
         self._custom_chat_id = None
@@ -473,27 +476,36 @@ class TelegramUploader:
             quote=True,
             disable_notification=True,
         )
+        if self._dual_dump_pm:
+            if len(msgs_list) != len(msgs):
+                raise RuntimeError("Unexpected media group size; retaining original file references")
+            names = [self._msgs_dict.get(m.link, m.caption or "File") for m in msgs]
         for msg in msgs:
             if msg.link in self._msgs_dict:
                 del self._msgs_dict[msg.link]
             await delete_message(msg)
         del self._media_dict[key][subkey]
         if self._listener.is_super_chat or self._listener.up_dest:
-            for m in msgs_list:
-                self._msgs_dict[m.link] = m.caption
+            for index, m in enumerate(msgs_list):
+                self._msgs_dict[m.link] = names[index] if self._dual_dump_pm else m.caption
         self._sent_msg = msgs_list[-1]
 
-    async def _copy_media(self):
+    async def _copy_media(self, file_name=None):
         try:
             if (self._bot_pm or self._private_output) and not self._listener.leech_dest:
-                await TgClient.bot.copy_message(
+                copied = await TgClient.bot.copy_message(
                     chat_id=self._listener.user_id,
                     from_chat_id=self._sent_msg.chat.id,
                     message_id=self._sent_msg.id,
                     reply_to_message_id=(
-                        self._listener.pm_msg.id if self._listener.pm_msg else None
+                        getattr(self._listener.pm_msg, "id", None)
                     ),
                 )
+                if self._dual_dump_pm:
+                    if copied and getattr(copied, "id", None):
+                        self._pm_msgs_dict[copied.id] = file_name
+                    else:
+                        self._pm_copy_failures += 1
                 if (
                     self._private_output
                     and self._sent_msg.chat.id == self._listener.message.chat.id
@@ -507,6 +519,8 @@ class TelegramUploader:
                     except Exception:
                         pass
         except Exception as err:
+            if self._dual_dump_pm:
+                self._pm_copy_failures += 1
             if not self._listener.is_cancelled:
                 LOGGER.error(f"Failed To Send in BotPM:\n{str(err)}")
 
@@ -515,6 +529,14 @@ class TelegramUploader:
         res = await self._msg_to_reply()
         if not res:
             return
+        # Limit the new routing to dump + Bot PM, leaving custom and private-only
+        # delivery policies untouched.
+        self._dual_dump_pm = bool(
+            Config.LEECH_DUMP_CHAT and self._listener.up_dest
+            and self._bot_pm and not self._private_output
+            and not self._listener.leech_dest
+            and self._sent_msg.chat.type.name in ("SUPERGROUP", "CHANNEL", "FORUM")
+        )
         is_log_del = False
         for dirpath, _, files in natsorted(await sync_to_async(walk, self._path)):
             if dirpath.strip().endswith("/yt-dlp-thumb"):
@@ -573,7 +595,8 @@ class TelegramUploader:
                     if self._listener.is_cancelled:
                         return
                     if (
-                        not self._is_corrupted
+                        not self._dual_dump_pm
+                        and not self._is_corrupted
                         and (self._listener.is_super_chat or self._listener.up_dest)
                         and not self._is_private
                     ):
@@ -643,6 +666,9 @@ class TelegramUploader:
             )
             return
         LOGGER.info(f"Leech Completed: {self._listener.name}")
+        self._listener.dual_dump_pm = self._dual_dump_pm
+        self._listener.pm_msgs_dict = self._pm_msgs_dict
+        self._listener.pm_copy_failures = self._pm_copy_failures
         self._listener.custom_msgs_dict = self._custom_msgs_dict
         self._listener.custom_chat_id = self._custom_chat_id
         self._listener.custom_thread_id = self._custom_thread_id
@@ -839,6 +865,10 @@ class TelegramUploader:
                             f"Failed to forward to {self._listener.leech_dest}\n{e}",
                         )
 
+            if self._dual_dump_pm and not self._listener.is_cancelled:
+                self._msgs_dict[self._sent_msg.link] = file
+                await self._copy_media(file)
+
             if (
                 not self._listener.is_cancelled
                 and self._media_group
@@ -861,7 +891,7 @@ class TelegramUploader:
                     else:
                         self._last_msg_in_group = True
 
-            if self._sent_msg:
+            if self._sent_msg and not self._dual_dump_pm:
                 await self._copy_media()
 
             if (

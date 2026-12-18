@@ -70,3 +70,34 @@ def decode_slink(b64_str):
     return urlsafe_b64decode(
         (b64_str.strip("=") + "=" * (-len(b64_str.strip("=")) % 4)).encode("ascii")
     ).decode("ascii")
+
+
+# Private leech navigation: signed, owner-bound, and independent of Media Store.
+def pm_file_token(user_id, message_id, secret):
+    from hashlib import sha256
+    from hmac import new
+    from struct import pack
+
+    payload = pack(">QI", user_id, message_id)
+    signature = new(secret.encode(), b"pm-file-v1:" + payload, sha256).digest()[:16]
+    return "pmf_" + urlsafe_b64encode(payload + signature).decode("ascii").rstrip("=")
+
+
+def pm_file_message_id(token, user_id, secret):
+    from hmac import compare_digest
+    from struct import unpack
+
+    try:
+        if not token.startswith("pmf_") or len(token) != 42:
+            return None
+        raw = urlsafe_b64decode(token[4:] + "==")
+        if len(raw) != 28:
+            return None
+        owner, message_id = unpack(">QI", raw[:12])
+        if owner == user_id and message_id and compare_digest(
+            token, pm_file_token(owner, message_id, secret)
+        ):
+            return message_id
+    except (ValueError, TypeError, OverflowError):
+        pass
+    return None

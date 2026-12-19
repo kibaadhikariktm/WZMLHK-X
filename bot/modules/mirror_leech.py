@@ -341,6 +341,9 @@ class Mirror(TaskListener):
         if not self.link and (reply_to := self.message.reply_to_message):
             if reply_to.text:
                 self.link = reply_to.text.split("\n", 1)[0].strip()
+        # Keep the submitted source before resolving Telegram links,
+        # downloading torrent attachments or generating direct URLs.
+        self.original_source = self.link or getattr(reply_to, "link", None)
         if is_telegram_link(self.link):
             try:
                 reply_to, session = await get_tg_link_message(self.link)

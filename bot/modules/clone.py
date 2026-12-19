@@ -127,6 +127,7 @@ class Clone(TaskListener):
             )
             await delete_links(self.message)
             return
+        self.original_source = self.link
         LOGGER.info(self.link)
         try:
             await self.before_start()

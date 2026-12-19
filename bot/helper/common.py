@@ -152,6 +152,7 @@ class TaskConfig:
             "FORUM",
         ]
         self.source_url = None
+        self.original_source = None
         self.bot_pm = Config.BOT_PM or self.user_dict.get("BOT_PM")
         self.private_output = Config.PRIVATE_OUTPUT or self.user_dict.get(
             "PRIVATE_OUTPUT"

@@ -451,6 +451,7 @@ class YtDlp(TaskListener):
             await delete_links(self.message)
             return
 
+        self.original_source = self.link
         if "mdisk.me" in self.link:
             self.name, self.link = await _mdisk(self.link, self.name)
 

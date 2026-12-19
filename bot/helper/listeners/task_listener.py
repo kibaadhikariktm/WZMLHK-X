@@ -1,5 +1,6 @@
 from asyncio import gather, sleep
 from html import escape
+from io import BytesIO
 from time import time
 from mimetypes import guess_type
 from contextlib import suppress
@@ -122,16 +123,7 @@ class TaskListener(TaskConfig):
                     topic_kwargs = (
                         {"message_thread_id": topic_id} if topic_id is not None else {}
                     )
-                    await send_message(
-                        chat_id,
-                        f"""➲  <b><u>{mode_name} Started:</u></b>
- ┃
- ┠ <b>User :</b> {self.tag} ( #ID{self.user_id} )
- ┠ <b>Message Link :</b> <a href='{self.message.link}'>Click Here</a>
- ┗ <b>Link:</b> <a href='{self.source_url}'>Click Here</a>
- """,
-                        **topic_kwargs,
-                    )
+                    await self._send_links_log(chat_id, mode_name, **topic_kwargs)
             except ValueError as exc:
                 LOGGER.warning(f"Invalid LINKS_LOG_ID: {exc}")
             except Exception:
@@ -144,6 +136,65 @@ class TaskListener(TaskConfig):
             await database.add_incomplete_task(
                 self.message.chat.id, self.message.link, self.tag, self.message.id
             )
+
+    async def _send_links_log(self, chat_id, mode_name, **topic_kwargs):
+        username = getattr(self.user, "username", None)
+        name = (
+            f"@{username}"
+            if username
+            else getattr(self.user, "first_name", None)
+            or getattr(self.user, "title", None)
+            or str(self.user_id)
+        )
+        message_link = self.message.link
+        message_ref = (
+            f'<a href="{escape(message_link, quote=True)}">View Original Message</a>'
+            if message_link else "Not available"
+        )
+        header = (
+            f"➲ <b><u>{mode_name} Started:</u></b>\n"
+            f"┃\n"
+            f"┠ <b>User:</b> {escape(name)}\n"
+            f"┠ <b>User ID:</b> <code>{self.user_id}</code>\n"
+            f"┖ <b>Message:</b> {message_ref}\n\n"
+            f"🔗 <b>Source Link:</b>"
+        )
+
+        # This is the input captured by the command, not source_url (a
+        # Telegram share URL for magnets) or the resolved download URL.
+        source = self.original_source
+        if not source:
+            await send_message(
+                chat_id, header + "\nNo source link available.", **topic_kwargs
+            )
+            return
+
+        # HTML escaping affects Telegram's markup only, not the displayed
+        # or copied source. Keep the complete string, including its query.
+        code = f"<code>{escape(source, quote=False)}</code>"
+        if len((header + source).encode("utf-16-le")) // 2 <= 4090:
+            await send_message(chat_id, f"{header}\n{code}", **topic_kwargs)
+        elif len(source.encode("utf-16-le")) // 2 <= 4096:
+            await send_message(chat_id, header, **topic_kwargs)
+            await send_message(chat_id, code, **topic_kwargs)
+        else:
+            # Telegram cannot fit this source into one text message. Attach
+            # it verbatim rather than truncating or splitting the link.
+            with BytesIO(source.encode("utf-8")) as source_file:
+                source_file.name = "source_link.txt"
+                while True:
+                    try:
+                        source_file.seek(0)
+                        await TgClient.bot.send_document(
+                            chat_id=chat_id,
+                            document=source_file,
+                            caption=header + "\nFull source attached.",
+                            disable_notification=True,
+                            **topic_kwargs,
+                        )
+                        break
+                    except FloodWait as exc:
+                        await sleep(exc.value * 1.2)
 
     async def on_download_complete(self):
         await sleep(2)

@@ -101,18 +101,17 @@ async def send_message(message, text, buttons=None, block=True, photo=None, **kw
         )
     except ReplyMarkupInvalid as rmi:
         LOGGER.warning(str(rmi))
-        return await send_message(message, text, None)
+        return await send_message(message, text, None, **kwargs)
     except MessageEmpty:
         LOGGER.warning("Skipped sending an empty Telegram message")
         return None
     except EntityBoundsInvalid:
-        return await send_message(
-            message, text, parse_mode=ParseMode.DISABLED
-        )
+        kwargs["parse_mode"] = ParseMode.DISABLED
+        return await send_message(message, text, **kwargs)
     except PeerIdInvalid:
         if isinstance(message, int):
             await TgClient.bot.resolve_peer(message)
-            return await send_message(message, text, buttons, block, photo)
+            return await send_message(message, text, buttons, block, photo, **kwargs)
         raise
     except Exception as e:
         LOGGER.error(str(e), exc_info=True)

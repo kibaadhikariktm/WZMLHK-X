@@ -39,7 +39,7 @@ from ..helper.ext_utils.bot_utils import (
     SetInterval,
     new_task,
 )
-from ..core.config_manager import Config
+from ..core.config_manager import Config, parse_links_log_id
 from ..core.tg_client import TgClient
 from ..core.torrent_manager import TorrentManager
 from ..core.startup import update_qb_options, update_nzb_options, update_variables
@@ -282,7 +282,19 @@ async def update_buttons(message, key=None, edit_type=None, edit_mode=False):
 async def edit_variable(_, message, pre_message, key):
     handler_dict[message.chat.id] = False
     value = message.text
-    if value.lower() == "true":
+    if key == "LINKS_LOG_ID":
+        try:
+            chat_id, topic_id = parse_links_log_id(value)
+        except ValueError:
+            await send_message(
+                message,
+                "Invalid LINKS_LOG_ID! Use CHAT_ID or CHAT_ID|TOPIC_ID.",
+            )
+            return await update_buttons(pre_message, "var")
+        value = (
+            f"{chat_id}|{topic_id}" if topic_id is not None else chat_id or ""
+        )
+    elif value.lower() == "true":
         value = True
     elif value.lower() == "false":
         value = False
@@ -337,16 +349,6 @@ async def edit_variable(_, message, pre_message, key):
             index_urls[0] = value
         else:
             index_urls.insert(0, value)
-    elif key == "LINKS_LOG_ID":
-        if value.strip():
-            try:
-                value = int(value.strip())
-            except ValueError:
-                await send_message(
-                    message,
-                    "Invalid value! LINKS_LOG_ID must be a valid integer chat ID.",
-                )
-                return await update_buttons(pre_message, "var")
     elif key == "MIRROR_LOG_ID":
         if value.strip():
             try:

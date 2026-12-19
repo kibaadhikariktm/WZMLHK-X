@@ -26,7 +26,7 @@ from ... import (
 from ...modules.metadata import apply_metadata_title
 from ..common import TaskConfig
 from ...core.tg_client import TgClient
-from ...core.config_manager import Config
+from ...core.config_manager import Config, parse_links_log_id
 from ...core.torrent_manager import TorrentManager
 from ..ext_utils.bot_utils import sync_to_async
 from ..ext_utils.links_utils import encode_slink, pm_file_token
@@ -116,15 +116,26 @@ class TaskListener(TaskConfig):
 """,
             )
         if Config.LINKS_LOG_ID:
-            await send_message(
-                Config.LINKS_LOG_ID,
-                f"""➲  <b><u>{mode_name} Started:</u></b>
+            try:
+                chat_id, topic_id = parse_links_log_id(Config.LINKS_LOG_ID)
+                if chat_id is not None:
+                    topic_kwargs = (
+                        {"message_thread_id": topic_id} if topic_id is not None else {}
+                    )
+                    await send_message(
+                        chat_id,
+                        f"""➲  <b><u>{mode_name} Started:</u></b>
  ┃
  ┠ <b>User :</b> {self.tag} ( #ID{self.user_id} )
  ┠ <b>Message Link :</b> <a href='{self.message.link}'>Click Here</a>
  ┗ <b>Link:</b> <a href='{self.source_url}'>Click Here</a>
  """,
-            )
+                        **topic_kwargs,
+                    )
+            except ValueError as exc:
+                LOGGER.warning(f"Invalid LINKS_LOG_ID: {exc}")
+            except Exception:
+                LOGGER.exception("Failed to send link log")
         if (
             self.is_super_chat
             and (Config.INCOMPLETE_TASK_NOTIFIER or Config.INCOMPLETE_TASK_RESUME)

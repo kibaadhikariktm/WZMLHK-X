@@ -1,5 +1,28 @@
 from importlib import import_module
 from os import getenv
+from re import fullmatch
+
+
+def parse_links_log_id(value):
+    """Return (chat_id, topic_id); an empty destination disables logging."""
+    if value is None or value is False:
+        return None, None
+    if isinstance(value, bool) or not isinstance(value, (str, int)):
+        raise ValueError("LINKS_LOG_ID must be CHAT_ID or CHAT_ID|TOPIC_ID")
+
+    value = str(value).strip()
+    if not value:
+        return None, None
+    chat, separator, topic = value.partition("|")
+    chat, topic = chat.strip(), topic.strip()
+    if not fullmatch(r"-?[0-9]+", chat):
+        raise ValueError("LINKS_LOG_ID must contain a valid integer chat ID")
+    chat_id = int(chat)
+    if not separator:
+        return chat_id or None, None
+    if not chat_id or not fullmatch(r"[0-9]+", topic) or int(topic) <= 0:
+        raise ValueError("LINKS_LOG_ID must contain a positive integer topic ID")
+    return chat_id, int(topic)
 
 
 class Config:
@@ -222,6 +245,10 @@ class Config:
 
     @classmethod
     def _convert_env_type(cls, key, value):
+        # This setting accepts both an integer and a chat|topic string.
+        # Do not coerce it to the type of the previously loaded value.
+        if key == "LINKS_LOG_ID":
+            return value
         original_value = getattr(cls, key, None)
         if original_value is None:
             return value

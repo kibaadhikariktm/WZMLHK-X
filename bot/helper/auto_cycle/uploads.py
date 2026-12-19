@@ -1,7 +1,7 @@
 """One file at a time; no media processing or in-memory payload buffering."""
 import asyncio
 import hashlib
-from html import escape
+from tempfile import TemporaryDirectory
 from pathlib import Path, PurePosixPath
 from threading import Event
 from contextlib import suppress
@@ -54,10 +54,22 @@ class Uploads:
             raise ValueError("Telegram cannot upload a zero-byte file; use -ac with mirror.")
         count = part_count(size, split)
         self.temp_dir.mkdir(parents=True, exist_ok=True)
+        if count > 1 and self.job.get("equal_splits"):
+            split = size // count + size % count
+            count = part_count(size, split)
+        with TemporaryDirectory(dir=self.temp_dir) as folder:
+            parts = []
+            if count > 1 and self.job.get("media_split") and not self.job.get("as_doc"):
+                from .telegram import video_parts
+                parts = await video_parts(self.job, source, folder, split, count)
+            await self._deliver(source, index, size, split, len(parts) or count, parts)
+
+    async def _deliver(self, source, index, size, split, count, parts):
+        from .telegram import send_file
         for part in range(count):
             primary = None
-            payload = source
-            if count > 1:
+            payload = parts[part] if parts else source
+            if count > 1 and not parts:
                 # Isolated scratch path, only one split part on disk at a time.
                 part_name = f"{source.name}.{part+1:0{max(3, len(str(count)))}d}"
                 payload = self.temp_dir / part_name
@@ -91,14 +103,8 @@ class Uploads:
                                 with suppress(Exception):
                                     await writing
                                 raise
-                        caption = f'Auto Cycle {self.job["_id"][:8]} · {index + 1}'
-                        if count > 1:
-                            caption += f" · Part {part+1}/{count}"
-                        caption += "\n" + escape(entry["name"][:350])
-                        sent = await flood_retry(
-                            TgClient.bot.send_document, document=str(payload),
-                            caption=caption, **kwargs,
-                        )
+                        sent = await send_file(self.job, payload, dest, self.temp_dir,
+                                               binary=count > 1 and not parts)
                     if not sent or not getattr(sent, "id", None):
                         raise RuntimeError("Telegram did not confirm delivery")
                     primary_data = {"chat": dest["chat"], "message_id": sent.id,

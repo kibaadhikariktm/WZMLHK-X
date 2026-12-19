@@ -144,7 +144,7 @@ class UploadTests(unittest.IsolatedAsyncioTestCase):
         secondary=AsyncMock(side_effect=RuntimeError("destination unavailable"))
         bot.send_document=primary
         bot.copy_message=secondary
-        job={"_id":"a"*32,"kind":"telegram","split_size":100,
+        job={"_id":"a"*32,"user_id":1,"kind":"telegram","split_size":100,
              "destinations":[{"chat":1,"topic":7},{"chat":2,"topic":8}]}
         with tempfile.TemporaryDirectory() as d:
             source=Path(d,"file")
@@ -169,7 +169,7 @@ class UploadTests(unittest.IsolatedAsyncioTestCase):
             content.append(Path(kw["document"]).read_bytes())
             return types.SimpleNamespace(id=len(content))
         bot.send_document=AsyncMock(side_effect=send)
-        job={"_id":"b"*32,"kind":"telegram","split_size":4,
+        job={"_id":"b"*32,"user_id":1,"kind":"telegram","split_size":4,
              "destinations":[{"chat":1,"topic":5}]}
         with tempfile.TemporaryDirectory() as d:
             source=Path(d,"file")
@@ -485,6 +485,132 @@ class Compatibility(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(sent.await_args.kwargs["message_thread_id"],5)
             self.assertEqual(jobs.job["completed_bytes"],6)
             self.assertEqual(jobs.job["status"],"completed")
+
+# Run the repository uploader itself with stubbed Telegram and media services.
+def install_uploader():
+    import re
+    from time import time
+    source = ROOT / "bot/helper/mirror_leech_utils/upload_utils/telegram_uploader.py"
+    cls = next(n for n in ast.parse(source.read_text()).body if isinstance(n, ast.ClassDef) and n.name=="TelegramUploader")
+    for method in cls.body:
+        if getattr(method,"name",None)=="_upload_file":
+            method.decorator_list=[]  # no retry delays in offline tests
+    config.Config.AS_DOCUMENT=False
+    config.Config.SMART_AUTORENAME=False
+    config.Config.THUMBNAIL_LAYOUT=""
+    config.Config.LEECH_FONT=""
+    bot_module.user_data={}
+    env=dict(Config=config.Config,time=time,ospath=os.path,LOGGER=bot_module.LOGGER,
+        re_match=re.match,re_sub=re.sub,rename=AsyncMock(side_effect=os.rename),
+        aiopath=types.SimpleNamespace(exists=AsyncMock(return_value=False),isfile=AsyncMock(return_value=False)),
+        enums=types.SimpleNamespace(ParseMode=types.SimpleNamespace(HTML="html",DISABLED="off")),
+        get_document_type=AsyncMock(return_value=(False,False,False)),is_video_split=lambda _:False,
+        get_video_thumbnail=AsyncMock(return_value=None),get_audio_thumbnail=AsyncMock(return_value=None),
+        get_poster_thumb=AsyncMock(return_value=None),get_media_info=AsyncMock(return_value=(5,"artist","title")),
+        BadRequest=type("BadRequest",(Exception,),{}),RPCError=Exception,FloodWait=FloodWait,FloodPremiumWait=FloodWait)
+    exec(compile(ast.Module(body=[cls],type_ignores=[]),str(source),"exec"),env)
+    stub("bot.helper.mirror_leech_utils.upload_utils",__path__=[])
+    stub("bot.helper.mirror_leech_utils.upload_utils.telegram_uploader",TelegramUploader=env["TelegramUploader"])
+    return env
+
+uploader_env=install_uploader()
+
+
+class OriginalUploaderTests(unittest.IsolatedAsyncioTestCase):
+    async def test_all_media_and_document_preference(self):
+        cases=[("movie.mp4",(True,True,False),"video"),("song.mp3",(False,True,False),"audio"),
+               ("picture.jpg",(False,False,True),"photo"),("archive.zip",(False,False,False),"document"),
+               ("forced.mp4",(True,False,False),"document")]
+        for name,kind,method in cases:
+            with self.subTest(name=name),tempfile.TemporaryDirectory() as d:
+                source=Path(d,name)
+                source.write_bytes(b"sample")
+                job=dict(_id="a"*32,user_id=1,split_size=100,kind="telegram",as_doc=name.startswith("forced"),
+                         destinations=[dict(chat=123,topic=5)])
+                sender=AsyncMock(return_value=types.SimpleNamespace(id=22))
+                bot_module.user_data[1]={"LEECH_PREFIX":"custom-"}
+                try:
+                    with patch.dict(uploader_env,get_document_type=AsyncMock(return_value=kind)), \
+                         patch.object(bot,"send_"+method,sender,create=True):
+                        await Uploads(job,FakeReceipts(),Path(d,"parts")).upload(dict(index=0,name=name,size=6),source)
+                    sender.assert_awaited_once()
+                    args=sender.await_args.kwargs
+                    self.assertEqual(args["caption"],"custom-"+name)
+                    self.assertEqual(Path(args[method]).name,"custom-"+name)
+                    self.assertEqual(args["message_thread_id"],5)
+                    self.assertEqual(source.read_bytes(),b"sample")
+                    self.assertFalse(list(Path(d,"parts").iterdir()))
+                finally:
+                    bot_module.user_data.clear()
+
+class ConversionTests(unittest.IsolatedAsyncioTestCase):
+    def test_filters_and_budget(self):
+        from bot.helper.auto_cycle.planner import parse_conversion, conversion_target
+        from bot.helper.auto_cycle import cycle_args
+        flags = {"link":"", "-cv":"", "-up":""}
+        parser = original_function("bot/helper/ext_utils/bot_utils.py", "arg_parser",
+            Config=types.SimpleNamespace(DISABLE_MULTI=False, DISABLE_SEED=False, DISABLE_BULK=False))
+        for cmd in ("link -ac 1f -cv mp4 + mkv avi", "link -cv mp4 + mkv avi -ac 1f"):
+            items, mode = cycle_args(cmd.split(), flags)
+            args=flags.copy()
+            parser(items,args)
+            self.assertEqual(mode,"1f")
+            rule=parse_conversion(args["-cv"])
+            self.assertEqual(conversion_target("sample.MKV",rule),"mp4")
+            self.assertIsNone(conversion_target("sample.webm",rule))
+        self.assertIsNone(conversion_target("a.mp4",parse_conversion("mp4")))
+        self.assertIsNone(conversion_target("a.mov",parse_conversion("mp4 - mov avi")))
+        for bad in ("../mp4","mp4 +","mp4 mkv"):
+            with self.assertRaises(ValueError):
+                parse_conversion(bad)
+        files=[dict(name="a.mkv",index=1,size=10*GIB)]
+        self.assertEqual(plan_batch(files,set(),20*GIB,2*GIB,None,1,1024,rule=rule),[])
+
+    async def test_real_video(self):
+        import subprocess, shutil
+        from time import time
+        from bot.helper.auto_cycle.conversion import prepare_video
+        from bot.helper.auto_cycle.planner import parse_conversion
+        if not all(shutil.which(t) for t in ("ffmpeg","ffprobe","taskset")) or not hasattr(os,"sched_getaffinity"):
+            self.skipTest("Requires Linux and FFmpeg")
+        src=ROOT/"bot/helper/ext_utils/media_utils.py"
+        cls=next(n for n in ast.parse(src.read_text()).body if isinstance(n,ast.ClassDef) and n.name=="FFMpeg")
+        env=dict(ospath=os.path, time=time, get_media_info=AsyncMock(return_value=(2,None,None)),
+            cores=min(os.sched_getaffinity(0)), threads=1, BinConfig=types.SimpleNamespace(FFMPEG_NAME="ffmpeg"),
+            create_subprocess_exec=asyncio.create_subprocess_exec, PIPE=asyncio.subprocess.PIPE,
+            sleep=asyncio.sleep, wait_for=asyncio.wait_for, time_to_seconds=lambda t: float(t.split(":")[-1]),
+            aiopath=types.SimpleNamespace(exists=AsyncMock(side_effect=os.path.exists)),remove=AsyncMock(side_effect=os.remove),
+            LOGGER=bot_module.LOGGER)
+        exec(compile(ast.Module(body=[cls],type_ignores=[]),str(src),"exec"),env)
+        mod=types.ModuleType("bot.helper.ext_utils.media_utils")
+        mod.FFMpeg=env["FFMpeg"]
+        mod.get_document_type=AsyncMock(return_value=(True,False,False))
+        with tempfile.TemporaryDirectory() as d, patch.dict(sys.modules,{mod.__name__:mod}), \
+                patch.object(bot_module,"cpu_eater_lock",asyncio.Lock(),create=True), \
+                patch.object(controller.MirrorStatus,"STATUS_CONVERT","Convert",create=True):
+            source=Path(d,"clip.mkv")
+            subprocess.run(["ffmpeg","-v","error","-f","lavfi","-i","color=s=160x120:d=2","-c:v","mpeg4",str(source)],check=True)
+            original=source.read_bytes()
+            entry=dict(name="dir/clip.mkv",index=2,size=len(original))
+            status=types.SimpleNamespace()
+            scratch=Path(d,"scratch")
+            for attempt in (1,2):
+                try:
+                    async with prepare_video(entry,source,scratch,parse_conversion("mp4"),set(),0,status) as (result,path):
+                        self.assertEqual(result["name"],"dir/clip.mp4")
+                        self.assertEqual(result["size"],path.stat().st_size)
+                        self.assertEqual(status.phase,"Convert")
+                        self.assertIn(b"mp4",subprocess.check_output(["ffprobe","-v","error","-show_entries","format=format_name",str(path)]))
+                        if attempt==1:
+                            raise ConnectionError("interrupted upload")
+                except ConnectionError:
+                    self.assertEqual(attempt,1)
+                self.assertEqual(source.read_bytes(),original)
+                self.assertEqual(list(scratch.iterdir()),[])
+            mod.get_document_type.return_value=(False,True,False)
+            async with prepare_video(entry,source,scratch,parse_conversion("mp4"),set(),0,status) as pair:
+                self.assertEqual(pair,(entry,source))
+
 
 if __name__=="__main__":
     unittest.main(verbosity=2)

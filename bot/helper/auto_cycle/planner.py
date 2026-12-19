@@ -59,8 +59,49 @@ def reserve_bytes(config_gib):
     return max(MIN_RESERVE, int(float(config_gib or 0) * GIB))
 
 
-def plan_batch(files, done, free, reserve, cap, max_files, piece_size, split_size=0):
-    """Budget payload + boundary pieces + at most one temporary upload part."""
+def split_space(size, split_size, media_split=False):
+    if not split_size or size <= split_size:
+        return 0
+    # The regular FFmpeg splitter creates all segments before delivery.
+    return size + split_size if media_split else split_size
+
+
+def parse_conversion(value):
+    if not value:
+        return None
+    items = value.lower().split()
+    if not items or (len(items) != 1 and (len(items) < 3 or items[1] not in ("+", "-"))):
+        raise ValueError("Use -cv mp4, -cv mp4 + mkv avi, or -cv mp4 - webm.")
+    formats = [item.removeprefix(".") for item in [items[0], *items[2:]]]
+    if any(not re.fullmatch("[a-z0-9]{1,16}", fmt) for fmt in formats):
+        raise ValueError("Invalid -cv file extension.")
+    if formats[0] not in {"mp4","mkv","webm","mov","avi","flv","ts","m2ts","mpeg","mpg","wmv","asf","3gp","ogv","m4v","vob","mts","mxf"}:
+        raise ValueError("Choose a single-file video format, e.g. mp4 or mkv.")
+    return dict(target=formats[0], mode=items[1] if len(items)>1 else "", filters=formats[1:])
+
+
+def conversion_target(name, rule):
+    if not rule:
+        return None
+    ext = PurePosixPath(name).suffix.lower().lstrip(".")
+    if ext == rule["target"]:
+        return None
+    if rule["mode"] and (ext in rule["filters"]) != (rule["mode"] == "+"):
+        return None
+    return rule["target"]
+
+
+def work_space(entry, split_size, media_split, rule):
+    size = entry["size"]
+    if not conversion_target(entry["name"], rule):
+        return split_space(size, split_size, media_split)
+    # Stream copy is typically close to source size. Recheck actual output before splitting.
+    estimate = size + max(16 * 1024**2, size // 10)
+    return estimate + split_space(estimate, split_size, media_split)
+
+
+def plan_batch(files, done, free, reserve, cap, max_files, piece_size, split_size=0, media_split=False, rule=None):
+    """Budget payload + boundary pieces + temporary split storage."""
     available = max(0, free - reserve)
     chosen, payload, overhead, scratch = [], 0, 0, 0
     for f in files:
@@ -68,7 +109,7 @@ def plan_batch(files, done, free, reserve, cap, max_files, piece_size, split_siz
             continue
         size = f["size"]
         extra = 2 * piece_size
-        part_space = split_size if split_size and size > split_size else 0
+        part_space = work_space(f, split_size, media_split, rule)
         new_scratch = max(scratch, part_space)
         # A single file larger than the requested batch cap is allowed if it fits disk.
         if chosen and cap is not None and payload + size > cap:

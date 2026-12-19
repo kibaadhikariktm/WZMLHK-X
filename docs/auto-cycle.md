@@ -25,7 +25,19 @@ INCOMPLETE_TASK_RESUME.
 /qbleech <magnet-or-torrent-url> -ac 1f
 /qbmirror <magnet-or-torrent-url> -ac
 /qbmirror <magnet-or-torrent-url> -ac -up remote:folder
+/qbleech <magnet-or-torrent-url> -ac 1f -cv mp4
+/qbmirror <magnet-or-torrent-url> -cv mp4 + mkv avi -ac
+/qbleech <magnet-or-torrent-url> -ac -cv mkv - webm flv
 ```
+
+Video conversion runs sequentially before splitting and upload. Use + to include
+only listed extensions or - to exclude them. Non-video files and matching target
+formats pass through unchanged. The regular FFmpeg helper tries stream copy and
+then re-encoding. If both attempts fail, the original is used as in normal leech.
+Only single-file video targets are supported. Conversion requires additional
+disk space, and re-encoding can increase CPU and RAM use. Progress counts
+confirmed source bytes. Interrupted conversions can run again on restart.
+Jobs created without -cv continue with their original settings.
 
 Replying to a .torrent file works with just the command and flag.
 Default: up to 50 GiB of selected payload and 64 selected files per batch,
@@ -34,7 +46,7 @@ batch size in GiB; a single larger file may exceed that size if it fits.
 `1f` selects exactly one pending file at a time. Files too large to fit are
 deferred, not silently omitted. A single file still needs to fit locally.
 The reserve is the greater of 2 GiB and STORAGE_LIMIT, plus estimated boundary
-pieces and one temporary Telegram split part. Other disk users can still
+pieces and temporary split storage. Other disk users can still
 consume space while the torrent is running; the controller checks periodically
 and stops/waits when the reserve is threatened.
 
@@ -48,23 +60,26 @@ confirms the receipt, that part may be duplicated. Remote files/messages already
 recorded as confirmed are not automatically revalidated if manually deleted.
 
 Use /status for the active job, and /c_<eight-character-ID> (default alias) for queued or
-active jobs (use the actual ID from the queued notification). Cancelling does
+active jobs (use the stop command displayed in /status). Cancelling does
 not delete already delivered messages or remote objects. Retryable failures
 wait 60 seconds. Invalid metadata/destinations may stop a job; cancel failed
-jobs to clear their local staging. Pending jobs are in MongoDB, not in the usual
-in-memory task list. Keep the database backed up.
+jobs to clear their local staging. MongoDB stores pending jobs across restarts. Keep the database backed up.
 
 ## Scope and resource use
 
-- Bot-only Telegram document uploads; existing destination/topic and dump
-  routing is resolved. Large files are binary-split sequentially (at most
-  one temporary part, with a 1 MiB copying buffer).
+- Telegram uses the normal uploader's settings, caption preparation, thumbnails,
+  file detection, media send and document fallback. New tasks resolve the normal
+  transmission and split preferences. Existing tasks retain their saved settings.
+  Use -med to request media or -doc to force documents. Auto Cycle handles copies
+  and checkpoints per destination. It does not regroup sent messages into albums.
+  Binary splitting uses one temporary part. With media splitting enabled the
+  planner conservatively budgets one additional source file plus a split part
+  for FFmpeg segments. This can reduce the maximum individual file size.
 - Drive uploads use 8 MiB resumable chunks and persisted remote IDs; files
   inherit the destination's permissions. Rclone uses one transfer/checker,
   a 4 MiB buffer, and deterministic immutable paths. Cloud folders have a
   unique job suffix to avoid conflicts.
-- No media conversion, custom filename processing, premium/user upload,
-  thumbnail or metadata manipulation, seeding, archive extraction/compression,
+- No audio conversion or arbitrary FFmpeg commands, metadata manipulation, seeding, archive extraction/compression,
   bulk/multi, or custom rclone flags. Use the ordinary commands for these.
 - Limit: 10,000 torrent files; downloaded .torrent metadata up to 8 MiB.
   Telegram cannot upload empty files. Existing excluded extensions,

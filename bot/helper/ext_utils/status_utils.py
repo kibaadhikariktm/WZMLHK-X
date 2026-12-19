@@ -239,7 +239,16 @@ async def get_readable_message(sid, is_user, page_no=1, status="All", page_step=
         if task.listener.is_super_chat:
             msg += f" <i>[<a href='{task.listener.message.link}'>Link</a>]</i>"
 
-        if (
+        if callable(getattr(task, "cycle_files", None)):
+            progress = task.progress()
+            msg += f"\n┟ {get_progress_bar_string(progress)} <i>{progress}</i>"
+            msg += f"\n┠ <b>Files</b> → <i>{task.cycle_files()}</i>"
+            msg += f"\n┠ <b>Uploaded</b> → <i>{task.processed_bytes()} / {task.size()}</i>"
+            msg += f"\n┠ <b>Status</b> → <b>{tstatus}</b>"
+            if tstatus == MirrorStatus.STATUS_DOWNLOAD:
+                msg += f"\n┠ <b>Speed</b> → <i>{task.speed()}</i>"
+            msg += f"\n┠ <b>Elapsed</b> → <i>{get_readable_time(elapsed)}</i>"
+        elif (
             tstatus not in [MirrorStatus.STATUS_SEED, MirrorStatus.STATUS_QUEUEUP]
             and task.listener.progress
         ):

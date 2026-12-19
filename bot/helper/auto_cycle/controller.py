@@ -7,7 +7,7 @@ import asyncio
 from datetime import datetime, timezone
 from hashlib import sha256
 from html import escape
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from shutil import disk_usage, rmtree
 from time import time, monotonic
 from types import SimpleNamespace
@@ -30,7 +30,8 @@ from ..ext_utils.status_utils import MirrorStatus, get_readable_file_size
 from ..telegram_helper.filters import CustomFilters
 from ..telegram_helper.message_utils import send_message, delete_links
 from .planner import (GIB, MAX_METADATA, normalize_files, parse_batch, plan_batch,
-                      reserve_bytes, safe_path)
+                      reserve_bytes, safe_path, split_space, work_space, parse_conversion, conversion_target)
+from .conversion import prepare_video
 from .qbit import Qbit, STOPPED
 from .uploads import Uploads
 
@@ -106,13 +107,18 @@ async def start_cycle(listener, args):
     try:
         if not listener.is_qbit or listener.is_seedr or Config.DISABLE_TORRENTS:
             raise ValueError("Auto Cycle is available only with /qbleech and /qbmirror.")
-        allowed = {"link", "-ac", "-up", "-sp", "-bt", "-doc"}
+        allowed = {"link", "-ac", "-cv", "-up", "-sp", "-bt", "-doc", "-med", "-ut", "-hl"}
         unsupported = [key for key, value in args.items() if key not in allowed and value]
         if unsupported:
             raise ValueError("Auto Cycle does not support these flags: " + ", ".join(unsupported))
-        if not listener.is_leech and any(args.get(k) for k in ("-sp", "-bt", "-doc")):
+        if not listener.is_leech and any(args.get(k) for k in ("-sp", "-bt", "-doc", "-med", "-ut", "-hl")):
             raise ValueError("Leech-only flags cannot be used with /qbmirror -ac.")
+        if args.get("-med") and args.get("-doc"):
+            raise ValueError("Choose either -med or -doc.")
         cap, max_files = parse_batch(args["-ac"])
+        rule = parse_conversion(args.get("-cv"))
+        if not rule and "-cv" in (msg.text or "").partition("\n")[0].split():
+            raise ValueError("Specify a video format, for example -cv mp4.")
         jobs, _ = collections()
         async with Qbit.session_context() as session:
             await Qbit(session).check_version()
@@ -146,8 +152,11 @@ async def start_cycle(listener, args):
         listener.original_source = source
         listener.up_dest = args.get("-up") or ""
         listener.split_size = args.get("-sp") or 0
-        listener.as_doc = True
-        listener.bot_trans = True
+        listener.as_doc = bool(args.get("-doc"))
+        listener.as_med = bool(args.get("-med"))
+        listener.bot_trans = bool(args.get("-bt"))
+        listener.user_trans = bool(args.get("-ut"))
+        listener.hybrid_leech = bool(args.get("-hl"))
         await listener.before_start()
         if listener.is_cancelled:
             return
@@ -158,7 +167,7 @@ async def start_cycle(listener, args):
         topic = getattr(msg, "message_thread_id", None)
         job = {
             "_id": uuid4().hex, "status": "queued", "created": time(),
-            "source": source, "user_id": listener.user_id, "chat": msg.chat.id,
+            "source": source, "convert_video": rule, "user_id": listener.user_id, "chat": msg.chat.id,
             "topic": topic, "message_id": msg.id, "message_link": msg.link,
             "username": getattr(user, "username", None),
             "name": "Torrent metadata", "cap": cap, "max_files": max_files,
@@ -189,8 +198,16 @@ async def start_cycle(listener, args):
                 target["chat"] = chat.id
                 if target not in destinations:
                     destinations.append(target)
-            job.update(kind="telegram", destinations=destinations,
-                       split_size=min(int(listener.split_size), 2097152000))
+            job.update(kind="telegram", destinations=destinations, as_doc=bool(listener.as_doc),
+                       user_transmission=bool(listener.user_transmission),
+                       hybrid_leech=bool(listener.hybrid_leech),
+                       smart_autorename=bool(listener.smart_autorename),
+                       name_swap=bool(listener.name_swap),
+                       thumbnail_layout=listener.thumbnail_layout,
+                       equal_splits=bool(listener.equal_splits),
+                       media_split=bool(listener.media_split and not listener.as_doc),
+                       max_split_size=int(listener.max_split_size),
+                       split_size=int(listener.split_size))
             if job["split_size"] <= 0:
                 raise ValueError("Invalid Telegram split size.")
         elif is_gdrive_id(listener.up_dest):
@@ -222,13 +239,13 @@ async def start_cycle(listener, args):
         LOGGER.warning("Auto Cycle admission failed: %s", type(exc).__name__)
         await send_message(msg, f"<b>Auto Cycle not started:</b> {escape(str(exc)[:350])}")
         return
+    # Keep queued IDs accessible in /status without holding torrent bytes.
+    async with task_dict_lock:
+        if job["_id"] not in ACTIVE and job["status"] == "queued":
+            queued = CycleStatus({k: v for k, v in job.items() if k != "torrent"}, jobs)
+            queued.phase = MirrorStatus.STATUS_QUEUEDL
+            task_dict[queued.mid] = queued
     ensure_worker()
-    posted = await notice(job, f"🔄 <b>Auto Cycle queued</b>\nID: <code>{job['_id'][:8]}</code>\n"
-                                "One batch at a time. Progress is stored in MongoDB.\n"
-                                f"Cancel: <code>{cancel_command(job)}</code>")
-    if getattr(posted, "id", None):
-        with suppress(Exception):
-            await jobs.update_one({"_id": job["_id"]}, {"$set": {"status_message_id": posted.id}})
     if Config.LINKS_LOG_ID:
         try:
             chat, log_topic = parse_links_log_id(Config.LINKS_LOG_ID)
@@ -269,7 +286,11 @@ class CycleStatus:
     def task(self): return self
     def status(self): return self.phase
     def name(self):
-        return f"{self.job.get('name', 'Torrent')} [{len(self.job['done'])}/{self.job['total_files']} files]"
+        return self.job.get("name", "Torrent")
+
+    def cycle_files(self):
+        return f"{len(self.job['done'])}/{self.job['total_files'] or '?'}"
+
     def progress(self):
         return f"{100 * self.job['completed_bytes'] / max(1, self.job['total_bytes']):.1f}%"
     def processed_bytes(self): return get_readable_file_size(self.job["completed_bytes"])
@@ -287,6 +308,11 @@ class CycleStatus:
         self.listener.is_cancelled = True
         if self.runner:
             self.runner.cancel()
+        else:
+            async with task_dict_lock:
+                if task_dict.get(self.mid) is self:
+                    task_dict.pop(self.mid, None)
+            await notice(self.job, f"🛑 Auto Cycle cancelled · <code>{self.gid()[:8]}</code>")
 
 
 @asynccontextmanager
@@ -420,9 +446,7 @@ async def download(qb, status, row, files, batch, batch_dir, piece):
         path = safe_path(batch_dir, entry["name"])
         allocated = path.stat().st_blocks * 512 if path.is_file() else 0
         remaining += max(0, entry["size"] - allocated)
-    scratch = job["split_size"] if any(
-        job["split_size"] and f["size"] > job["split_size"] for f in batch
-    ) else 0
+    scratch = max(work_space(f, job["split_size"], job.get("media_split"), job.get("convert_video")) for f in batch)
     await wait_space(status, reserve_bytes(Config.STORAGE_LIMIT) + remaining
                      + 2 * piece * len(batch) + scratch)
     # A wait for disk space can outlive the original torrent or its selection.
@@ -477,28 +501,13 @@ async def download(qb, status, row, files, batch, batch_dir, piece):
 
 
 async def publish_progress(status):
-    job = status.job
-    text = (
-        f"🔄 <b>Auto Cycle</b> · <code>{job['_id'][:8]}</code>\n"
-        f"{escape(job['name'][:200])}\n"
-        f"Files: {len(job['done'])}/{job['total_files']}\n"
-        f"Uploaded: {get_readable_file_size(job['completed_bytes'])} / "
-        f"{get_readable_file_size(job['total_bytes'])}\n"
-        f"Progress: {status.progress()}\n"
-        f"Cancel: <code>{cancel_command(job)}</code>"
-    )
-    mid = job.get("status_message_id")
-    if mid:
-        try:
-            await TgClient.bot.edit_message_text(job["chat"], mid, text,
-                                                disable_web_page_preview=True)
-            return
-        except Exception:
-            pass
-    posted = await notice(job, text)
-    if getattr(posted, "id", None):
-        with suppress(Exception):
-            await save(status, status_message_id=posted.id)
+    # Refresh only an already-open status panel, using its normal rate limit.
+    from ... import status_dict
+    from ..telegram_helper.message_utils import update_status_message
+    for sid in {status.job["chat"], status.job["user_id"]}:
+        if sid in status_dict:
+            with suppress(Exception):
+                await update_status_message(sid)
 
 
 async def run_cycle(qb, status, receipts):
@@ -536,7 +545,7 @@ async def run_cycle(qb, status, receipts):
         else:
             batch = plan_batch(files, done, disk_usage(ROOT).free,
                                reserve_bytes(Config.STORAGE_LIMIT), job["cap"],
-                               job["max_files"], piece, job["split_size"])
+                               job["max_files"], piece, job["split_size"], job.get("media_split"), job.get("convert_video"))
             if not batch:
                 await qb.detach(job["_id"], batch_dir)
                 raise RuntimeError("No pending file fits currently available disk space.")
@@ -546,14 +555,42 @@ async def run_cycle(qb, status, receipts):
         status.phase = MirrorStatus.STATUS_UPLOAD
         status.dlspeed = 0
         uploader = Uploads(job, receipts, scratch)
+        rule = job.get("convert_video")
+        names = set()
+        if rule:
+            names = {f["name"].casefold() for f in files}
+            seen = set()
+            for f in files:
+                target = conversion_target(f["name"], rule)
+                if target:
+                    candidate = str(PurePosixPath(f["name"]).with_suffix("." + target)).casefold()
+                    if candidate in seen:
+                        names.add(candidate)
+                    seen.add(candidate)
         for entry in batch:
             await check_cancel(status)
             path = safe_path(batch_dir, entry["name"])
-            # A split part may need extra disk space. Never drop below the reserve.
-            if job["split_size"] and entry["size"] > job["split_size"]:
-                await wait_space(status, reserve_bytes(Config.STORAGE_LIMIT) + job["split_size"])
+            reserve = reserve_bytes(Config.STORAGE_LIMIT)
+            if rule:
+                await wait_space(status, reserve + work_space(
+                    entry, job["split_size"], job.get("media_split"), rule))
+            async with prepare_video(entry, path, scratch, rule, names, reserve, status) as (item, payload):
+                await check_cancel(status)
+                if rule and disk_usage(ROOT).free < reserve:
+                    raise RuntimeError("Insufficient free space after conversion.")
+                if rule:
+                    # Do not mix receipts for converted and original files after a retry.
+                    identity = [entry["index"], item["name"], item["size"]]
+                    previous = job.get("upload_identity")
+                    if previous and previous[0] == entry["index"] and previous != identity:
+                        raise PermanentError("Conversion output changed during recovery. Source retained.")
+                    if previous != identity:
+                        await save(status, upload_identity=identity)
+                if job["split_size"] and item["size"] > job["split_size"]:
+                    await wait_space(status, reserve + split_space(
+                        item["size"], job["split_size"], job.get("media_split")))
                 status.phase = MirrorStatus.STATUS_UPLOAD
-            await uploader.upload(entry, path)
+                await uploader.upload(item, payload)
             # Persist completion *before* deleting local file. Keep existing payload
             # until the entire batch has detached (pieces can span file boundaries).
             result = await status.jobs.update_one(
@@ -564,7 +601,7 @@ async def run_cycle(qb, status, receipts):
                 raise Cancelled()
             job["done"].append(entry["index"])
             job["completed_bytes"] += entry["size"]
-    await publish_progress(status)
+            await publish_progress(status)
     await qb.detach(job["_id"], batch_dir)
     await asyncio.to_thread(rmtree, batch_dir)
     if len(job["done"]) == job["total_files"]:
@@ -583,10 +620,6 @@ async def process(job, jobs, receipts):
     status.runner = asyncio.current_task()
     success = False
     try:
-        resume = job["status"] != "queued"
-        if resume and not job.get("last_warning"):
-            await notice(job, f"🔄 <b>Auto Cycle resumed</b> · <code>{job['_id'][:8]}</code>\n"
-                              f"Confirmed files: {len(job['done'])}/{job['total_files']}")
         async with Qbit.session_context() as session:
             qb = Qbit(session)
             try:

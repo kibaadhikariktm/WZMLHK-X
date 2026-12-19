@@ -1,0 +1,490 @@
+"""Offline Auto Cycle tests. Run python3 tests/test_auto_cycle.py.
+
+Use small fake DB/qB/Telegram adapters; never contact actual services.
+"""
+import sys
+import types
+import importlib
+import importlib.util
+import asyncio
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import AsyncMock
+from contextlib import asynccontextmanager
+from copy import deepcopy
+
+ROOT = Path(__file__).resolve().parents[1]
+# Load the pure helpers without importing the application's global startup.
+for name, path in {
+    "bot": ROOT / "bot",
+    "bot.helper": ROOT / "bot/helper",
+}.items():
+    module = types.ModuleType(name)
+    module.__path__ = [str(path)]
+    sys.modules[name] = module
+from bot.helper.auto_cycle.planner import (
+    GIB, plan_batch, normalize_files, safe_path, parse_batch, write_part, part_count,
+)
+from bot.helper.auto_cycle.qbit import Qbit
+
+
+class PlannerTests(unittest.TestCase):
+    def test_disk_bounds_and_files(self):
+        files = [{"index": i, "name": str(i), "size": 10 * GIB} for i in range(100)]
+        batch = plan_batch(files, {0, 1}, 80*GIB, 20*GIB, 50*GIB, 64, 4*1024**2, 2*GIB)
+        self.assertEqual([f["index"] for f in batch], [2,3,4,5,6])
+        self.assertLessEqual(sum(f["size"] for f in batch)+2*GIB+2*4*1024**2*len(batch), 60*GIB)
+        self.assertEqual(plan_batch(files, set(), 20*GIB, 20*GIB, 50*GIB, 64, 1024), [])
+        self.assertEqual(len(plan_batch(files, set(), 80*GIB, 20*GIB, None, 1, 1024)), 1)
+
+    def test_oversize_file_skipped_until_fits(self):
+        files = [{"index": 0, "name": "large", "size": 500*GIB},
+                 {"index": 1, "name": "small", "size": 2*GIB}]
+        self.assertEqual(plan_batch(files, set(), 10*GIB, 2*GIB, 50*GIB, 64, 1024), [files[1]])
+        self.assertEqual(plan_batch(files, {1}, 600*GIB, 2*GIB, 50*GIB, 64, 1024), [files[0]])
+
+    def test_invalid_paths_and_manifest(self):
+        with tempfile.TemporaryDirectory() as d:
+            for name in ("../a", "/abc", "a/../../b", "a\\b", "a//b"):
+                with self.assertRaises(ValueError):
+                    safe_path(d, name)
+            Path(d, "link").symlink_to("/tmp")
+            with self.assertRaises(ValueError):
+                safe_path(d, "link/x")
+            self.assertEqual(normalize_files([{"name":"ok/a","size":8,"index":3}],d),
+                             [{"name":"ok/a","size":8,"index":3}])
+            with self.assertRaises(ValueError):
+                normalize_files([{"name":"a","size":1,"index":1},{"name":"b","size":1,"index":1}],d)
+
+    def test_split_reconstruct(self):
+        self.assertEqual(parse_batch(True), (50*GIB,64))
+        self.assertEqual(parse_batch("1f"),(None,1))
+        self.assertEqual(parse_batch("25"),(25*GIB,64))
+        with self.assertRaises(ValueError): parse_batch("-1")
+        with tempfile.TemporaryDirectory() as d:
+            original=Path(d,"original")
+            original.write_bytes(b"abcdef"*10000)
+            parts=[]
+            for i in range(part_count(original.stat().st_size,17000)):
+                p=Path(d,str(i))
+                write_part(original,p,i*17000,min(17000,original.stat().st_size-i*17000))
+                parts.append(p.read_bytes())
+            self.assertEqual(b"".join(parts),original.read_bytes())
+
+
+class FakeQbit(Qbit):
+    def __init__(self):
+        self.rows=[{"index":i,"priority":1} for i in range(4)]
+        self.calls=[]
+    async def post(self, route, **kwargs):
+        self.calls.append((route,kwargs))
+        if route=="torrents/filePrio":
+            for row in self.rows:
+                if row["index"] in map(int,kwargs["id"].split("|")):
+                    row["priority"]=int(kwargs["priority"])
+    async def files(self, hash_, indexes=None):
+        return deepcopy(self.rows)
+
+
+class QbitTests(unittest.IsolatedAsyncioTestCase):
+    async def test_selection_verified(self):
+        q=FakeQbit()
+        await q.select("hash", q.rows, [{"index":2}])
+        self.assertEqual([r["priority"] for r in q.rows],[0,0,1,0])
+        self.assertFalse(any(c[0]=="torrents/start" for c in q.calls))
+
+
+# Minimal service stubs for upload adapter and controller; no real credentials.
+def stub(name, **attrs):
+    m=types.ModuleType(name)
+    m.__dict__.update(attrs)
+    sys.modules[name]=m
+    return m
+
+
+class FloodWait(Exception):
+    value=0
+
+
+class HttpError(Exception):
+    pass
+
+
+class FakeReceipts:
+    def __init__(self): self.rows={}
+    async def find_one(self, query):
+        row=self.rows.get(query["_id"])
+        if row and all(row.get(k)==v for k,v in query.items()):
+            return deepcopy(row)
+    async def update_one(self, query, update, **kwargs):
+        self.rows.setdefault(query["_id"],{"_id":query["_id"]}).update(deepcopy(update["$set"]))
+        return types.SimpleNamespace(matched_count=1)
+
+
+stub("pyrogram", __path__=[])
+stub("pyrogram.errors", FloodWait=FloodWait)
+stub("googleapiclient", __path__=[])
+stub("googleapiclient.errors", HttpError=HttpError)
+stub("googleapiclient.http", MediaFileUpload=object)
+stub("bot.core", __path__=[])
+stub("bot.core.config_manager", BinConfig=types.SimpleNamespace(RCLONE_NAME="rclone"))
+bot=types.SimpleNamespace()
+stub("bot.core.tg_client", TgClient=types.SimpleNamespace(bot=bot))
+stub("bot.helper.mirror_leech_utils", __path__=[])
+stub("bot.helper.mirror_leech_utils.gdrive_utils", __path__=[])
+stub("bot.helper.mirror_leech_utils.gdrive_utils.helper", GoogleDriveHelper=object)
+from bot.helper.auto_cycle.uploads import Uploads
+
+
+class UploadTests(unittest.IsolatedAsyncioTestCase):
+    async def test_restart_after_first_destination(self):
+        receipts=FakeReceipts()
+        primary=AsyncMock(return_value=types.SimpleNamespace(id=91))
+        secondary=AsyncMock(side_effect=RuntimeError("destination unavailable"))
+        bot.send_document=primary
+        bot.copy_message=secondary
+        job={"_id":"a"*32,"kind":"telegram","split_size":100,
+             "destinations":[{"chat":1,"topic":7},{"chat":2,"topic":8}]}
+        with tempfile.TemporaryDirectory() as d:
+            source=Path(d,"file")
+            source.write_bytes(b"data")
+            entry={"index":0,"name":"file","size":4}
+            with self.assertRaises(RuntimeError):
+                await Uploads(job,receipts,Path(d,"parts")).upload(entry,source)
+            self.assertTrue(source.exists())
+            self.assertEqual(receipts.rows[job["_id"]+":tg:0:0:0"]["state"],"confirmed")
+            self.assertEqual(receipts.rows[job["_id"]+":tg:0:0:1"]["state"],"sending")
+            bot.copy_message=AsyncMock(return_value=types.SimpleNamespace(id=92))
+            await Uploads(job,receipts,Path(d,"parts")).upload(entry,source)
+            primary.assert_awaited_once()
+            self.assertEqual(bot.copy_message.await_args.kwargs["message_thread_id"],8)
+            self.assertEqual(bot.copy_message.await_args.kwargs["message_id"],91)
+            self.assertTrue(source.exists())
+
+    async def test_low_memory_split_and_resume(self):
+        receipts=FakeReceipts()
+        content=[]
+        async def send(**kw):
+            content.append(Path(kw["document"]).read_bytes())
+            return types.SimpleNamespace(id=len(content))
+        bot.send_document=AsyncMock(side_effect=send)
+        job={"_id":"b"*32,"kind":"telegram","split_size":4,
+             "destinations":[{"chat":1,"topic":5}]}
+        with tempfile.TemporaryDirectory() as d:
+            source=Path(d,"file")
+            source.write_bytes(b"abcdefghij")
+            entry={"index":0,"name":"file","size":10}
+            uploader=Uploads(job,receipts,Path(d,"parts"))
+            await uploader.upload(entry,source)
+            self.assertEqual(content,[b"abcd",b"efgh",b"ij"])
+            self.assertEqual(list(Path(d,"parts").iterdir()),[])
+            await Uploads(job,receipts,Path(d,"parts")).upload(entry,source)
+            self.assertEqual(bot.send_document.await_count,3)
+            self.assertEqual(source.read_bytes(),b"abcdefghij")
+
+
+
+# Controller orchestration tests use actual run_cycle / checkpoint logic,
+# and replace only the network engines and database with deterministic fakes.
+import logging
+bot_module=sys.modules["bot"]
+bot_module.DOWNLOAD_DIR="/tmp/ac-test-unused"
+bot_module.LOGGER=logging.getLogger("ac-test")
+bot_module.task_dict={}
+bot_module.task_dict_lock=asyncio.Lock()
+bot_module.queue_dict_lock=asyncio.Lock()
+bot_module.non_queued_dl=set()
+bot_module.non_queued_up=set()
+bot_module.intervals={"stopAll":False}
+config=sys.modules["bot.core.config_manager"]
+config.Config=types.SimpleNamespace(STORAGE_LIMIT=0, TORRENT_TIMEOUT=0,
+                                    QUEUE_ALL=0, QUEUE_DOWNLOAD=0, QUEUE_UPLOAD=0)
+config.parse_links_log_id=lambda x: (None,None)
+stub("pymongo", __path__=[],ReturnDocument=types.SimpleNamespace(AFTER=True))
+stub("pymongo.errors", DuplicateKeyError=type("DuplicateKeyError",(Exception,),{}))
+stub("pymongo.write_concern", WriteConcern=lambda **kw:kw)
+stub("bot.helper.ext_utils", __path__=[])
+stub("bot.helper.ext_utils.db_handler", database=types.SimpleNamespace())
+stub("bot.helper.ext_utils.links_utils", is_gdrive_id=lambda _:False,is_rclone_path=lambda _:False)
+stub("bot.helper.ext_utils.task_manager", check_blacklisted_keywords=AsyncMock(return_value=(False,None)),
+     start_from_queued=AsyncMock())
+stub("bot.helper.ext_utils.status_utils", MirrorStatus=types.SimpleNamespace(
+    STATUS_PAUSED="Pause",STATUS_QUEUEDL="QueueDl",STATUS_QUEUEUP="QueueUp",
+    STATUS_DOWNLOAD="Download",STATUS_UPLOAD="Upload"),get_readable_file_size=str)
+stub("bot.helper.telegram_helper", __path__=[])
+stub("bot.helper.telegram_helper.filters", CustomFilters=types.SimpleNamespace())
+stub("bot.helper.telegram_helper.message_utils", send_message=AsyncMock(),delete_links=AsyncMock())
+from bot.helper.auto_cycle import controller
+from unittest.mock import patch
+
+
+class FakeJobs:
+    def __init__(self, job):
+        self.job=deepcopy(job)
+    async def find_one(self, query, *args, **kwargs):
+        if query.get("status")=="cancelled" and self.job["status"]!="cancelled":
+            return None
+        return deepcopy(self.job)
+    async def update_one(self, query, update, **kwargs):
+        if self.job["status"]=="cancelled":
+            return types.SimpleNamespace(matched_count=0)
+        if "done" in query and query["done"]["$ne"] in self.job["done"]:
+            return types.SimpleNamespace(matched_count=0)
+        self.job.update(deepcopy(update.get("$set",{})))
+        for key,value in update.get("$addToSet",{}).items():
+            if value not in self.job[key]: self.job[key].append(value)
+        for key,value in update.get("$inc",{}).items(): self.job[key]+=value
+        return types.SimpleNamespace(matched_count=1)
+
+
+class ControllerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_resume_after_partial_batch(self):
+        files=[{"index":0,"name":"folder/a","size":3},{"index":1,"name":"folder/b","size":4}]
+        job={"_id":"c"*32,"status":"running","created":0,"user_id":1,"chat":1,
+             "message_id":2,"is_leech":True,"name":"test","manifest":"digest",
+             "done":[],"skipped":[],"batch":deepcopy(files),"completed_bytes":0,
+             "total_bytes":7,"total_files":2,"cap":50*GIB,"max_files":64,"split_size":0}
+        jobs=FakeJobs(job)
+        q=types.SimpleNamespace(detach=AsyncMock())
+        uploaded=[]
+        fail=True
+        class Sender:
+            def __init__(self,*args): pass
+            async def upload(self, entry, source):
+                self_test.assertTrue(source.exists())
+                if entry["index"]==1 and fail:
+                    raise RuntimeError("simulated restart/failure")
+                uploaded.append(entry["index"])
+        self_test=self
+        @asynccontextmanager
+        async def slot(*args): yield
+        with tempfile.TemporaryDirectory() as d, patch.object(controller,"ROOT",Path(d)), \
+             patch.object(controller,"metadata",AsyncMock(return_value=({"hash":"h"},files,1024))), \
+             patch.object(controller,"download",AsyncMock()),patch.object(controller,"slot",slot), \
+             patch.object(controller,"Uploads",Sender),patch.object(controller,"publish_progress",AsyncMock()):
+            payload=Path(d,job["_id"],"payload","folder")
+            payload.mkdir(parents=True)
+            (payload/"a").write_bytes(b"abc")
+            (payload/"b").write_bytes(b"1234")
+            status=controller.CycleStatus(job,jobs)
+            with self.assertRaises(RuntimeError):
+                await controller.run_cycle(q,status,None)
+            self.assertEqual(jobs.job["done"],[0])
+            self.assertEqual(jobs.job["completed_bytes"],3)
+            self.assertTrue((payload/"a").exists())
+            self.assertTrue((payload/"b").exists())
+            self.assertEqual(q.detach.await_count,0)
+            fail=False
+            status=controller.CycleStatus(deepcopy(jobs.job),jobs)
+            self.assertTrue(await controller.run_cycle(q,status,None))
+            self.assertEqual(uploaded,[0,1])
+            self.assertEqual(jobs.job["done"],[0,1])
+            self.assertEqual(jobs.job["status"],"completed")
+            self.assertFalse(Path(d,job["_id"]).exists())
+
+    async def test_cancel_is_durable_before_worker_cancel(self):
+        job={"_id":"d"*32,"status":"running","created":0,"user_id":1,"chat":1,
+             "message_id":2,"is_leech":True,"name":"test","done":[],
+             "total_files":1,"total_bytes":1,"completed_bytes":0}
+        jobs=FakeJobs(job)
+        status=controller.CycleStatus(job,jobs)
+        class Runner:
+            def cancel(self):
+                self_test.assertEqual(jobs.job["status"],"cancelled")
+        self_test=self
+        status.runner=Runner()
+        await status.cancel_task()
+        self.assertTrue(status.listener.is_cancelled)
+        with self.assertRaises(controller.Cancelled): await controller.check_cancel(status)
+
+
+import ast
+import os
+from bot.helper.auto_cycle import cycle_args, recover, shutdown
+
+
+def original_function(filename, name, **environment):
+    tree = ast.parse((ROOT / filename).read_text())
+    node = next(n for n in tree.body if getattr(n, "name", None) == name)
+    exec(compile(ast.Module(body=[node], type_ignores=[]), filename, "exec"), environment)
+    return environment[name]
+
+
+class Compatibility(unittest.IsolatedAsyncioTestCase):
+    def test_legacy_parser(self):
+        config = types.SimpleNamespace(DISABLE_MULTI=False, DISABLE_SEED=False, DISABLE_BULK=False)
+        parser = original_function("bot/helper/ext_utils/bot_utils.py", "arg_parser", Config=config)
+        flags = {"link":"", "-up":"", "-sp":0, "-ff":set(), "-s":False, "-d":False}
+        for items in [["magnet:?xt=x", "-s"], ["url", "-ff", "ffmpeg", "-ac", "2"],
+                      ["url", "-up", "remote:dir"], ["url", "-d", "2:60"]]:
+            self.assertIsNone(cycle_args(items,flags))
+        for value in (True, "1f", "20"):
+            link = "magnet:?xt=urn:btih:"+"a"*40+"&dn=name%20file&tr=udp://x"
+            items = [link,"-ac"] + ([] if value is True else [value]) + ["-up","-10012|34"]
+            clean, mode = cycle_args(items,flags)
+            args = deepcopy(flags)
+            parser(clean,args)
+            self.assertEqual((args["link"],args["-up"],mode),(link,"-10012|34",value))
+
+    async def test_clean_with_and_without_staging(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)/"downloads"
+            manager = types.SimpleNamespace(remove_all=AsyncMock())
+            clean = original_function("bot/helper/ext_utils/files_utils.py","clean_all",
+                TorrentManager=manager, LOGGER=logging.getLogger("test"), DOWNLOAD_DIR=str(root),
+                ospath=os.path, aiopath=types.SimpleNamespace(
+                    isdir=AsyncMock(side_effect=os.path.isdir), islink=AsyncMock(side_effect=os.path.islink)),
+                aiomakedirs=AsyncMock(side_effect=os.makedirs),listdir=AsyncMock(side_effect=os.listdir),
+                create_subprocess_exec=asyncio.create_subprocess_exec)
+            root.mkdir()
+            (root/"ordinary").touch()
+            await clean()
+            self.assertEqual(list(root.iterdir()),[])
+            stage=root/".auto-cycle"
+            stage.mkdir()
+            (stage/"checkpoint").write_text("safe")
+            (root/"other").mkdir()
+            (root/".hidden").touch()
+            await clean()
+            self.assertEqual(list(root.iterdir()),[stage])
+            self.assertEqual((stage/"checkpoint").read_text(),"safe")
+            self.assertEqual(manager.remove_all.await_count,2)
+
+    async def test_no_database_no_worker(self):
+        with patch.object(controller.Config,"DATABASE_URL","",create=True), patch.object(
+                controller,"ensure_worker") as start:
+            await recover()
+            start.assert_not_called()
+            await shutdown()
+
+    async def test_no_global_qbit_writes(self):
+        qb=Qbit(None)
+        qb.request=AsyncMock(return_value=b"v5.1.0")
+        qb.get=AsyncMock(return_value={"preallocate_all": True})
+        qb.post=AsyncMock()
+        with self.assertRaises(ValueError):
+            await qb.check_version()
+        qb.post.assert_not_called()
+        qb.get.return_value={"preallocate_all":False}
+        await qb.check_version()
+        qb.post.assert_not_called()
+
+    async def test_unrelated_torrents_untouched(self):
+        qb=Qbit(None)
+        tag="a"*32
+        qb.post=AsyncMock()
+        for tags, path in [(tag,"/ordinary"),("other","/cycle"),(tag+", 123","/cycle")]:
+            qb.info=AsyncMock(return_value={"tags":tags,"save_path":path,"hash":"abc"})
+            with self.assertRaises(RuntimeError):
+                await qb.detach(tag,"/cycle")
+        qb.post.assert_not_called()
+        qb.info=AsyncMock(return_value=None)
+        qb.get=AsyncMock(return_value=[{"hash":"a"*40}])
+        qb.request=AsyncMock()
+        with self.assertRaises(RuntimeError):
+            await qb.add({"_id":tag,"source":"magnet:?xt=urn:btih:"+"a"*40},"/cycle")
+        qb.request.assert_not_called()
+
+    async def test_unverified_selection_never_starts(self):
+        qb=Qbit(None)
+        qb.post=AsyncMock()
+        qb.files=AsyncMock(return_value=[{"index":0,"priority":1},{"index":1,"priority":1}])
+        with patch.object(asyncio,"sleep",AsyncMock()), self.assertRaises(RuntimeError):
+            await qb.select("hash",[{"index":0},{"index":1}],[{"index":0}])
+        self.assertTrue(all(c.args[0]=="torrents/filePrio" for c in qb.post.await_args_list))
+
+    async def test_late_cancel(self):
+        job={"_id":"e"*32,"created":0,"user_id":1,"chat":1,"message_id":2,"is_leech":True}
+        jobs=types.SimpleNamespace(update_one=AsyncMock(return_value=types.SimpleNamespace(matched_count=0)))
+        status=controller.CycleStatus(job,jobs)
+        await status.cancel_task()
+        self.assertFalse(status.listener.is_cancelled)
+        self.assertIn("completed",jobs.update_one.await_args.args[0]["status"]["$nin"])
+        stub("bot.helper.telegram_helper.bot_commands",BotCommands=types.SimpleNamespace(CancelTaskCommand=["cancel","c"]))
+        self.assertEqual(controller.cancel_command(job),"/c_eeeeeeee")
+
+    async def test_queue_released_on_error(self):
+        job={"_id":"d"*32,"status":"running","created":0,"user_id":1,"chat":1,
+             "message_id":2,"is_leech":True}
+        status=controller.CycleStatus(job,FakeJobs(job))
+        bot_module.non_queued_dl.add(42)
+        try:
+            with self.assertRaises(RuntimeError):
+                async with controller.slot(status,"dl"):
+                    self.assertIn(status.mid,bot_module.non_queued_dl)
+                    raise RuntimeError("simulated interruption")
+            self.assertEqual(bot_module.non_queued_dl,{42})
+        finally:
+            bot_module.non_queued_dl.clear()
+
+    async def test_low_disk_releases_slot(self):
+        job={"_id":"d"*32,"status":"running","created":0,"user_id":1,"chat":1,
+             "message_id":2,"is_leech":True}
+        status=controller.CycleStatus(job,FakeJobs(job))
+        with patch.object(controller,"disk_usage",return_value=types.SimpleNamespace(free=1)):
+            with self.assertRaises(RuntimeError):
+                async with controller.slot(status,"up"):
+                    await controller.wait_space(status,2)
+        self.assertNotIn(status.mid,bot_module.non_queued_up)
+
+    async def test_two_batches_with_real_controller_and_uploader(self):
+        # Simulate only the service boundaries. Rebuild in-memory state between batches.
+        class Server(Qbit):
+            def __init__(self):
+                self.started=[]
+                self.state=None
+            async def add(self, job, folder):
+                self.folder=folder
+                self.state="stoppedDL"
+                self.rows=[dict(index=i,size=3,name=str(i),priority=1,progress=0) for i in range(2)]
+            async def owned(self, tag, folder):
+                return dict(hash="abc",name="demo",state=self.state)
+            async def get(self, route, **kwargs):
+                assert route=="torrents/properties"
+                return {"piece_size":1024}
+            async def files(self, h, indexes=None):
+                return [f for f in self.rows if indexes is None or f["index"] in indexes]
+            async def post(self, route, **kwargs):
+                if route=="torrents/filePrio":
+                    for i in kwargs["id"].split("|"):
+                        self.rows[int(i)]["priority"]=int(kwargs["priority"])
+                elif route=="torrents/start":
+                    selected=[f for f in self.rows if f["priority"]]
+                    assert len(selected)==1
+                    row=selected[0]
+                    self.started.append(row["index"])
+                    (self.folder/row["name"]).write_bytes(b"abc")
+                    row["progress"]=1
+                    self.state="stalledUP"
+                elif route=="torrents/stop":
+                    self.state="stoppedUP"
+                else:
+                    raise AssertionError(route)
+            async def detach(self,*args):
+                self.state=None
+        job=dict(_id="f"*32,status="running",created=0,user_id=1,chat=1,message_id=2,
+                 is_leech=True,kind="telegram",torrent=b"demo",sudo=True,blacklist=[],
+                 excluded=[],destinations=[{"chat":1,"topic":5}],split_size=8,
+                 skipped=[],done=[],batch=[],completed_bytes=0,total_bytes=0,total_files=0,
+                 max_files=1,cap=None)
+        jobs=FakeJobs(job)
+        qb=Server()
+        receipts=FakeReceipts()
+        sent=AsyncMock(return_value=types.SimpleNamespace(id=80))
+        with tempfile.TemporaryDirectory() as d, patch.object(controller,"ROOT",Path(d)), \
+             patch.object(controller,"publish_progress",AsyncMock()), \
+             patch.object(controller,"disk_usage",return_value=types.SimpleNamespace(free=10*GIB)), \
+             patch.object(bot,"send_document",sent,create=True):
+            for expected in [False,True]:
+                cycle=controller.CycleStatus(deepcopy(jobs.job),jobs)
+                self.assertEqual(await controller.run_cycle(qb,cycle,receipts),expected)
+                self.assertFalse((Path(d)/job["_id"]/"payload").exists())
+            self.assertEqual(qb.started,[0,1])
+            self.assertEqual(sent.await_count,2)
+            self.assertEqual(sent.await_args.kwargs["message_thread_id"],5)
+            self.assertEqual(jobs.job["completed_bytes"],6)
+            self.assertEqual(jobs.job["status"],"completed")
+
+if __name__=="__main__":
+    unittest.main(verbosity=2)

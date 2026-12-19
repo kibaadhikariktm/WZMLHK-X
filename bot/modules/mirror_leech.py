@@ -163,8 +163,24 @@ class Mirror(TaskListener):
             "-seedr": False,
         }
 
-        arg_parser(input_list[1:], args)
+        if self.is_qbit and "-ac" in input_list[1:]:
+            from ..helper.auto_cycle import cycle_args
 
+            cycle = cycle_args(input_list[1:], args)
+            if cycle is not None:
+                items, value = cycle
+                arg_parser(items, args)
+                args["-ac"] = value
+                try:
+                    from ..helper.auto_cycle.controller import start_cycle
+                except ImportError:
+                    LOGGER.exception("Auto Cycle unavailable")
+                    await send_message(self.message, "Auto Cycle is unavailable. Check the bot logs.")
+                    return
+                await start_cycle(self, args)
+                return
+
+        arg_parser(input_list[1:], args)
         if Config.DISABLE_BULK and args.get("-b", False):
             await send_message(self.message, "Bulk downloads are currently disabled.")
             return

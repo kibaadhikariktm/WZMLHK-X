@@ -1,0 +1,252 @@
+"""One file at a time; no media processing or in-memory payload buffering."""
+import asyncio
+import hashlib
+from html import escape
+from pathlib import Path, PurePosixPath
+from threading import Event
+from contextlib import suppress
+
+from pyrogram.errors import FloodWait
+from googleapiclient.errors import HttpError
+from googleapiclient.http import MediaFileUpload
+
+from ...core.config_manager import BinConfig
+from ...core.tg_client import TgClient
+from ..mirror_leech_utils.gdrive_utils.helper import GoogleDriveHelper
+from .planner import part_count, write_part
+
+
+async def flood_retry(fn, **kwargs):
+    while True:
+        try:
+            return await fn(**kwargs)
+        except FloodWait as exc:
+            await asyncio.sleep(exc.value + 1)
+
+
+class Uploads:
+    def __init__(self, job, receipts, temp_dir):
+        self.job = job
+        self.receipts = receipts
+        self.temp_dir = temp_dir
+        self.drive = None
+
+    def key(self, suffix):
+        return f'{self.job["_id"]}:{suffix}'
+
+    async def record(self, key, **fields):
+        await self.receipts.update_one(
+            {"_id": key}, {"$set": {"job": self.job["_id"], **fields}}, upsert=True
+        )
+
+    async def upload(self, entry, source):
+        if self.job["kind"] == "telegram":
+            await self.telegram(entry, source)
+        elif self.job["kind"] == "rclone":
+            await self.rclone(entry, source)
+        else:
+            await self.gdrive(entry, source)
+
+    async def telegram(self, entry, source):
+        size, index = entry["size"], entry["index"]
+        split = self.job["split_size"]
+        if not size:
+            raise ValueError("Telegram cannot upload a zero-byte file; use -ac with mirror.")
+        count = part_count(size, split)
+        self.temp_dir.mkdir(parents=True, exist_ok=True)
+        for part in range(count):
+            primary = None
+            payload = source
+            if count > 1:
+                # Isolated scratch path, only one split part on disk at a time.
+                part_name = f"{source.name}.{part+1:0{max(3, len(str(count)))}d}"
+                payload = self.temp_dir / part_name
+            try:
+                for n, dest in enumerate(self.job["destinations"]):
+                    key = self.key(f"tg:{index}:{part}:{n}")
+                    receipt = await self.receipts.find_one({"_id": key})
+                    if receipt and receipt.get("state") == "confirmed":
+                        if n == 0:
+                            primary = receipt
+                        continue
+                    await self.record(key, state="sending")
+                    kwargs = {"chat_id": dest["chat"], "disable_notification": True}
+                    if dest.get("topic"):
+                        kwargs["message_thread_id"] = dest["topic"]
+                    if primary is not None:
+                        # Prefer server-side copy; no second local-file upload.
+                        sent = await flood_retry(
+                            TgClient.bot.copy_message, from_chat_id=primary["chat"],
+                            message_id=primary["message_id"], **kwargs,
+                        )
+                    else:
+                        if count > 1 and not payload.exists():
+                            writing = asyncio.create_task(asyncio.to_thread(
+                                write_part, source, payload, part * split,
+                                min(split, size - part * split),
+                            ))
+                            try:
+                                await asyncio.shield(writing)
+                            except asyncio.CancelledError:
+                                with suppress(Exception):
+                                    await writing
+                                raise
+                        caption = f'Auto Cycle {self.job["_id"][:8]} · {index + 1}'
+                        if count > 1:
+                            caption += f" · Part {part+1}/{count}"
+                        caption += "\n" + escape(entry["name"][:350])
+                        sent = await flood_retry(
+                            TgClient.bot.send_document, document=str(payload),
+                            caption=caption, **kwargs,
+                        )
+                    if not sent or not getattr(sent, "id", None):
+                        raise RuntimeError("Telegram did not confirm delivery")
+                    primary_data = {"chat": dest["chat"], "message_id": sent.id,
+                                    "state": "confirmed"}
+                    await self.record(key, **primary_data)
+                    if n == 0:
+                        primary = primary_data
+            finally:
+                if payload != source:
+                    payload.unlink(missing_ok=True)
+
+    async def rclone(self, entry, source):
+        key = self.key(f"rc:{entry['index']}")
+        if (await self.receipts.find_one({"_id": key, "state": "confirmed"})):
+            return
+        dest = self.job["remote"].rstrip("/") + "/" + self.job["folder"] + "/" + entry["name"]
+        # remote: needs no leading slash (different backends interpret it differently).
+        if self.job["remote"].endswith(":"):
+            dest = self.job["remote"] + self.job["folder"] + "/" + entry["name"]
+        await self.record(key, state="sending", destination=dest)
+        proc = await asyncio.create_subprocess_exec(
+            BinConfig.RCLONE_NAME, "copyto", str(source), dest,
+            "--config", self.job["rclone_config"], "--immutable",
+            "--transfers", "1", "--checkers", "1", "--buffer-size", "4M",
+            "--multi-thread-streams", "0", "--drive-chunk-size", "8M",
+            "--s3-upload-concurrency", "1", "--log-level", "ERROR",
+            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+        )
+        try:
+            code = await proc.wait()
+        except asyncio.CancelledError:
+            if proc.returncode is None:
+                proc.terminate()
+                try:
+                    await asyncio.wait_for(proc.wait(), 5)
+                except asyncio.TimeoutError:
+                    proc.kill()
+                    await proc.wait()
+            raise
+        if code:
+            raise RuntimeError(f"Rclone transfer failed (exit {code}); local file retained.")
+        await self.record(key, state="confirmed", destination=dest)
+
+    def drive_service(self):
+        helper = GoogleDriveHelper()
+        target = self.job["drive_id"]
+        if target.startswith("mtp:"):
+            helper.token_path = f'tokens/{self.job["user_id"]}.pickle'
+            helper.use_sa = False
+            target = target[4:]
+        elif target.startswith("tp:"):
+            helper.use_sa = False
+            target = target[3:]
+        elif target.startswith("sa:"):
+            helper.use_sa = True
+            target = target[3:]
+        service = helper.authorize()
+        if target == "root":
+            target = service.files().get(fileId="root", fields="id").execute()["id"]
+        return service, target
+
+    async def drive_id(self, key):
+        receipt = await self.receipts.find_one({"_id": key})
+        if receipt and receipt.get("remote_id"):
+            return receipt["remote_id"]
+        service, _ = self.drive
+        ids = await asyncio.to_thread(
+            lambda: service.files().generateIds(count=1, space="drive").execute()
+        )
+        remote_id = ids["ids"][0]
+        await self.record(key, remote_id=remote_id, state="sending")
+        return remote_id
+
+    def drive_get(self, remote_id):
+        service, _ = self.drive
+        try:
+            return service.files().get(
+                fileId=remote_id, fields="id,size,name,parents,mimeType,trashed",
+                supportsAllDrives=True,
+            ).execute()
+        except HttpError as exc:
+            if exc.resp.status == 404:
+                return None
+            raise
+
+    async def gdrive(self, entry, source):
+        if self.drive is None:
+            self.drive = await asyncio.to_thread(self.drive_service)
+        service, parent = self.drive
+        prefix = ""
+        for component in (self.job["folder"], *PurePosixPath(entry["name"]).parts[:-1]):
+            prefix += "/" + component
+            key = self.key("dir:" + hashlib.sha256(prefix.encode()).hexdigest())
+            remote_id = await self.drive_id(key)
+            found = await asyncio.to_thread(self.drive_get, remote_id)
+            if found is None:
+                found = await asyncio.to_thread(
+                    lambda: service.files().create(
+                        body={"id": remote_id, "name": component, "parents": [parent],
+                              "mimeType": "application/vnd.google-apps.folder"},
+                        supportsAllDrives=True, fields="id,name,parents,mimeType,trashed",
+                    ).execute()
+                )
+            if (found.get("trashed") or found.get("name") != component
+                    or parent not in found.get("parents", [])
+                    or found.get("mimeType") != "application/vnd.google-apps.folder"):
+                raise RuntimeError("Drive folder reconciliation failed")
+            await self.record(key, state="confirmed", remote_id=remote_id)
+            parent = remote_id
+        key = self.key(f"gd:{entry['index']}")
+        remote_id = await self.drive_id(key)
+        found = await asyncio.to_thread(self.drive_get, remote_id)
+        if found is None:
+            stopped = Event()
+            def transfer():
+                media = MediaFileUpload(str(source), resumable=bool(entry["size"]),
+                                        chunksize=8 * 1024 ** 2)
+                request = service.files().create(
+                    body={"id": remote_id, "name": source.name, "parents": [parent]},
+                    media_body=media, supportsAllDrives=True,
+                    fields="id,size,name,parents,mimeType,trashed",
+                )
+                try:
+                    if not entry["size"]:
+                        return request.execute()
+                    response = None
+                    while response is None:
+                        if stopped.is_set():
+                            raise RuntimeError("Drive transfer stopped")
+                        _, response = request.next_chunk(num_retries=3)
+                    return response
+                finally:
+                    # MediaFileUpload holds an open handle.
+                    stream = media.stream()
+                    if stream:
+                        stream.close()
+            task = asyncio.create_task(asyncio.to_thread(transfer))
+            try:
+                found = await asyncio.shield(task)
+            except asyncio.CancelledError:
+                stopped.set()
+                try:
+                    await task
+                except Exception:
+                    pass
+                raise
+        if (found.get("trashed") or found.get("name") != source.name
+                or parent not in found.get("parents", [])
+                or int(found.get("size", -1)) != entry["size"]):
+            raise RuntimeError("Drive file reconciliation failed; local file retained")
+        await self.record(key, state="confirmed", remote_id=remote_id)

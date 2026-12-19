@@ -66,6 +66,13 @@ async def cancel(_, message):
         else:
             task = await get_task_by_gid(gid)
             if task is None:
+                if Config.DATABASE_URL and len(gid) in (8, 32):
+                    try:
+                        from ..helper.auto_cycle.controller import cancel_persisted
+                        if await cancel_persisted(gid, message):
+                            return
+                    except ImportError:
+                        pass
                 await send_message(message, f"GID: <code>{gid}</code> Not Found.")
                 return
     elif reply_to_id := message.reply_to_message_id:

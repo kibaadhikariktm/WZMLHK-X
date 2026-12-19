@@ -165,6 +165,9 @@ async def confirm_restart(_, query):
         intervals["stopAll"] = True
         restart_message = await send_message(reply_to, "<i>Restarting...</i>")
         await delete_message(message)
+        from ..helper.auto_cycle import shutdown
+
+        await shutdown()
         await TgClient.stop()
         if scheduler.running:
             scheduler.shutdown(wait=False)

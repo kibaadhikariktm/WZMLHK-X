@@ -132,8 +132,18 @@ async def clean_download(opath):
 async def clean_all():
     await TorrentManager.remove_all()
     LOGGER.info("Cleaning Download Directory")
-    await (await create_subprocess_exec("rm", "-rf", DOWNLOAD_DIR)).wait()
+    staging = ospath.join(DOWNLOAD_DIR, ".auto-cycle")
+    if not await aiopath.isdir(staging) or await aiopath.islink(staging):
+        await (await create_subprocess_exec("rm", "-rf", DOWNLOAD_DIR)).wait()
+        await aiomakedirs(DOWNLOAD_DIR, exist_ok=True)
+        return
+    # Auto Cycle owns a durable staging directory. Its MongoDB controller
+    # revalidates downloaded data after a restart and owns its cleanup.
     await aiomakedirs(DOWNLOAD_DIR, exist_ok=True)
+    for name in await listdir(DOWNLOAD_DIR):
+        if name == ".auto-cycle":
+            continue
+        await (await create_subprocess_exec("rm", "-rf", ospath.join(DOWNLOAD_DIR, name))).wait()
 
 
 async def clean_unwanted(opath):

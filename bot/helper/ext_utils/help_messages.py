@@ -8,7 +8,9 @@ mirror = """<b>Send link along with command line or </b>
 /cmd -n new name -e -up upload destination
 
 <b>NOTE:</b>
-1. Commands that start with <b>qb</b> are ONLY for torrents."""
+1. Commands that start with <b>qb</b> are ONLY for torrents.
+2. <code>/qbleech link -ac</code> or <code>/qbmirror link -ac</code>: process one storage-aware batch at a time and resume using MongoDB.
+3. <code>-ac 50</code> sets a preferred batch cap in GiB; <code>-ac 1f</code> selects one file at a time. Auto Cycle does not support seeding, compression, extraction or manual selection."""
 
 yt = """<b>Send link along with command line</b>:
 

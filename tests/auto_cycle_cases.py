@@ -612,5 +612,115 @@ class ConversionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(pair,(entry,source))
 
 
+class UploadCancellationTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.job=dict(_id="a"*32, user_id=1,kind="telegram",split_size=100,
+                      destinations=[dict(chat=1,topic=7),dict(chat=2,topic=8)],
+                      status="running",created=0,chat=1,message_id=42,is_leech=True,
+                      done=[],total_files=1,total_bytes=6,completed_bytes=0)
+        self.jobs=FakeJobs(self.job)
+        self.status=controller.CycleStatus(self.job,self.jobs)
+        self.status.phase=controller.MirrorStatus.STATUS_UPLOAD
+
+    async def test_pyrogram_cancel_during_session_start(self):
+        from functools import wraps
+        from bot.helper.auto_cycle.telegram import TelegramUploader
+        started=asyncio.Event()
+        async def broken_session(**kwargs):
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                raise AttributeError("'NoneType' object has no attribute 'close'")
+        original=TelegramUploader._upload_file
+        @wraps(original)
+        async def unsafe_retry(*args,**kwargs):
+            raise AssertionError("generic retry wrapper should be bypassed")
+        with tempfile.TemporaryDirectory() as d, patch.object(TelegramUploader,"_upload_file",unsafe_retry), \
+             patch.object(bot,"send_video",AsyncMock(side_effect=broken_session),create=True) as send, \
+             patch.object(bot,"copy_message",AsyncMock(),create=True) as copy, \
+             patch.dict(uploader_env,get_document_type=AsyncMock(return_value=(True,True,False))):
+            source=Path(d,"clip.mp4")
+            source.write_bytes(b"sample")
+            receipts=FakeReceipts()
+            up=Uploads(self.job,receipts,Path(d,"scratch"))
+            up.status=self.status
+            task=asyncio.create_task(up.upload(dict(index=0,size=6,name=source.name),source))
+            self.status.runner=task
+            await asyncio.wait_for(started.wait(),2)
+            await self.status.cancel_task()
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(task,2)
+            self.assertEqual(self.jobs.job["status"],"cancelled")
+            self.assertEqual(send.await_count,1)
+            copy.assert_not_awaited()
+            self.assertFalse(any(x["state"]=="confirmed" for x in receipts.rows.values()))
+            self.assertFalse(list(Path(d,"scratch").iterdir()))
+
+    async def test_speed_from_telegram_and_reset(self):
+        clock=[0.]
+        with patch.object(controller,"monotonic",side_effect=lambda:clock[0]):
+            async def send(**kwargs):
+                clock[0]=1.
+                await kwargs["progress"](4,6)
+                self.assertEqual(self.status.upload_rate,4)
+                clock[0]=2.
+                await kwargs["progress"](6,6)
+                self.assertEqual(self.status.upload_rate,2)
+                return types.SimpleNamespace(id=42)
+            with tempfile.TemporaryDirectory() as d, patch.object(bot,"send_document",AsyncMock(side_effect=send),create=True):
+                path=Path(d,"data.txt")
+                path.write_bytes(b"sample")
+                from bot.helper.auto_cycle.telegram import send_file
+                await send_file(self.job,path,self.job["destinations"][0],d,status=self.status)
+            self.assertEqual(self.status.speed(),"2.0/s")
+            clock[0]=12.
+            self.assertEqual(self.status.speed(),"0/s")
+            self.status.reset_upload()
+            self.assertEqual(self.status.upload_rate,0)
+
+    async def test_auto_panel_after_registration(self):
+        msg=types.SimpleNamespace(text="/qbleech magnet:?xt=abc -ac",reply_to_message=None,
+                                  chat=types.SimpleNamespace(id=1),id=42,link=None)
+        listener=types.SimpleNamespace(message=msg,is_qbit=True,is_seedr=False,is_leech=True,
+            user=types.SimpleNamespace(username="test"),user_id=1,blacklisted_keywords=[],
+            excluded_extensions=[],is_cancelled=False,private_output=False,bot_pm=False,
+            user_transmission=False,hybrid_leech=False,smart_autorename=False,name_swap=False,
+            thumbnail_layout="",equal_splits=False,media_split=False,max_split_size=100,
+            leech_dest="",before_start=AsyncMock())
+        helper=sys.modules["bot.helper.telegram_helper.message_utils"]
+        snapshots=[]
+        async def panel(message):
+            snapshots.append([task.phase for task in bot_module.task_dict.values()])
+        jobs=types.SimpleNamespace(insert_one=AsyncMock())
+        with patch.dict(bot_module.task_dict,{},clear=True), patch.object(controller,"ensure_worker"), \
+             patch.object(controller,"collections",return_value=(jobs,None)), \
+             patch.object(controller.Qbit,"check_version",AsyncMock()), \
+             patch.object(controller.CustomFilters,"sudo",AsyncMock(return_value=True),create=True), \
+             patch.object(controller.Config,"DISABLE_TORRENTS",False,create=True), \
+             patch.object(controller.Config,"LINKS_LOG_ID","",create=True), \
+             patch.object(bot,"get_chat",AsyncMock(return_value=msg.chat),create=True), \
+             patch.object(helper,"send_status_message",AsyncMock(side_effect=panel),create=True) as show:
+            await controller.start_cycle(listener,{"link":"magnet:?xt=abc","-ac":True,"-sp":"100"})
+            jobs.insert_one.assert_awaited_once()
+            show.assert_awaited_once_with(msg)
+            self.assertEqual(snapshots, [["QueueDl"]])
+
+    async def test_cancel_aliases_and_reply(self):
+        lookup=AsyncMock(return_value=self.status)
+        cancel=original_function("bot/modules/cancel_task.py","cancel",new_task=lambda f:f,
+            task_dict={self.status.mid:self.status}, task_dict_lock=asyncio.Lock(),
+            BotCommands=types.SimpleNamespace(CancelTaskCommand=["cancel3","c3"]),
+            get_task_by_gid=lookup,Config=types.SimpleNamespace(OWNER_ID=1),
+            record_cancellation=lambda *a,**k:None)
+        self.status.cancel_task=AsyncMock()
+        for command in ["/c3_aaaaaaaa","/cancel3 aaaaaaaa","/cancel3_aaaaaaaa","/cancel3"]:
+            msg=types.SimpleNamespace(from_user=types.SimpleNamespace(id=1),chat=types.SimpleNamespace(id=1),
+                                     text=command,reply_to_message_id=42)
+            await cancel(None,msg)
+        self.assertEqual(self.status.cancel_task.await_count,4)
+        self.assertEqual(lookup.await_count,3)
+
+
 if __name__=="__main__":
     unittest.main(verbosity=2)

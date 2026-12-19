@@ -1,6 +1,7 @@
 """One file at a time; no media processing or in-memory payload buffering."""
 import asyncio
 import hashlib
+import json
 from tempfile import TemporaryDirectory
 from pathlib import Path, PurePosixPath
 from threading import Event
@@ -30,6 +31,7 @@ class Uploads:
         self.receipts = receipts
         self.temp_dir = temp_dir
         self.drive = None
+        self.status = None
 
     def key(self, suffix):
         return f'{self.job["_id"]}:{suffix}'
@@ -75,6 +77,8 @@ class Uploads:
                 payload = self.temp_dir / part_name
             try:
                 for n, dest in enumerate(self.job["destinations"]):
+                    if asyncio.current_task().cancelling() or (self.status and self.status.listener.is_cancelled):
+                        raise asyncio.CancelledError()
                     key = self.key(f"tg:{index}:{part}:{n}")
                     receipt = await self.receipts.find_one({"_id": key})
                     if receipt and receipt.get("state") == "confirmed":
@@ -104,7 +108,7 @@ class Uploads:
                                     await writing
                                 raise
                         sent = await send_file(self.job, payload, dest, self.temp_dir,
-                                               binary=count > 1 and not parts)
+                                               binary=count > 1 and not parts, status=self.status)
                     if not sent or not getattr(sent, "id", None):
                         raise RuntimeError("Telegram did not confirm delivery")
                     primary_data = {"chat": dest["chat"], "message_id": sent.id,
@@ -131,18 +135,29 @@ class Uploads:
             "--transfers", "1", "--checkers", "1", "--buffer-size", "4M",
             "--multi-thread-streams", "0", "--drive-chunk-size", "8M",
             "--s3-upload-concurrency", "1", "--log-level", "ERROR",
-            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+            "--stats", "1s", "--stats-log-level", "ERROR", "--use-json-log",
+            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
         )
         try:
+            # Read bounded chunks so an unusually long log line cannot block the child.
+            pending = b""
+            while chunk := await proc.stderr.read(16384):
+                *lines, pending = (pending + chunk).split(b"\n")
+                if len(pending) > 65536:
+                    pending = b""
+                for line in lines:
+                    if self.status:
+                        with suppress(ValueError, KeyError, TypeError):
+                            self.status.upload_progress(int(json.loads(line)["stats"]["bytes"]))
             code = await proc.wait()
         except asyncio.CancelledError:
             if proc.returncode is None:
                 proc.terminate()
                 try:
-                    await asyncio.wait_for(proc.wait(), 5)
+                    await asyncio.wait_for(proc.communicate(), 5)
                 except asyncio.TimeoutError:
                     proc.kill()
-                    await proc.wait()
+                    await proc.communicate()
             raise
         if code:
             raise RuntimeError(f"Rclone transfer failed (exit {code}); local file retained.")
@@ -219,6 +234,7 @@ class Uploads:
         found = await asyncio.to_thread(self.drive_get, remote_id)
         if found is None:
             stopped = Event()
+            loop = asyncio.get_running_loop()
             def transfer():
                 media = MediaFileUpload(str(source), resumable=bool(entry["size"]),
                                         chunksize=8 * 1024 ** 2)
@@ -234,7 +250,9 @@ class Uploads:
                     while response is None:
                         if stopped.is_set():
                             raise RuntimeError("Drive transfer stopped")
-                        _, response = request.next_chunk(num_retries=3)
+                        progress, response = request.next_chunk(num_retries=3)
+                        if progress and self.status:
+                            loop.call_soon_threadsafe(self.status.upload_progress, progress.resumable_progress)
                     return response
                 finally:
                     # MediaFileUpload holds an open handle.

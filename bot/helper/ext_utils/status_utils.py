@@ -245,8 +245,9 @@ async def get_readable_message(sid, is_user, page_no=1, status="All", page_step=
             msg += f"\n┠ <b>Files</b> → <i>{task.cycle_files()}</i>"
             msg += f"\n┠ <b>Uploaded</b> → <i>{task.processed_bytes()} / {task.size()}</i>"
             msg += f"\n┠ <b>Status</b> → <b>{tstatus}</b>"
-            if tstatus == MirrorStatus.STATUS_DOWNLOAD:
-                msg += f"\n┠ <b>Speed</b> → <i>{task.speed()}</i>"
+            if tstatus in (MirrorStatus.STATUS_DOWNLOAD, MirrorStatus.STATUS_UPLOAD):
+                label = "Upload Speed" if tstatus == MirrorStatus.STATUS_UPLOAD else "Download Speed"
+                msg += f"\n┠ <b>{label}</b> → <i>{task.speed()}</i>"
             msg += f"\n┠ <b>Elapsed</b> → <i>{get_readable_time(elapsed)}</i>"
         elif (
             tstatus not in [MirrorStatus.STATUS_SEED, MirrorStatus.STATUS_QUEUEUP]

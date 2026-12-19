@@ -246,6 +246,12 @@ async def start_cycle(listener, args):
             queued.phase = MirrorStatus.STATUS_QUEUEDL
             task_dict[queued.mid] = queued
     ensure_worker()
+    if not getattr(listener, "is_rss", False):
+        try:
+            from ..telegram_helper.message_utils import send_status_message
+            await send_status_message(msg)
+        except Exception:
+            LOGGER.exception("Could not open Auto Cycle status panel")
     if Config.LINKS_LOG_ID:
         try:
             chat, log_topic = parse_links_log_id(Config.LINKS_LOG_ID)
@@ -265,7 +271,7 @@ class CycleStatus:
         self.mid = -int(job["_id"][:15], 16)
         self.phase = MirrorStatus.STATUS_PAUSED
         self.dlspeed = 0
-        self.current_progress = 0
+        self.reset_upload()
         name = escape(job.get("username") or str(job["user_id"]))
         user = SimpleNamespace(id=job["user_id"], mention=lambda **_: name)
         message = SimpleNamespace(
@@ -295,7 +301,27 @@ class CycleStatus:
         return f"{100 * self.job['completed_bytes'] / max(1, self.job['total_bytes']):.1f}%"
     def processed_bytes(self): return get_readable_file_size(self.job["completed_bytes"])
     def size(self): return get_readable_file_size(self.job["total_bytes"])
-    def speed(self): return f"{get_readable_file_size(self.dlspeed)}/s"
+    def reset_upload(self):
+        self.upload_time = self.last_update = monotonic()
+        self.upload_bytes = self.upload_rate = 0
+
+    def upload_progress(self, current):
+        now = monotonic()
+        if current < self.upload_bytes:
+            self.reset_upload()
+            return
+        delta = now - self.upload_time
+        if delta >= 0.4 or (not self.upload_rate and delta >= 0.05):
+            self.upload_rate = (current - self.upload_bytes) / delta
+            self.upload_time, self.upload_bytes = now, current
+        self.last_update = now
+
+    def speed(self):
+        if self.phase == MirrorStatus.STATUS_UPLOAD:
+            rate = self.upload_rate if monotonic() - self.last_update < 8 else 0
+            return f"{get_readable_file_size(rate)}/s"
+        return f"{get_readable_file_size(self.dlspeed)}/s"
+
     def eta(self): return "-"
     async def cancel_task(self):
         # Persist cancellation before stopping any active operation.
@@ -306,8 +332,11 @@ class CycleStatus:
         if not result.matched_count:
             return
         self.listener.is_cancelled = True
-        if self.runner:
-            self.runner.cancel()
+        # A queued placeholder may have become an active runner during the DB write.
+        active = ACTIVE.get(self.gid(), self)
+        active.listener.is_cancelled = True
+        if active.runner:
+            active.runner.cancel()
         else:
             async with task_dict_lock:
                 if task_dict.get(self.mid) is self:
@@ -555,6 +584,7 @@ async def run_cycle(qb, status, receipts):
         status.phase = MirrorStatus.STATUS_UPLOAD
         status.dlspeed = 0
         uploader = Uploads(job, receipts, scratch)
+        uploader.status = status
         rule = job.get("convert_video")
         names = set()
         if rule:
@@ -590,7 +620,9 @@ async def run_cycle(qb, status, receipts):
                     await wait_space(status, reserve + split_space(
                         item["size"], job["split_size"], job.get("media_split")))
                 status.phase = MirrorStatus.STATUS_UPLOAD
+                status.reset_upload()
                 await uploader.upload(item, payload)
+                await check_cancel(status)
             # Persist completion *before* deleting local file. Keep existing payload
             # until the entire batch has detached (pieces can span file boundaries).
             result = await status.jobs.update_one(
@@ -645,6 +677,8 @@ async def process(job, jobs, receipts):
                     await notice(job, f"❌ <b>Auto Cycle stopped</b> · {escape(str(exc)[:300])}")
                     return
                 except Exception as exc:
+                    if status.listener.is_cancelled or asyncio.current_task().cancelling():
+                        raise asyncio.CancelledError() from exc
                     with suppress(Exception):
                         await qb.detach(job["_id"], folder_for(job) / "payload")
                     # A network failure may happen after MongoDB commits an update.

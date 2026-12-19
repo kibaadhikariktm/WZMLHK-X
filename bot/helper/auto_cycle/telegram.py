@@ -1,5 +1,6 @@
 """Bridge the normal Telegram uploader to Auto Cycle's durable destinations."""
-from asyncio import CancelledError
+from asyncio import CancelledError, current_task
+from inspect import unwrap
 from contextlib import suppress
 from mimetypes import guess_type
 from pathlib import Path
@@ -12,9 +13,29 @@ from ...core.tg_client import TgClient
 from ..mirror_leech_utils.upload_utils.telegram_uploader import TelegramUploader
 
 
+def check_stopped(status):
+    if current_task().cancelling() or (status and status.listener.is_cancelled):
+        raise CancelledError()
+
+
+class CycleUploader(TelegramUploader):
+    # The ordinary retry decorator also retries cancellation. Use its original
+    # method body, including media fallback. The cycle worker owns retries.
+    async def _upload_file(self, *args, **kwargs):
+        check_stopped(self.cycle)
+        return await unwrap(TelegramUploader._upload_file)(self, *args, **kwargs)
+
+    async def _upload_progress(self, current, total):
+        check_stopped(self.cycle)
+        if self.cycle:
+            self.cycle.upload_progress(current)
+        await super()._upload_progress(current, total)
+
+
 class Destination:
     """A reply target which survives deletion of the original command message."""
-    def __init__(self, client, target):
+    def __init__(self, client, target, status=None):
+        self.status = status
         self.client = client
         self.chat = SimpleNamespace(id=target["chat"])
         self.topic = target.get("topic")
@@ -23,7 +44,18 @@ class Destination:
         kwargs.pop("quote", None)
         if self.topic:
             kwargs["message_thread_id"] = self.topic
-        return await getattr(self.client, method)(chat_id=self.chat.id, **kwargs)
+        check_stopped(self.status)
+        if self.status:
+            self.status.reset_upload()
+        try:
+            result = await getattr(self.client, method)(chat_id=self.chat.id, **kwargs)
+        except Exception:
+            # Session.stop() may replace CancelledError with an AttributeError.
+            # Restore cancellation before the normal uploader handles errors.
+            check_stopped(self.status)
+            raise
+        check_stopped(self.status)
+        return result
 
     async def reply_video(self, **kwargs):
         return await self.send("send_video", **kwargs)
@@ -42,7 +74,8 @@ async def fail(reason):
     raise RuntimeError(reason)
 
 
-async def send_file(job, payload, target, scratch, binary=False):
+async def send_file(job, payload, target, scratch, binary=False, status=None):
+    check_stopped(status)
     uid = job["user_id"]
     settings = user_data.get(uid, {})
     use_user = job.get("user_transmission", False) and (
@@ -78,13 +111,14 @@ async def send_file(job, payload, target, scratch, binary=False):
                     listener.file_details["smart_metadata"] = {path.name: metadata}
             except Exception as exc:
                 LOGGER.warning("Auto Cycle smart rename skipped: %s", type(exc).__name__)
-        uploader = TelegramUploader(listener, folder)
+        uploader = CycleUploader(listener, folder)
+        uploader.cycle = status
         await uploader._user_settings()
         # The controller owns destination copies and receipts. Album regrouping
         # would replace message IDs that have already been checkpointed.
         uploader._bot_pm = uploader._private_output = uploader._media_group = False
         uploader._up_path = str(path)
-        uploader._sent_msg = Destination(client, target)
+        uploader._sent_msg = Destination(client, target, status)
         caption = await uploader._prepare_file(path.name, folder)
         if not await uploader._upload_file(caption, path.name, str(path)):
             raise RuntimeError("Telegram upload was interrupted.")

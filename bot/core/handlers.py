@@ -1,5 +1,6 @@
 # ruff: noqa: F403, F405
 
+from re import escape as regex_escape
 from pyrogram.filters import command, regex
 from pyrogram.handlers import CallbackQueryHandler, EditedMessageHandler, MessageHandler
 from pyrogram.types import BotCommand
@@ -63,7 +64,10 @@ def add_handlers():
     TgClient.bot.add_handler(
         MessageHandler(
             cancel,
-            filters=regex(rf"^/{BotCommands.CancelTaskCommand[1]}?(?:_\w+).*$")
+            filters=(
+                regex(rf"^/(?:{regex_escape(BotCommands.CancelTaskCommand[1])}|{regex_escape(BotCommands.CancelTaskCommand[0])})_[\w-]+(?:@\w+)?\s*$")
+                | command(BotCommands.CancelTaskCommand, case_sensitive=True)
+            )
             & CustomFilters.authorized,
         )
     )

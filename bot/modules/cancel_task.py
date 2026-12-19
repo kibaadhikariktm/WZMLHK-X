@@ -54,12 +54,15 @@ def record_cancellation(task, actor, method, is_sudo=False):
 @new_task
 async def cancel(_, message):
     user_id = (message.from_user or message.sender_chat).id
-    msg = message.text.split("_", maxsplit=1)
-    if len(msg) > 1:
-        cmd_data = msg[1].split("@", maxsplit=1)
-        if len(cmd_data) > 1 and cmd_data[1].strip() != TgClient.BNAME:
-            return
-        gid = cmd_data[0]
+    words = message.text.strip().split()
+    cmd, _, username = words[0].partition("@")
+    if username and username.lower() != TgClient.BNAME.lower():
+        return
+    gid = next((cmd[len(alias)+2:] for alias in BotCommands.CancelTaskCommand
+                if cmd.startswith(f"/{alias}_")), "")
+    if not gid and len(words) == 2:
+        gid = words[1]
+    if gid and all(c.isalnum() or c in "_-" for c in gid):
         if len(gid) == 6:
             multi_tags.discard(gid)
             return
@@ -75,13 +78,20 @@ async def cancel(_, message):
                         pass
                 await send_message(message, f"GID: <code>{gid}</code> Not Found.")
                 return
-    elif reply_to_id := message.reply_to_message_id:
+    elif len(words) == 1 and (reply_to_id := message.reply_to_message_id):
         async with task_dict_lock:
-            task = task_dict.get(reply_to_id)
+            task = next((item for item in task_dict.values()
+                         if callable(getattr(item, "cycle_files", None))
+                         and item.listener.message.id == reply_to_id
+                         and item.listener.message.chat.id == message.chat.id), None)
+            if task is None:
+                task = task_dict.get(reply_to_id)
+                if task and task.listener.message.chat.id != message.chat.id:
+                    task = None
         if task is None:
             await send_message(message, "This is not an active task!")
             return
-    elif len(msg) == 1:
+    else:
         msg = (
             "Reply to an active Command message which was used to start the download"
             f" or send <code>/{BotCommands.CancelTaskCommand[0]} GID</code> to cancel it!"

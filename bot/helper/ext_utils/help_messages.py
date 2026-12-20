@@ -197,9 +197,10 @@ convert_media = """<b>Convert Media</b>: -ca -cv
 /cmd link -cv mkv - webm flv (convert all videos to mp4 except webm and flv)"""
 
 force_start = """<b>Force Start</b>: -f -fd -fu
-/cmd link -f (force download and upload)
-/cmd link -fd (force download only)
-/cmd link -fu (force upload directly after download finish)"""
+Queue limits still apply.
+/cmd link -f (prioritize download and upload)
+/cmd link -fd (prioritize download only)
+/cmd link -fu (prioritize upload only)"""
 
 gdrive = """<b>Gdrive</b>: link
 If DEFAULT_UPLOAD is `rc` then you can pass up: `gd` to upload using gdrive tools to GDRIVE_ID.
@@ -391,8 +392,6 @@ PASSWORD_ERROR_MESSAGE = """
 
 
 def get_bot_commands():
-    from ...core.plugin_manager import get_plugin_manager
-
     static_commands = {
         "Mirror": "[link/file] Mirror to Upload Destination",
         "QbMirror": "[magnet/torrent] Mirror to Upload Destination using qbit",
@@ -404,7 +403,7 @@ def get_bot_commands():
         "YtdlLeech": "[link] Leech YouTube, m3u8, Social Media and yt-dlp supported urls",
         "Clone": "[link] Clone files/folders to GDrive",
         "UserSet": "User personal settings",
-        "ForceStart": "[gid/reply] Force start from queued task",
+        "ForceStart": "[gid/reply] Prioritize a queued task",
         "Count": "[link] Count no. of files/folders in GDrive",
         "List": "[query] Search any Text which is available in GDrive or Rclone Remotes",
         "RcRefreshIndex": "[SUDO] Refresh Rclone Remote Index",
@@ -418,6 +417,7 @@ def get_bot_commands():
         "Ping": "Ping Bot to test Response Speed",
         "Status": "[id/me] Tasks Status of Bot",
         "Stats": "Bot, OS, Repo & System full Statistics",
+        "SpeedTest": "[SUDO] Test server download, upload and HTTPS latency",
         "Rss": "User RSS Management Settings",
         "IMDB": "[query] or ttxxxxxx Get IMDB info",
         "CancelAll": "Cancel all Tasks on the Bot",
@@ -428,17 +428,7 @@ def get_bot_commands():
         "RestartSessions": "[SUDO] Reboot User Sessions",
     }
 
-    commands = static_commands.copy()
-
-    plugin_manager = get_plugin_manager()
-    if plugin_manager:
-        for plugin_info in plugin_manager.list_plugins():
-            if plugin_info.enabled and plugin_info.commands:
-                for cmd in plugin_info.commands:
-                    if cmd == "speedtest":
-                        commands["SpeedTest"] = "Check Bot Speed using Speedtest.com"
-
-    return commands
+    return static_commands
 
 
 BOT_COMMANDS = get_bot_commands()
@@ -462,7 +452,7 @@ def get_help_string():
             cmd_str = f"/{cmd_attr}"
 
         if key == "SpeedTest" and key in BOT_COMMANDS:
-            help_lines.append(f"{cmd_str}: Check Bot Speed using Speedtest.com")
+            help_lines.append(f"{cmd_str}: [SUDO] Test server download, upload and HTTPS latency")
         elif key == "Mirror":
             help_lines.append(f"{cmd_str}: Start mirroring to cloud.")
         elif key == "QbMirror":
@@ -514,7 +504,7 @@ def get_help_string():
         elif key == "CancelTask":
             help_lines.append(f"{cmd_str} [gid]: Cancel task by gid or reply.")
         elif key == "ForceStart":
-            help_lines.append(f"{cmd_str} [gid]: Force start task by gid or reply.")
+            help_lines.append(f"{cmd_str} [gid]: Prioritize a task by gid or reply.")
         elif key == "CancelAll":
             help_lines.append(f"{cmd_str} [query]: Cancel all [status] tasks.")
         elif key == "List":

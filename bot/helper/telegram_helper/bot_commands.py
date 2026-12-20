@@ -1,5 +1,4 @@
 from ...core.config_manager import Config
-from ...core.plugin_manager import get_plugin_manager
 
 
 class BotCommands:
@@ -38,6 +37,7 @@ class BotCommands:
         "Status": ["status", "s", "statusall"],
         "MediaInfo": ["mediainfo", "mi"],
         "Ping": "ping",
+        "SpeedTest": ["speedtest", "stest"],
         "Restart": ["restart", "r", "restartall"],
         "RestartSessions": ["restartses", "rses"],
         "Broadcast": ["broadcast", "bc"],
@@ -63,22 +63,7 @@ class BotCommands:
 
     @classmethod
     def get_commands(cls):
-        commands = cls._static_commands.copy()
-
-        plugin_manager = get_plugin_manager()
-        if plugin_manager:
-            for plugin_info in plugin_manager.list_plugins():
-                if plugin_info.enabled and plugin_info.commands:
-                    for cmd in plugin_info.commands:
-                        if cmd == "speedtest":
-                            commands["SpeedTest"] = ["speedtest", "stest"]
-                        elif cmd == "stest":
-                            if "SpeedTest" not in commands:
-                                commands["SpeedTest"] = ["speedtest", "stest"]
-                            elif "stest" not in commands["SpeedTest"]:
-                                commands["SpeedTest"].append("stest")
-
-        return commands
+        return cls._static_commands.copy()
 
     @classmethod
     def _build_command_vars(cls):

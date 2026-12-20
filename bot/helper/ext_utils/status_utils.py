@@ -4,7 +4,7 @@ from pyrogram.enums import ButtonStyle
 from re import findall
 from time import time
 
-from psutil import cpu_percent, disk_usage, virtual_memory
+from .resource_stats import resource_snapshot
 
 from ... import (
     DOWNLOAD_DIR,
@@ -240,15 +240,16 @@ async def get_readable_message(sid, is_user, page_no=1, status="All", page_step=
             msg += f" <i>[<a href='{task.listener.message.link}'>Link</a>]</i>"
 
         if callable(getattr(task, "cycle_files", None)):
+            tstatus = task.status()
             progress = task.progress()
             msg += f"\n┟ {get_progress_bar_string(progress)} <i>{progress}</i>"
+            msg += f"\n┠ <b>Processed</b> → <i>{task.processed_bytes()} / {task.size()}</i>"
             msg += f"\n┠ <b>Files</b> → <i>{task.cycle_files()}</i>"
-            msg += f"\n┠ <b>Uploaded</b> → <i>{task.processed_bytes()} / {task.size()}</i>"
-            msg += f"\n┠ <b>Status</b> → <b>{tstatus}</b>"
-            if tstatus in (MirrorStatus.STATUS_DOWNLOAD, MirrorStatus.STATUS_UPLOAD):
-                label = "Upload Speed" if tstatus == MirrorStatus.STATUS_UPLOAD else "Download Speed"
-                msg += f"\n┠ <b>{label}</b> → <i>{task.speed()}</i>"
-            msg += f"\n┠ <b>Elapsed</b> → <i>{get_readable_time(elapsed)}</i>"
+            msg += f"\n┠ <b>Batch</b> → <i>{task.batch_text()}</i>"
+            active = tstatus in (MirrorStatus.STATUS_DOWNLOAD, MirrorStatus.STATUS_UPLOAD)
+            icon = {MirrorStatus.STATUS_UPLOAD: "📤 ", MirrorStatus.STATUS_DOWNLOAD: "📥 "}.get(tstatus, "")
+            msg += f"\n┠ <b>Status</b> → <b>{icon}{tstatus}</b> | <b>Speed</b> → <i>{task.speed() if active else '—'}</i>"
+            msg += f"\n┠ <b>ETA</b> → <i>{task.eta()}</i> | <b>Elapsed</b> → <i>{get_readable_time(elapsed)}</i>"
         elif (
             tstatus not in [MirrorStatus.STATUS_SEED, MirrorStatus.STATUS_QUEUEUP]
             and task.listener.progress
@@ -325,6 +326,14 @@ async def get_readable_message(sid, is_user, page_no=1, status="All", page_step=
         "♻️ Refresh", f"status {sid} ref", position="header", style=ButtonStyle.PRIMARY
     )
     button = buttons.build_menu(8)
-    msg += f"\n┟ <b>CPU</b> → {cpu_percent()}% | <b>F</b> → {get_readable_file_size(disk_usage(DOWNLOAD_DIR).free)} [{round(100 - disk_usage(DOWNLOAD_DIR).percent, 1)}%]"
-    msg += f"\n┖ <b>RAM</b> → {virtual_memory().percent}% | <b>UP</b> → {get_readable_time(time() - bot_start_time)}"
+    msg += await stats_footer()
     return msg, button
+
+
+async def stats_footer():
+    cpu, ram, free, percentage = await resource_snapshot(DOWNLOAD_DIR)
+    uptime = get_readable_time(max(0, time() - bot_start_time))
+    return (
+        f"\n┟ <b>CPU</b> → {cpu}% | <b>F</b> → {get_readable_file_size(free)} [{percentage}%]"
+        f"\n┖ <b>RAM</b> → {ram}% | <b>UP</b> → {uptime}"
+    )

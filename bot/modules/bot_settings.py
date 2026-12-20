@@ -282,13 +282,15 @@ async def update_buttons(message, key=None, edit_type=None, edit_mode=False):
 async def edit_variable(_, message, pre_message, key):
     handler_dict[message.chat.id] = False
     value = message.text
-    if key == "LINKS_LOG_ID":
+    if key in ("LINKS_LOG_ID", "AUTO_CYCLE_DUMP_CHAT"):
         try:
             chat_id, topic_id = parse_links_log_id(value)
+            if key == "AUTO_CYCLE_DUMP_CHAT" and chat_id and chat_id > 0:
+                raise ValueError("Expected a group or channel ID")
         except ValueError:
             await send_message(
                 message,
-                "Invalid LINKS_LOG_ID! Use CHAT_ID or CHAT_ID|TOPIC_ID.",
+                f"Invalid {key}! Use CHAT_ID or CHAT_ID|TOPIC_ID.",
             )
             return await update_buttons(pre_message, "var")
         value = (

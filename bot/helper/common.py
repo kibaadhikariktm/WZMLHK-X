@@ -23,7 +23,7 @@ from .. import (
     task_dict_lock,
     user_data,
 )
-from ..core.config_manager import Config, BinConfig
+from ..core.config_manager import Config, BinConfig, auto_cycle_dump
 from ..core.tg_client import TgClient
 from .ext_utils.bot_utils import get_size_bytes, new_task, sync_to_async
 from .ext_utils.bulk_links import extract_bulk_links
@@ -407,7 +407,12 @@ class TaskConfig:
                 ) != self.get_config_path(self.up_dest):
                     raise ValueError("You must use the same config to clone!")
         else:
-            if Config.ENFORCE_GLOBAL_DUMP and Config.LEECH_DUMP_CHAT:
+            if getattr(self, "is_auto_cycle", False):
+                dump = auto_cycle_dump()
+                self.up_dest = dump["chat"]
+                self.chat_thread_id = dump["topic"]
+                self.leech_dest = ""
+            elif Config.ENFORCE_GLOBAL_DUMP and Config.LEECH_DUMP_CHAT:
                 self.leech_dest = (
                     self.up_dest or self.user_dict.get("LEECH_DUMP_CHAT")
                 )
@@ -527,6 +532,26 @@ class TaskConfig:
             ) and not self.is_super_chat:
                 self.user_transmission = False
                 self.hybrid_leech = False
+            if Config.AUTO_CYCLE_DUMP_CHAT and not getattr(self, "is_auto_cycle", False):
+                try:
+                    reserved = auto_cycle_dump()
+                except ValueError:
+                    reserved = None
+                if reserved:
+                    targets = [(self.up_dest or self.message.chat.id,
+                                self.chat_thread_id if self.up_dest else getattr(self.message, "message_thread_id", None))]
+                    if self.leech_dest:
+                        extra = str(self.leech_dest)
+                        if extra.startswith(("b:", "u:", "h:")):
+                            extra = extra[2:]
+                        chat_id, _, thread = extra.partition("|")
+                        targets.append((chat_id, thread or None))
+                    for chat_id, thread in targets:
+                        if str(chat_id).startswith("@"):
+                            chat_id = (await self.client.get_chat(chat_id)).id
+                        if (str(chat_id) == str(reserved["chat"]) and
+                                (reserved["topic"] is None or str(thread) == str(reserved["topic"]))):
+                            raise ValueError("This upload destination is reserved for Auto Cycle.")
             if self.split_size:
                 if self.split_size.isdigit():
                     self.split_size = int(self.split_size)

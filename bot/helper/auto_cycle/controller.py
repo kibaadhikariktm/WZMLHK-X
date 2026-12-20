@@ -20,13 +20,13 @@ from pymongo.errors import DuplicateKeyError
 from pymongo.write_concern import WriteConcern
 
 from ... import (DOWNLOAD_DIR, LOGGER, task_dict, task_dict_lock, queue_dict_lock,
-                 non_queued_dl, non_queued_up, intervals)
-from ...core.config_manager import Config, parse_links_log_id
+                 non_queued_dl, non_queued_up, queued_dl, queued_up, intervals)
+from ...core.config_manager import Config, parse_links_log_id, auto_cycle_dump
 from ...core.tg_client import TgClient
 from ..ext_utils.db_handler import database
 from ..ext_utils.links_utils import is_gdrive_id, is_rclone_path
-from ..ext_utils.task_manager import check_blacklisted_keywords, start_from_queued
-from ..ext_utils.status_utils import MirrorStatus, get_readable_file_size
+from ..ext_utils.task_manager import check_blacklisted_keywords, check_running_tasks, start_from_queued
+from ..ext_utils.status_utils import MirrorStatus, get_readable_file_size, get_readable_time
 from ..telegram_helper.filters import CustomFilters
 from ..telegram_helper.message_utils import send_message, delete_links
 from .planner import (GIB, MAX_METADATA, normalize_files, parse_batch, plan_batch,
@@ -34,6 +34,7 @@ from .planner import (GIB, MAX_METADATA, normalize_files, parse_batch, plan_batc
 from .conversion import prepare_video
 from .qbit import Qbit, STOPPED
 from .uploads import Uploads
+from .completion import completion_pages, summary
 
 ROOT = Path(DOWNLOAD_DIR) / ".auto-cycle"
 ACTIVE = {}
@@ -45,6 +46,10 @@ RETRY_SECONDS = 60
 
 
 class Cancelled(Exception):
+    pass
+
+
+class DumpChanged(Exception):
     pass
 
 
@@ -86,27 +91,16 @@ async def notice(job, text):
         LOGGER.warning("Auto Cycle status message failed for %s", job["_id"][:8])
 
 
-def destination(value, user_id):
-    value = str(value)
-    if value.startswith(("b:", "u:", "h:")):
-        value = value[2:]
-    chat, sep, thread = value.partition("|")
-    if chat.lower() == "pm":
-        chat = user_id
-    elif chat.lstrip("-").isdigit():
-        chat = int(chat)
-    topic = int(thread) if sep else None
-    if not chat or (sep and topic <= 0):
-        raise ValueError("Invalid Telegram destination.")
-    return {"chat": chat, "topic": topic}
-
-
 async def start_cycle(listener, args):
     """Called before the legacy Mirror handler starts any downloader."""
     msg = listener.message
     try:
         if not listener.is_qbit or listener.is_seedr or Config.DISABLE_TORRENTS:
             raise ValueError("Auto Cycle is available only with /qbleech and /qbmirror.")
+        dump = auto_cycle_dump()
+        if listener.is_leech and args.get("-up"):
+            raise ValueError("Auto Cycle leech uses AUTO_CYCLE_DUMP_CHAT. Remove -up.")
+        listener.is_auto_cycle = True
         allowed = {"link", "-ac", "-cv", "-up", "-sp", "-bt", "-doc", "-med", "-ut", "-hl"}
         unsupported = [key for key, value in args.items() if key not in allowed and value]
         if unsupported:
@@ -146,8 +140,7 @@ async def start_cycle(listener, args):
             raise ValueError("Auto Cycle accepts exactly one torrent source.")
         if len(source.encode()) > 65536:
             raise ValueError("Torrent source is too long.")
-        # Existing resolver handles upload aliases, token selection, permissions,
-        # exclusion rules and global/custom dump configuration.
+        # Reuse normal permission, split and media settings with the dedicated dump.
         listener.link = source
         listener.original_source = source
         listener.up_dest = args.get("-up") or ""
@@ -181,23 +174,10 @@ async def start_cycle(listener, args):
         if data:
             job["torrent"] = data
         if listener.is_leech:
-            primary = (
-                {"chat": listener.up_dest, "topic": listener.chat_thread_id}
-                if listener.up_dest else
-                {"chat": listener.user_id, "topic": None} if listener.private_output else
-                {"chat": msg.chat.id, "topic": topic}
-            )
-            targets = [primary]
-            if listener.leech_dest:
-                targets.append(destination(listener.leech_dest, listener.user_id))
-            if listener.bot_pm or listener.private_output:
-                targets.append({"chat": listener.user_id, "topic": None})
-            destinations = []
-            for target in targets:
-                chat = await TgClient.bot.get_chat(target["chat"])
-                target["chat"] = chat.id
-                if target not in destinations:
-                    destinations.append(target)
+            if dump != auto_cycle_dump():
+                raise ValueError("Auto Cycle dump changed. Submit the command again.")
+            await TgClient.bot.get_chat(dump["chat"])
+            destinations = [dump]
             job.update(kind="telegram", destinations=destinations, as_doc=bool(listener.as_doc),
                        user_transmission=bool(listener.user_transmission),
                        hybrid_leech=bool(listener.hybrid_leech),
@@ -270,7 +250,8 @@ class CycleStatus:
         self.job, self.jobs = job, jobs
         self.mid = -int(job["_id"][:15], 16)
         self.phase = MirrorStatus.STATUS_PAUSED
-        self.dlspeed = 0
+        self.dlspeed = self.batch_downloaded = 0
+        self.source_size = self.payload_size = self.part_offset = 0
         self.reset_upload()
         name = escape(job.get("username") or str(job["user_id"]))
         user = SimpleNamespace(id=job["user_id"], mention=lambda **_: name)
@@ -284,9 +265,15 @@ class CycleStatus:
             is_super_chat=bool(job.get("message_link")), is_qbit=True, is_torrent=True,
             subname="", progress=True, select=False, force_run=False,
             force_download=False, force_upload=False,
-            mode=("#AutoCycle", "#Leech" if job["is_leech"] else "#Mirror"),
+            mode=("#qBit", "#Leech" if job["is_leech"] else "#Mirror"),
         )
         self.runner = None
+
+    def validate_dump(self):
+        try:
+            check_saved_dump(self.job)
+        except ValueError as exc:
+            raise DumpChanged(str(exc)) from exc
 
     def gid(self): return self.job["_id"]
     def task(self): return self
@@ -297,19 +284,43 @@ class CycleStatus:
     def cycle_files(self):
         return f"{len(self.job['done'])}/{self.job['total_files'] or '?'}"
 
+    def batch_values(self):
+        batch = self.job.get("batch", [])
+        total = sum(f["size"] for f in batch)
+        if self.phase == MirrorStatus.STATUS_DOWNLOAD:
+            return min(total, self.batch_downloaded), total
+        if self.phase == MirrorStatus.STATUS_QUEUEUP:
+            return total, total
+        pending = {f["index"] for f in batch}
+        pending.difference_update(self.job["done"])
+        completed = sum(f["size"] for f in batch if f["index"] not in pending)
+        if self.phase == MirrorStatus.STATUS_UPLOAD and self.payload_size:
+            # Use source-equivalent bytes for converted and split files.
+            fraction = min(1, (self.part_offset + self.current_bytes) / self.payload_size)
+            completed += int(self.source_size * fraction)
+        return min(completed, total), total
+
+    def batch_text(self):
+        if not self.job.get("batch"):
+            return "—"
+        current, total = self.batch_values()
+        return (f"#{self.job.get('batch_number', 1)} · "
+                f"{get_readable_file_size(current)} / {get_readable_file_size(total)}")
+
     def progress(self):
         return f"{100 * self.job['completed_bytes'] / max(1, self.job['total_bytes']):.1f}%"
     def processed_bytes(self): return get_readable_file_size(self.job["completed_bytes"])
     def size(self): return get_readable_file_size(self.job["total_bytes"])
     def reset_upload(self):
         self.upload_time = self.last_update = monotonic()
-        self.upload_bytes = self.upload_rate = 0
+        self.current_bytes = self.upload_bytes = self.upload_rate = 0
 
     def upload_progress(self, current):
         now = monotonic()
         if current < self.upload_bytes:
             self.reset_upload()
             return
+        self.current_bytes = current
         delta = now - self.upload_time
         if delta >= 0.4 or (not self.upload_rate and delta >= 0.05):
             self.upload_rate = (current - self.upload_bytes) / delta
@@ -322,7 +333,18 @@ class CycleStatus:
             return f"{get_readable_file_size(rate)}/s"
         return f"{get_readable_file_size(self.dlspeed)}/s"
 
-    def eta(self): return "-"
+    def eta(self):
+        current, total = self.batch_values()
+        if self.phase == MirrorStatus.STATUS_DOWNLOAD:
+            rate = self.dlspeed
+        elif self.phase == MirrorStatus.STATUS_UPLOAD and monotonic() - self.last_update < 8:
+            rate = self.upload_rate * self.source_size / max(1, self.payload_size)
+        else:
+            return "—"
+        if not rate or not total:
+            return "—"
+        return get_readable_time(max(0, total - current) / rate)
+
     async def cancel_task(self):
         # Persist cancellation before stopping any active operation.
         result = await self.jobs.update_one(
@@ -346,25 +368,22 @@ class CycleStatus:
 
 @asynccontextmanager
 async def slot(status, kind):
-    target = non_queued_dl if kind == "dl" else non_queued_up
+    target, waiting = (non_queued_dl, queued_dl) if kind == "dl" else (non_queued_up, queued_up)
+    await check_cancel(status)
+    status.phase = MirrorStatus.STATUS_QUEUEDL if kind == "dl" else MirrorStatus.STATUS_QUEUEUP
+    status.dlspeed = 0
     try:
-        while True:
+        queued, event = await check_running_tasks(status.listener, kind)
+        if queued:
+            await event.wait()
             await check_cancel(status)
-            status.phase = MirrorStatus.STATUS_QUEUEDL if kind == "dl" else MirrorStatus.STATUS_QUEUEUP
-            async with queue_dict_lock:
-                all_limit = int(Config.QUEUE_ALL or 0)
-                limit = int((Config.QUEUE_DOWNLOAD if kind == "dl" else Config.QUEUE_UPLOAD) or 0)
-                if ((not all_limit or len(non_queued_dl) + len(non_queued_up) < all_limit)
-                        and (not limit or len(target) < limit)):
-                    target.add(status.mid)
-                    break
-            await asyncio.sleep(3)
+        status.validate_dump()
         yield
     finally:
         async with queue_dict_lock:
+            waiting.pop(status.mid, None)
             target.discard(status.mid)
-        with suppress(Exception):
-            await start_from_queued()
+        await start_from_queued()
 
 
 async def check_cancel(status):
@@ -457,8 +476,8 @@ async def metadata(qb, status, batch_dir):
 
 
 async def wait_space(status, minimum):
-    status.phase = MirrorStatus.STATUS_PAUSED
     if disk_usage(ROOT).free < minimum:
+        status.phase = MirrorStatus.STATUS_PAUSED
         # Unwind the slot before retrying so ordinary uploads can free space.
         raise RuntimeError("Insufficient free space for the pending batch.")
 
@@ -522,6 +541,7 @@ async def download(qb, status, row, files, batch, batch_dir, piece):
             await qb.stop(current)
             raise RuntimeError("Disk reserve reached. Replanning unfinished work.")
         progress = sum(int(float(f["progress"]) * int(f["size"])) for f in rows)
+        status.batch_downloaded = progress
         if progress != last_progress:
             started, last_progress = monotonic(), progress
         if monotonic() - started > max(120, int(Config.TORRENT_TIMEOUT or 1800)):
@@ -556,6 +576,8 @@ async def run_cycle(qb, status, receipts):
         return True
     status.phase = MirrorStatus.STATUS_PAUSED
     async with slot(status, "dl"):
+        status.phase = MirrorStatus.STATUS_METADATA
+        status.batch_downloaded = 0
         row, files, piece = await metadata(qb, status, batch_dir)
         done = set(job["done"]) | set(job["skipped"])
         if len(done) == len(files):
@@ -565,6 +587,8 @@ async def run_cycle(qb, status, receipts):
             return True
         stored_batch = job["batch"]
         if stored_batch:
+            if "batch_number" not in job:
+                await save(status, batch_number=1)
             batch = [f for f in stored_batch if f["index"] not in done]
             if not batch:
                 await qb.detach(job["_id"], batch_dir)
@@ -578,7 +602,7 @@ async def run_cycle(qb, status, receipts):
             if not batch:
                 await qb.detach(job["_id"], batch_dir)
                 raise RuntimeError("No pending file fits currently available disk space.")
-            await save(status, batch=batch)
+            await save(status, batch=batch, batch_number=job.get("batch_number", 0) + 1)
         await download(qb, status, row, files, batch, batch_dir, piece)
     async with slot(status, "up"):
         status.phase = MirrorStatus.STATUS_UPLOAD
@@ -621,6 +645,8 @@ async def run_cycle(qb, status, receipts):
                         item["size"], job["split_size"], job.get("media_split")))
                 status.phase = MirrorStatus.STATUS_UPLOAD
                 status.reset_upload()
+                status.source_size, status.payload_size = entry["size"], item["size"]
+                status.part_offset = 0
                 await uploader.upload(item, payload)
                 await check_cancel(status)
             # Persist completion *before* deleting local file. Keep existing payload
@@ -631,6 +657,7 @@ async def run_cycle(qb, status, receipts):
             )
             if not result.matched_count:
                 raise Cancelled()
+            status.source_size = status.payload_size = status.part_offset = 0
             job["done"].append(entry["index"])
             job["completed_bytes"] += entry["size"]
             await publish_progress(status)
@@ -644,6 +671,12 @@ async def run_cycle(qb, status, receipts):
     return False
 
 
+def check_saved_dump(job):
+    dump = auto_cycle_dump()
+    if job["is_leech"] and job.get("destinations") != [dump]:
+        raise ValueError("Saved dump differs from AUTO_CYCLE_DUMP_CHAT. Restore the original single dump or cancel this job.")
+
+
 async def process(job, jobs, receipts):
     status = CycleStatus(job, jobs)
     async with task_dict_lock:
@@ -655,6 +688,7 @@ async def process(job, jobs, receipts):
         async with Qbit.session_context() as session:
             qb = Qbit(session)
             try:
+                status.validate_dump()
                 await qb.check_version()
             except ValueError as exc:
                 await save(status, status="waiting", error=str(exc)[:500])
@@ -667,10 +701,11 @@ async def process(job, jobs, receipts):
             while True:
                 try:
                     await check_cancel(status)
+                    status.validate_dump()
                     if await run_cycle(qb, status, receipts):
                         success = True
                         break
-                except (Cancelled, asyncio.CancelledError):
+                except (Cancelled, asyncio.CancelledError, DumpChanged):
                     raise
                 except (PermanentError, ValueError) as exc:
                     await save(status, status="failed", error=str(exc)[:500])
@@ -687,6 +722,7 @@ async def process(job, jobs, receipts):
                     if fresh is None or fresh["status"] == "cancelled":
                         raise Cancelled()
                     if fresh["status"] == "completed":
+                        job.update(fresh)
                         success = True
                         break
                     job.update(fresh)
@@ -696,6 +732,12 @@ async def process(job, jobs, receipts):
                                       f"{escape(str(exc)[:240])}\nRetrying in {RETRY_SECONDS} seconds.")
                     await asyncio.sleep(RETRY_SECONDS)
                     await save(status, status="running")
+    except DumpChanged as exc:
+        status.phase = MirrorStatus.STATUS_PAUSED
+        previous_warning = job.get("last_warning")
+        await save(status, status="waiting", retry_dump_at=time() + RETRY_SECONDS, last_warning=str(exc))
+        if previous_warning != str(exc):
+            await notice(job, f"⚠️ Auto Cycle paused · <code>{job['_id'][:8]}</code>\n{escape(str(exc))}")
     except Cancelled:
         status.listener.is_cancelled = True
     except asyncio.CancelledError:
@@ -728,9 +770,16 @@ async def process(job, jobs, receipts):
             with suppress(Exception):
                 await delete_status()
     if success:
-        await notice(job, f"✅ <b>Auto Cycle completed</b>\n{escape(job['name'][:200])}\n"
-                          f"Files: {len(job['done'])}/{job['total_files']} · "
-                          f"{get_readable_file_size(job['completed_bytes'])}")
+        sent = False
+        try:
+            async for page in completion_pages(job, receipts):
+                result = await notice(job, page)
+                if result is None or isinstance(result, str):
+                    raise RuntimeError("Telegram rejected the completion page")
+                sent = True
+        except Exception:
+            LOGGER.exception("Could not deliver Auto Cycle file list")
+            await notice(job, ("" if sent else summary(job)) + "\n⚠️ File list incomplete.")
 
 
 async def heartbeat(jobs, token, task):
@@ -805,8 +854,11 @@ async def worker():
                         break
             # Resume in-progress work before queued jobs, keeping at most one
             # working batch alive at a time.
-            job = await jobs.find_one({"status": {"$in": ["running", "waiting"]}},
-                                      sort=[("created", 1)])
+            job = await jobs.find_one(
+                {"status": {"$in": ["running", "waiting"]},
+                 "$or": [{"retry_dump_at": {"$exists": False}}, {"retry_dump_at": {"$lte": time()}}]},
+                sort=[("created", 1)],
+            )
             if not job:
                 job = await jobs.find_one({"status": "queued"}, sort=[("created", 1)])
             if job:

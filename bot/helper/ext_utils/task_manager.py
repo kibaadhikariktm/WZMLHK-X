@@ -178,111 +178,67 @@ async def _rclone_stop_duplicate_check(name):
     return msg, None
 
 
+def _prioritize(waiting, mid):
+    # Keep existing Event objects so every waiting coroutine retains its signal.
+    event = waiting.pop(mid)
+    others = waiting.copy()
+    waiting.clear()
+    waiting[mid] = event
+    waiting.update(others)
+
+
+def _drain_queues():
+    """Called with queue_dict_lock held. Reserve each slot before waking its waiter."""
+    total = safe_int(Config.QUEUE_ALL)
+    for waiting, active, limit in (
+        (queued_up, non_queued_up, Config.QUEUE_UPLOAD),
+        (queued_dl, non_queued_dl, Config.QUEUE_DOWNLOAD),
+    ):
+        limit = safe_int(limit)
+        while waiting:
+            if total > 0:
+                if len(non_queued_dl) + len(non_queued_up) >= total:
+                    return
+            elif limit > 0 and len(active) >= limit:
+                break
+            mid = next(iter(waiting))
+            active.add(mid)
+            waiting.pop(mid).set()
+
+
 async def check_running_tasks(listener, state="dl"):
-    all_limit = safe_int(Config.QUEUE_ALL)
-    state_limit = (
-        safe_int(Config.QUEUE_DOWNLOAD)
-        if state == "dl"
-        else safe_int(Config.QUEUE_UPLOAD)
-    )
-    event = None
-    is_over_limit = False
+    upload = state == "up"
+    waiting, active = (queued_up, non_queued_up) if upload else (queued_dl, non_queued_dl)
+    mid = listener.mid
     async with queue_dict_lock:
-        if state == "up" and listener.mid in non_queued_dl:
-            non_queued_dl.remove(listener.mid)
-        if (
-            (all_limit or state_limit)
-            and not listener.force_run
-            and not (listener.force_upload and state == "up")
-            and not (listener.force_download and state == "dl")
-        ):
-            dl_count = len(non_queued_dl)
-            up_count = len(non_queued_up)
-            t_count = dl_count if state == "dl" else up_count
-            is_over_limit = (
-                all_limit
-                and dl_count + up_count >= all_limit
-                and (not state_limit or t_count >= state_limit)
-            ) or (state_limit and t_count >= state_limit)
-            if is_over_limit:
-                event = Event()
-                if state == "dl":
-                    queued_dl[listener.mid] = event
-                else:
-                    queued_up[listener.mid] = event
-        if not is_over_limit:
-            if state == "up":
-                non_queued_up.add(listener.mid)
-            else:
-                non_queued_dl.add(listener.mid)
-
-    return is_over_limit, event
+        if upload:
+            non_queued_dl.discard(mid)
+        if mid not in active:
+            if mid not in waiting:
+                waiting[mid] = Event()
+            if listener.force_run or (listener.force_upload if upload else listener.force_download):
+                _prioritize(waiting, mid)
+        _drain_queues()
+        return mid in waiting, waiting.get(mid)
 
 
-async def start_dl_from_queued(mid: int):
-    queued_dl[mid].set()
-    del queued_dl[mid]
-    non_queued_dl.add(mid)
-
-
-async def start_up_from_queued(mid: int):
-    queued_up[mid].set()
-    del queued_up[mid]
-    non_queued_up.add(mid)
+async def prioritize_queued(listener, state):
+    async with queue_dict_lock:
+        if state != "dl":
+            listener.force_upload = True
+        if state != "up":
+            listener.force_download = True
+        for kind, waiting in (("up", queued_up), ("dl", queued_dl)):
+            if (not state or state == kind) and listener.mid in waiting:
+                _prioritize(waiting, listener.mid)
+                _drain_queues()
+                return listener.mid not in waiting
+        return False
 
 
 async def start_from_queued():
-    if all_limit := safe_int(Config.QUEUE_ALL):
-        dl_limit = safe_int(Config.QUEUE_DOWNLOAD)
-        up_limit = safe_int(Config.QUEUE_UPLOAD)
-        async with queue_dict_lock:
-            dl = len(non_queued_dl)
-            up = len(non_queued_up)
-            all_ = dl + up
-            if all_ < all_limit:
-                f_tasks = all_limit - all_
-                if queued_up and (not up_limit or up < up_limit):
-                    for index, mid in enumerate(list(queued_up.keys()), start=1):
-                        await start_up_from_queued(mid)
-                        f_tasks -= 1
-                        if f_tasks == 0 or (up_limit and index >= up_limit - up):
-                            break
-                if queued_dl and (not dl_limit or dl < dl_limit) and f_tasks != 0:
-                    for index, mid in enumerate(list(queued_dl.keys()), start=1):
-                        await start_dl_from_queued(mid)
-                        if (dl_limit and index >= dl_limit - dl) or index == f_tasks:
-                            break
-        return
-
-    if up_limit := Config.QUEUE_UPLOAD:
-        async with queue_dict_lock:
-            up = len(non_queued_up)
-            if queued_up and up < up_limit:
-                f_tasks = up_limit - up
-                for index, mid in enumerate(list(queued_up.keys()), start=1):
-                    await start_up_from_queued(mid)
-                    if index == f_tasks:
-                        break
-    else:
-        async with queue_dict_lock:
-            if queued_up:
-                for mid in list(queued_up.keys()):
-                    await start_up_from_queued(mid)
-
-    if dl_limit := Config.QUEUE_DOWNLOAD:
-        async with queue_dict_lock:
-            dl = len(non_queued_dl)
-            if queued_dl and dl < dl_limit:
-                f_tasks = dl_limit - dl
-                for index, mid in enumerate(list(queued_dl.keys()), start=1):
-                    await start_dl_from_queued(mid)
-                    if index == f_tasks:
-                        break
-    else:
-        async with queue_dict_lock:
-            if queued_dl:
-                for mid in list(queued_dl.keys()):
-                    await start_dl_from_queued(mid)
+    async with queue_dict_lock:
+        _drain_queues()
 
 
 async def limit_checker(listener, yt_playlist=0):

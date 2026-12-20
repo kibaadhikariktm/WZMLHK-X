@@ -2,16 +2,13 @@ from .. import (
     task_dict,
     task_dict_lock,
     user_data,
-    queued_up,
-    queued_dl,
-    queue_dict_lock,
 )
 from ..core.config_manager import Config
 from ..helper.ext_utils.bot_utils import new_task
 from ..helper.ext_utils.status_utils import get_task_by_gid
 from ..helper.telegram_helper.bot_commands import BotCommands
 from ..helper.telegram_helper.message_utils import send_message
-from ..helper.ext_utils.task_manager import start_dl_from_queued, start_up_from_queued
+from ..helper.ext_utils.task_manager import prioritize_queued
 
 
 @new_task
@@ -32,16 +29,10 @@ async def remove_from_queue(_, message):
             await send_message(message, "This is not an active task!")
             return
     elif len(msg) in {1, 2}:
-        msg = f"""Reply to an active Command message which was used to start the download/upload.
-<code>/{BotCommands.ForceStartCommand[0]}</code> fd (to remove it from download queue) or fu (to remove it from upload queue) or nothing to start remove it from both download and upload queue.
-Also send <code>/{BotCommands.ForceStartCommand[0]} GID</code> fu|fd or obly gid to force start by removeing the task rom queue!
-Examples:
-<code>/{BotCommands.ForceStartCommand[1]}</code> GID fu (force upload)
-<code>/{BotCommands.ForceStartCommand[1]}</code> GID (force download and upload)
-By reply to task cmd:
-<code>/{BotCommands.ForceStartCommand[1]}</code> (force download and upload)
-<code>/{BotCommands.ForceStartCommand[1]}</code> fd (force download)
-"""
+        msg = (
+            f"Reply to the command or use <code>/{BotCommands.ForceStartCommand[0]} [fd|fu] GID</code>. "
+            "Give priority to downloads (fd), uploads (fu), or both. Queue limits still apply."
+        )
         await send_message(message, msg)
         return
     if (
@@ -51,33 +42,6 @@ By reply to task cmd:
     ):
         await send_message(message, "This task is not for you!")
         return
-    listener = task.listener
-    msg = ""
-    async with queue_dict_lock:
-        if status == "fu":
-            listener.force_upload = True
-            if listener.mid in queued_up:
-                await start_up_from_queued(listener.mid)
-                msg = "Task have been force started to upload!"
-            else:
-                msg = "Force upload enabled for this task!"
-        elif status == "fd":
-            listener.force_download = True
-            if listener.mid in queued_dl:
-                await start_dl_from_queued(listener.mid)
-                msg = "Task have been force started to download only!"
-            else:
-                msg = "This task not in download queue!"
-        else:
-            listener.force_download = True
-            listener.force_upload = True
-            if listener.mid in queued_up:
-                await start_up_from_queued(listener.mid)
-                msg = "Task have been force started to upload!"
-            elif listener.mid in queued_dl:
-                await start_dl_from_queued(listener.mid)
-                msg = "Task have been force started to download and upload will start once download finish!"
-            else:
-                msg = "This task not in queue!"
-    if msg:
-        await send_message(message, msg)
+    state = {"fu": "up", "fd": "dl"}.get(status, "")
+    started = await prioritize_queued(task.listener, state)
+    await send_message(message, "Task started." if started else "Priority enabled. Queue limits still apply.")

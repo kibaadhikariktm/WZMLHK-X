@@ -2,6 +2,7 @@
 
 Use small fake DB/qB/Telegram adapters; never contact actual services.
 """
+import ast
 import sys
 import types
 import importlib
@@ -194,24 +195,39 @@ bot_module.LOGGER=logging.getLogger("ac-test")
 bot_module.task_dict={}
 bot_module.task_dict_lock=asyncio.Lock()
 bot_module.queue_dict_lock=asyncio.Lock()
+bot_module.queued_dl={}
+bot_module.queued_up={}
 bot_module.non_queued_dl=set()
 bot_module.non_queued_up=set()
 bot_module.intervals={"stopAll":False}
 config=sys.modules["bot.core.config_manager"]
 config.Config=types.SimpleNamespace(STORAGE_LIMIT=0, TORRENT_TIMEOUT=0,
                                     QUEUE_ALL=0, QUEUE_DOWNLOAD=0, QUEUE_UPLOAD=0)
-config.parse_links_log_id=lambda x: (None,None)
+config.Config.AUTO_CYCLE_DUMP_CHAT="-1001234567890|42"
+def load_functions(path, names, env):
+    nodes = [node for node in ast.parse((ROOT / path).read_text()).body
+             if getattr(node, "name", None) in names]
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), path, "exec"), env)
+
+from re import fullmatch
+config.fullmatch=fullmatch
+load_functions("bot/core/config_manager.py", {"parse_links_log_id","auto_cycle_dump"}, vars(config))
 stub("pymongo", __path__=[],ReturnDocument=types.SimpleNamespace(AFTER=True))
 stub("pymongo.errors", DuplicateKeyError=type("DuplicateKeyError",(Exception,),{}))
 stub("pymongo.write_concern", WriteConcern=lambda **kw:kw)
 stub("bot.helper.ext_utils", __path__=[])
 stub("bot.helper.ext_utils.db_handler", database=types.SimpleNamespace())
 stub("bot.helper.ext_utils.links_utils", is_gdrive_id=lambda _:False,is_rclone_path=lambda _:False)
-stub("bot.helper.ext_utils.task_manager", check_blacklisted_keywords=AsyncMock(return_value=(False,None)),
-     start_from_queued=AsyncMock())
+manager=stub("bot.helper.ext_utils.task_manager", check_blacklisted_keywords=AsyncMock(return_value=(False,None)),
+             Config=config.Config, Event=asyncio.Event, safe_int=int)
+for field in ("queue_dict_lock","queued_dl","queued_up","non_queued_dl","non_queued_up"):
+    setattr(manager, field, getattr(bot_module,field))
+load_functions("bot/helper/ext_utils/task_manager.py",
+    {"check_running_tasks","start_from_queued","_prioritize","prioritize_queued","_drain_queues"},
+    vars(manager))
 stub("bot.helper.ext_utils.status_utils", MirrorStatus=types.SimpleNamespace(
-    STATUS_PAUSED="Pause",STATUS_QUEUEDL="QueueDl",STATUS_QUEUEUP="QueueUp",
-    STATUS_DOWNLOAD="Download",STATUS_UPLOAD="Upload"),get_readable_file_size=str)
+    STATUS_METADATA="Metadata",STATUS_PAUSED="Pause",STATUS_QUEUEDL="QueueDl",STATUS_QUEUEUP="QueueUp",
+    STATUS_DOWNLOAD="Download",STATUS_UPLOAD="Upload"),get_readable_file_size=str,get_readable_time=str)
 stub("bot.helper.telegram_helper", __path__=[])
 stub("bot.helper.telegram_helper.filters", CustomFilters=types.SimpleNamespace())
 stub("bot.helper.telegram_helper.message_utils", send_message=AsyncMock(),delete_links=AsyncMock())
@@ -299,7 +315,6 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(controller.Cancelled): await controller.check_cancel(status)
 
 
-import ast
 import os
 from bot.helper.auto_cycle import cycle_args, recover, shutdown
 
@@ -395,7 +410,7 @@ class Compatibility(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(c.args[0]=="torrents/filePrio" for c in qb.post.await_args_list))
 
     async def test_late_cancel(self):
-        job={"_id":"e"*32,"created":0,"user_id":1,"chat":1,"message_id":2,"is_leech":True}
+        job={"_id":"e"*32,"created":0,"user_id":1,"chat":1,"message_id":2,"is_leech":True,"destinations":[config.auto_cycle_dump()]}
         jobs=types.SimpleNamespace(update_one=AsyncMock(return_value=types.SimpleNamespace(matched_count=0)))
         status=controller.CycleStatus(job,jobs)
         await status.cancel_task()
@@ -406,7 +421,7 @@ class Compatibility(unittest.IsolatedAsyncioTestCase):
 
     async def test_queue_released_on_error(self):
         job={"_id":"d"*32,"status":"running","created":0,"user_id":1,"chat":1,
-             "message_id":2,"is_leech":True}
+             "message_id":2,"is_leech":True,"destinations":[config.auto_cycle_dump()]}
         status=controller.CycleStatus(job,FakeJobs(job))
         bot_module.non_queued_dl.add(42)
         try:
@@ -420,7 +435,7 @@ class Compatibility(unittest.IsolatedAsyncioTestCase):
 
     async def test_low_disk_releases_slot(self):
         job={"_id":"d"*32,"status":"running","created":0,"user_id":1,"chat":1,
-             "message_id":2,"is_leech":True}
+             "message_id":2,"is_leech":True,"destinations":[config.auto_cycle_dump()]}
         status=controller.CycleStatus(job,FakeJobs(job))
         with patch.object(controller,"disk_usage",return_value=types.SimpleNamespace(free=1)):
             with self.assertRaises(RuntimeError):
@@ -465,7 +480,7 @@ class Compatibility(unittest.IsolatedAsyncioTestCase):
                 self.state=None
         job=dict(_id="f"*32,status="running",created=0,user_id=1,chat=1,message_id=2,
                  is_leech=True,kind="telegram",torrent=b"demo",sudo=True,blacklist=[],
-                 excluded=[],destinations=[{"chat":1,"topic":5}],split_size=8,
+                 excluded=[],destinations=[config.auto_cycle_dump()],split_size=8,
                  skipped=[],done=[],batch=[],completed_bytes=0,total_bytes=0,total_files=0,
                  max_files=1,cap=None)
         jobs=FakeJobs(job)
@@ -481,8 +496,9 @@ class Compatibility(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await controller.run_cycle(qb,cycle,receipts),expected)
                 self.assertFalse((Path(d)/job["_id"]/"payload").exists())
             self.assertEqual(qb.started,[0,1])
+            self.assertEqual(jobs.job["batch_number"],2)
             self.assertEqual(sent.await_count,2)
-            self.assertEqual(sent.await_args.kwargs["message_thread_id"],5)
+            self.assertEqual(sent.await_args.kwargs["message_thread_id"],42)
             self.assertEqual(jobs.job["completed_bytes"],6)
             self.assertEqual(jobs.job["status"],"completed")
 
@@ -615,7 +631,7 @@ class ConversionTests(unittest.IsolatedAsyncioTestCase):
 class UploadCancellationTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.job=dict(_id="a"*32, user_id=1,kind="telegram",split_size=100,
-                      destinations=[dict(chat=1,topic=7),dict(chat=2,topic=8)],
+                      destinations=[config.auto_cycle_dump()],
                       status="running",created=0,chat=1,message_id=42,is_leech=True,
                       done=[],total_files=1,total_bytes=6,completed_bytes=0)
         self.jobs=FakeJobs(self.job)
@@ -703,6 +719,8 @@ class UploadCancellationTests(unittest.IsolatedAsyncioTestCase):
              patch.object(helper,"send_status_message",AsyncMock(side_effect=panel),create=True) as show:
             await controller.start_cycle(listener,{"link":"magnet:?xt=abc","-ac":True,"-sp":"100"})
             jobs.insert_one.assert_awaited_once()
+            self.assertEqual(jobs.insert_one.await_args.args[0]["destinations"],
+                             [{"chat":-1001234567890,"topic":42}])
             show.assert_awaited_once_with(msg)
             self.assertEqual(snapshots, [["QueueDl"]])
 
@@ -720,6 +738,253 @@ class UploadCancellationTests(unittest.IsolatedAsyncioTestCase):
             await cancel(None,msg)
         self.assertEqual(self.status.cancel_task.await_count,4)
         self.assertEqual(lookup.await_count,3)
+
+
+class SharedQueueTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        job={"_id":"a"*32,"status":"running","created":0,"user_id":1,"chat":1,
+             "message_id":2,"is_leech":True,"destinations":[config.auto_cycle_dump()]}
+        self.status=controller.CycleStatus(job,FakeJobs(job))
+        for group in (manager.queued_dl,manager.queued_up,manager.non_queued_dl,manager.non_queued_up):
+            self.addCleanup(group.clear)
+        for field,value in (("QUEUE_UPLOAD",1),("QUEUE_DOWNLOAD",2),("QUEUE_ALL",0)):
+            self.enterContext(patch.object(config.Config,field,value))
+
+    def normal(self,mid):
+        return types.SimpleNamespace(mid=mid, force_run=False,force_upload=False,force_download=False)
+
+    async def test_bidirectional_handoff(self):
+        normal=self.normal(9)
+        async with controller.slot(self.status,"up"):
+            self.assertEqual(await manager.check_running_tasks(normal),(False,None))
+            waiting,event=await manager.check_running_tasks(normal,"up")
+            self.assertTrue(waiting)
+            self.assertFalse(event.is_set())
+            self.assertFalse(manager.non_queued_dl)
+        self.assertTrue(event.is_set())
+        self.assertEqual(manager.non_queued_up,{9})
+        async with controller.slot(self.status,"dl"):
+            self.assertEqual(manager.non_queued_up,{9})
+        async def cycle():
+            async with controller.slot(self.status,"up"):
+                self.assertEqual(manager.non_queued_up,{self.status.mid})
+        task=asyncio.create_task(cycle())
+        await asyncio.sleep(0)
+        self.assertIn(self.status.mid,manager.queued_up)
+        manager.non_queued_up.remove(9)
+        await manager.start_from_queued()
+        await asyncio.wait_for(task,1)
+        self.assertFalse(manager.non_queued_up)
+
+    async def test_cancel_waiter(self):
+        await manager.check_running_tasks(self.normal(3),"up")
+        async def queued():
+            async with controller.slot(self.status,"up"):
+                self.fail("should not get a slot")
+        task=asyncio.create_task(queued())
+        await asyncio.sleep(0)
+        self.assertIn(self.status.mid,manager.queued_up)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertFalse(manager.queued_up)
+        self.assertEqual(manager.non_queued_up,{3})
+
+    async def test_separate_limits_and_combined_override(self):
+        config.Config.QUEUE_UPLOAD=2
+        for kind,start in [("dl",1),("up",4)]:
+            for n in range(3):
+                queued,_=await manager.check_running_tasks(self.normal(start+n),kind)
+                self.assertEqual(queued,n==2)
+        config.Config.QUEUE_ALL=4
+        manager.non_queued_dl.remove(1)
+        await manager.start_from_queued()
+        self.assertEqual(manager.non_queued_up,{4,5,6})
+        self.assertIn(3,manager.queued_dl)
+        manager.non_queued_up.clear()
+        await manager.start_from_queued()
+        for n in (7,8,9):
+            queued,_=await manager.check_running_tasks(self.normal(n))
+            self.assertEqual(queued,n==9)
+        self.assertEqual(len(manager.non_queued_dl),4)
+
+    async def test_force_respects_hard_cap(self):
+        await manager.check_running_tasks(self.normal(1),"up")
+        _,first=await manager.check_running_tasks(self.normal(2),"up")
+        priority=self.normal(3)
+        _,last=await manager.check_running_tasks(priority,"up")
+        self.assertFalse(await manager.prioritize_queued(priority,"up"))
+        self.assertFalse(last.is_set())
+        manager.non_queued_up.remove(1)
+        await manager.start_from_queued()
+        self.assertTrue(last.is_set())
+        self.assertFalse(first.is_set())
+        self.assertEqual(manager.non_queued_up,{3})
+
+    async def test_changed_dump_while_queued(self):
+        await manager.check_running_tasks(self.normal(1),"up")
+        async def cycle():
+            async with controller.slot(self.status,"up"):
+                self.fail("must pause before sending")
+        task=asyncio.create_task(cycle())
+        await asyncio.sleep(0)
+        with patch.object(config.Config,"AUTO_CYCLE_DUMP_CHAT","-1001234567890|88"):
+            manager.non_queued_up.clear()
+            await manager.start_from_queued()
+            with self.assertRaises(controller.DumpChanged):
+                await asyncio.wait_for(task,1)
+        self.assertFalse(manager.non_queued_up)
+
+    async def test_dump_required(self):
+        listener=types.SimpleNamespace(is_qbit=True,is_seedr=False,is_leech=True,message=object())
+        with patch.object(config.Config,"DISABLE_TORRENTS",False,create=True), patch.object(
+                controller,"collections") as db,patch.object(controller,"send_message",AsyncMock()) as send:
+            for value in ("","-100123|0","bad",42):
+                with patch.object(config.Config,"AUTO_CYCLE_DUMP_CHAT",value):
+                    await controller.start_cycle(listener,{"-ac":True})
+                    self.assertIn("AUTO_CYCLE_DUMP_CHAT",send.await_args.args[1])
+            await controller.start_cycle(listener,{"-ac":True,"-up":"-10022"})
+            db.assert_not_called()
+        with self.assertRaises(ValueError):
+            controller.check_saved_dump({"is_leech":True,"destinations":[{"chat":-10022}]})
+
+    async def test_420_files(self):
+        job=dict(self.status.job,kind="telegram",name="A & B",destinations=[config.auto_cycle_dump()],
+                 completed_bytes=456,done=list(range(420)),total_files=420,username="test")
+        class Rows:
+            def find(self,query): return self
+            def sort(self,order): return self
+            def batch_size(self,count): return self
+            async def __aiter__(self):
+                for i in range(420):
+                    yield {"_id":f"job:tg:{i}:0:0","name":f"test & <{i}>.mp4",
+                           "chat":-1001234567890,"message_id":i+1}
+        pages=[page async for page in controller.completion_pages(job,Rows())]
+        self.assertTrue(all(len(page.encode())<=3900 for page in pages))
+        self.assertIn("420/420",pages[0])
+        self.assertIn("A &amp; B",pages[0])
+        self.assertIn("1.</b>",pages[0])
+        text="".join(pages)
+        self.assertEqual(text.count("<a href="),420)
+        self.assertIn('420.</b> <a href="https://t.me/c/1234567890/42/420">test &amp; &lt;419&gt;.mp4',text)
+        self.assertNotIn("Speed",text)
+
+
+class StatusAndNetworkTests(unittest.IsolatedAsyncioTestCase):
+    def module(self, name, path):
+        spec = importlib.util.spec_from_file_location(name, ROOT / path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    async def test_render_and_eta(self):
+        from time import time
+        job = dict(_id="c"*32, user_id=12, chat=1, message_id=10, created=time()-90,
+                   done=[0], total_files=5, completed_bytes=100, total_bytes=500,
+                   name="A < B", is_leech=True, batch_number=2,
+                   batch=[dict(index=0,size=100),dict(index=1,size=200)])
+        cycle=controller.CycleStatus(job,FakeJobs(job))
+        cycle.phase="Download"
+        cycle.dlspeed=10
+        cycle.batch_downloaded=120
+        self.assertEqual(float(cycle.eta()),18)
+        cycle.phase="Upload"
+        cycle.source_size=200
+        cycle.payload_size=400
+        cycle.part_offset=100
+        cycle.current_bytes=100
+        cycle.upload_rate=20
+        self.assertEqual(cycle.batch_values(),(200,300))
+        self.assertEqual(float(cycle.eta()),10)
+        with patch.dict(sys.modules):
+            stub("bot.helper.telegram_helper.bot_commands",
+                 BotCommands=types.SimpleNamespace(CancelTaskCommand=["cancel3","c3"]))
+            env=dict(__package__="bot.helper.ext_utils",get_specific_tasks=AsyncMock(return_value=[cycle]),
+                     Config=types.SimpleNamespace(STATUS_LIMIT=5),ButtonMaker=lambda:unittest.mock.Mock(),
+                     ButtonStyle=types.SimpleNamespace(PRIMARY=1),time=time,escape=controller.escape,
+                     iscoroutinefunction=asyncio.iscoroutinefunction,MirrorStatus=controller.MirrorStatus,
+                     resource_snapshot=AsyncMock(return_value=(20,40,1024,25)),DOWNLOAD_DIR=".",
+                     bot_start_time=time()-60, SIZE_UNITS=["B","KB"])
+            load_functions("bot/helper/ext_utils/status_utils.py",
+                {"get_readable_message","stats_footer","get_readable_time","get_readable_file_size",
+                 "get_progress_bar_string"},env)
+            msg,_=await env["get_readable_message"](1,False)
+            self.assertIn("A &lt; B",msg)
+            self.assertIn("#2 · 200 / 300",msg)
+            self.assertRegex(msg,r"Status.*Upload.*Speed.*20/s")
+            self.assertRegex(msg,r"ETA.*Elapsed")
+            self.assertIn("/c3_cccccccc",msg)
+            self.assertIn("1.00KB [25%]",msg)
+            cycle.phase="QueueUp"
+            msg,_=await env["get_readable_message"](1,False)
+            self.assertNotIn("20/s",msg)
+
+    async def test_cgroup_v1_and_v2(self):
+        mod=self.module("resources","bot/helper/ext_utils/resource_stats.py")
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            mod._groups=lambda _: [root]
+            for v2 in (False,True):
+                for path in root.iterdir(): path.unlink()
+                if v2:
+                    (root/"cpu.max").write_text("50000 100000")
+                    (root/"cpu.stat").write_text("usage_usec 100000")
+                    (root/"memory.current").write_text("250")
+                    (root/"memory.max").write_text("1000")
+                else:
+                    (root/"cpu.cfs_quota_us").write_text("50000")
+                    (root/"cpu.cfs_period_us").write_text("100000")
+                    (root/"cpuacct.usage").write_text("100000000")
+                    (root/"memory.usage_in_bytes").write_text("250")
+                    (root/"memory.limit_in_bytes").write_text("1000")
+                def advance(_):
+                    if v2: (root/"cpu.stat").write_text("usage_usec 350000")
+                    else: (root/"cpuacct.usage").write_text("350000000")
+                mod.sleep=advance
+                mod.monotonic=unittest.mock.Mock(side_effect=[1,2])
+                with patch.object(mod.psutil,"disk_usage",return_value=types.SimpleNamespace(free=200,total=800)) as disk:
+                    self.assertEqual(mod._sample("."),(50,25,200,25))
+                    disk.assert_called_once()
+
+    async def test_speedtest_local_http(self):
+        from aiohttp import web
+        with patch.dict(sys.modules), patch.object(sys.modules["bot.helper.telegram_helper.message_utils"],
+                                                   "edit_message",AsyncMock(),create=True):
+            stub("bot.helper.ext_utils.bot_utils",new_task=lambda f:f)
+            mod=self.module("bot.modules.speedtest","bot/modules/speedtest.py")
+            counts=[]
+            async def download(request):
+                return web.Response(body=bytes(int(request.query["bytes"])))
+            async def upload(request):
+                counts.append(sum([len(block) async for block in request.content.iter_chunked(65536)]))
+                return web.Response(text="OK")
+            app=web.Application()
+            app.router.add_get("/__down",download)
+            app.router.add_post("/__up",upload)
+            runner=web.AppRunner(app)
+            await runner.setup()
+            try:
+                site=web.TCPSite(runner,"127.0.0.1",0)
+                await site.start()
+                mod._TARGET=f"http://127.0.0.1:{runner.addresses[0][1]}"
+                mod.send_message=AsyncMock(return_value=object())
+                await mod.speedtest(None,object())
+                self.assertEqual(counts,[8*1024*1024])
+                self.assertIn("Mbps",mod.edit_message.await_args.args[1])
+                self.assertEqual(mod._rate(1000000,1),"8.00 Mbps (1.00 MB/s)")
+                await mod.speedtest(None,object())
+                self.assertEqual(len(counts),1)
+                mod._next_run=0
+                mod.measure=AsyncMock(side_effect=TimeoutError())
+                await mod.speedtest(None,object())
+                self.assertIn("timed out",mod.edit_message.await_args.args[1])
+            finally:
+                await runner.cleanup()
+
+    def test_command_suffix(self):
+        with patch.object(config.Config,"CMD_SUFFIX","3",create=True):
+            mod=self.module("bot.helper.telegram_helper.bot_commands","bot/helper/telegram_helper/bot_commands.py")
+            self.assertEqual(mod.BotCommands.SpeedTestCommand,["speedtest3","stest3"])
 
 
 if __name__=="__main__":

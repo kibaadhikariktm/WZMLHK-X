@@ -68,6 +68,9 @@ class Uploads:
 
     async def _deliver(self, source, index, size, split, count, parts):
         from .telegram import send_file
+        offset = 0
+        if parts and self.status:
+            self.status.payload_size = sum(part.stat().st_size for part in parts)
         for part in range(count):
             primary = None
             payload = parts[part] if parts else source
@@ -75,6 +78,10 @@ class Uploads:
                 # Isolated scratch path, only one split part on disk at a time.
                 part_name = f"{source.name}.{part+1:0{max(3, len(str(count)))}d}"
                 payload = self.temp_dir / part_name
+            if self.status:
+                self.status.part_offset = offset
+                self.status.reset_upload()
+                offset += payload.stat().st_size if parts else min(split, size - part * split)
             try:
                 for n, dest in enumerate(self.job["destinations"]):
                     if asyncio.current_task().cancelling() or (self.status and self.status.listener.is_cancelled):
@@ -107,12 +114,19 @@ class Uploads:
                                 with suppress(Exception):
                                     await writing
                                 raise
+                        if self.status:
+                            self.status.validate_dump()
                         sent = await send_file(self.job, payload, dest, self.temp_dir,
                                                binary=count > 1 and not parts, status=self.status)
                     if not sent or not getattr(sent, "id", None):
                         raise RuntimeError("Telegram did not confirm delivery")
-                    primary_data = {"chat": dest["chat"], "message_id": sent.id,
-                                    "state": "confirmed"}
+                    media = (getattr(sent, "video", None) or getattr(sent, "document", None)
+                             or getattr(sent, "audio", None) or getattr(sent, "animation", None))
+                    primary_data = {
+                        "chat": dest["chat"], "message_id": sent.id, "state": "confirmed",
+                        "name": getattr(media, "file_name", None) or payload.name,
+                        "link": getattr(sent, "link", None), "file_index": index, "part": part,
+                    }
                     await self.record(key, **primary_data)
                     if n == 0:
                         primary = primary_data
@@ -161,7 +175,8 @@ class Uploads:
             raise
         if code:
             raise RuntimeError(f"Rclone transfer failed (exit {code}); local file retained.")
-        await self.record(key, state="confirmed", destination=dest)
+        await self.record(key, state="confirmed", destination=dest,
+                          name=source.name, file_index=entry["index"])
 
     def drive_service(self):
         helper = GoogleDriveHelper()
@@ -273,4 +288,5 @@ class Uploads:
                 or parent not in found.get("parents", [])
                 or int(found.get("size", -1)) != entry["size"]):
             raise RuntimeError("Drive file reconciliation failed; local file retained")
-        await self.record(key, state="confirmed", remote_id=remote_id)
+        await self.record(key, state="confirmed", remote_id=remote_id,
+                          name=source.name, file_index=entry["index"])

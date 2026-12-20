@@ -10,6 +10,7 @@ from ..helper.ext_utils.help_messages import BOT_COMMANDS
 from ..helper.telegram_helper.bot_commands import BotCommands
 from ..helper.telegram_helper.filters import CustomFilters
 from ..modules import *
+from ..modules.speedtest import speedtest
 from .tg_client import TgClient
 
 
@@ -390,6 +391,13 @@ def add_handlers():
         )
     )
 
+    TgClient.bot.add_handler(
+        MessageHandler(
+            speedtest,
+            filters=command(BotCommands.SpeedTestCommand, case_sensitive=True)
+            & CustomFilters.sudo,
+        )
+    )
     TgClient.bot.add_handler(
         MessageHandler(
             bot_stats,

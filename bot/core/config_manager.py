@@ -25,6 +25,16 @@ def parse_links_log_id(value):
     return chat_id, int(topic)
 
 
+def auto_cycle_dump():
+    try:
+        chat, topic = parse_links_log_id(Config.AUTO_CYCLE_DUMP_CHAT)
+    except ValueError as exc:
+        raise ValueError("Use AUTO_CYCLE_DUMP_CHAT = CHAT_ID or CHAT_ID|TOPIC_ID.") from exc
+    if not chat or chat >= 0:
+        raise ValueError("Set AUTO_CYCLE_DUMP_CHAT to a group or channel ID before using -ac.")
+    return {"chat": chat, "topic": topic}
+
+
 class Config:
     AS_DOCUMENT = False
     AUTHORIZED_CHATS = ""
@@ -100,6 +110,8 @@ class Config:
     ARCHIVE_LIMIT = 0
     STORAGE_LIMIT = 0
     LEECH_DUMP_CHAT = ""
+    # Dedicated Auto Cycle group/channel, optionally "-1001234567890|123". Empty disables -ac.
+    AUTO_CYCLE_DUMP_CHAT = ""
     ENFORCE_GLOBAL_DUMP = True
     LINKS_LOG_ID = ""
     MIRROR_LOG_ID = ""
@@ -247,7 +259,7 @@ class Config:
     def _convert_env_type(cls, key, value):
         # This setting accepts both an integer and a chat|topic string.
         # Do not coerce it to the type of the previously loaded value.
-        if key == "LINKS_LOG_ID":
+        if key in ("LINKS_LOG_ID", "AUTO_CYCLE_DUMP_CHAT"):
             return value
         original_value = getattr(cls, key, None)
         if original_value is None:

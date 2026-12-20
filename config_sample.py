@@ -194,6 +194,8 @@ TMDB_ACCESS_TOKEN = ""
 
 # Log Channels
 LEECH_DUMP_CHAT = ""
+# Dedicated Auto Cycle group/channel, optionally "-1001234567890|123". Empty disables -ac.
+AUTO_CYCLE_DUMP_CHAT = ""
 ENFORCE_GLOBAL_DUMP = True
 LINKS_LOG_ID = ""
 MIRROR_LOG_ID = ""
@@ -205,6 +207,7 @@ BASE_URL_PORT = 0
 WEB_PINCODE = True
 
 # Queueing system
+# A positive QUEUE_ALL overrides both separate limits. Zero means unlimited for that queue.
 QUEUE_ALL = 0
 QUEUE_DOWNLOAD = 0
 QUEUE_UPLOAD = 0

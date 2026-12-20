@@ -1,5 +1,3 @@
-from psutil import cpu_percent, virtual_memory, disk_usage
-from time import time
 from asyncio import gather, iscoroutinefunction
 
 from pyrogram.errors import QueryIdInvalid
@@ -8,10 +6,8 @@ from .. import (
     task_dict_lock,
     status_dict,
     task_dict,
-    bot_start_time,
     intervals,
     sabnzbd_client,
-    DOWNLOAD_DIR,
 )
 from ..core.torrent_manager import TorrentManager
 from ..core.jdownloader_booter import jdownloader
@@ -20,7 +16,7 @@ from ..helper.ext_utils.status_utils import (
     EngineStatus,
     MirrorStatus,
     get_readable_file_size,
-    get_readable_time,
+    stats_footer,
     speed_string_to_bytes,
 )
 from ..helper.telegram_helper.message_utils import (
@@ -39,14 +35,8 @@ async def task_status(_, message):
     async with task_dict_lock:
         count = len(task_dict)
     if count == 0:
-        currentTime = get_readable_time(time() - bot_start_time)
-        free = get_readable_file_size(disk_usage(DOWNLOAD_DIR).free)
-        msg = f"""〶 <b><i>No Active Bot Tasks!</i></b>
-
-⌬ <b><u>Bot Stats</u></b>
-┟ <b>CPU</b> → {cpu_percent()}% | <b>F</b> → {free} [{round(100 - disk_usage(DOWNLOAD_DIR).percent, 1)}%]
-┖ <b>RAM</b> → {virtual_memory().percent}% | <b>UP</b> → {currentTime}
-"""
+        msg = "〶 <b><i>No Active Bot Tasks!</i></b>\n\n⌬ <b><u>Bot Stats</u></b>"
+        msg += await stats_footer()
         reply_message = await send_message(message, msg)
         await auto_delete_message(message, reply_message)
     else:

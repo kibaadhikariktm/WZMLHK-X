@@ -953,6 +953,9 @@ class StatusAndNetworkTests(unittest.IsolatedAsyncioTestCase):
             stub("bot.helper.ext_utils.bot_utils",new_task=lambda f:f)
             mod=self.module("bot.modules.speedtest","bot/modules/speedtest.py")
             counts=[]
+            # Use small deterministic payloads for the loopback integration.
+            mod._sample_size=lambda *_: 2*mod._MIB
+            expected=[mod._MIB,2*mod._MIB,2*mod._MIB,2*mod._MIB]
             async def download(request):
                 return web.Response(body=bytes(int(request.query["bytes"])))
             async def upload(request):
@@ -977,18 +980,19 @@ class StatusAndNetworkTests(unittest.IsolatedAsyncioTestCase):
                 mod._TARGET=f"http://127.0.0.1:{runner.addresses[0][1]}"
                 mod.send_message=AsyncMock(return_value=object())
                 await mod.speedtest(None,object())
-                self.assertEqual(counts,[4*1024*1024])
+                self.assertEqual(counts,expected)
                 self.assertIn("Mbps",mod.edit_message.await_args.args[1])
                 self.assertEqual(mod._rate(1000000,1),"8.00 Mbps (1.00 MB/s)")
                 await mod.speedtest(None,object())
-                self.assertEqual(len(counts),1)
+                self.assertEqual(counts,expected)
+                self.assertRegex(mod.send_message.await_args.args[1], r"Please wait [0-9]+s")
                 mod._next_run=0
                 original=mod._TARGET
                 mod._BACKUP=original+"/backup"
                 mod._TARGET=original+"/failed"
                 report=await mod.measure()
                 self.assertEqual(report.count("LibreSpeed AMS"),3)
-                self.assertEqual(counts,[4*1024**2]*2)
+                self.assertEqual(counts,expected*2)
                 mod._BACKUP=mod._TARGET
                 report=await mod.measure()
                 self.assertIn("Download · HTTP 403",report)
@@ -1009,6 +1013,45 @@ class StatusAndNetworkTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("timed out",mod.edit_message.await_args.args[1])
             finally:
                 await runner.cleanup()
+
+    async def test_speedtest_adaptive_median_and_bounds(self):
+        with patch.dict(sys.modules), patch.object(sys.modules["bot.helper.telegram_helper.message_utils"],
+                                                   "edit_message",AsyncMock(),create=True):
+            stub("bot.helper.ext_utils.bot_utils",new_task=lambda f:f)
+            mod=self.module("bot.modules.speedtest","bot/modules/speedtest.py")
+            self.assertEqual(mod._sample_size(mod._MIB,0.001),32*mod._MIB)
+            self.assertEqual(mod._sample_size(mod._MIB,5),mod._MIB)
+            # A deliberately unrealistic fast warmup and an outlier sample
+            # must not dominate the median of the three larger samples.
+            sizes=[]
+            rates=iter([2e9,10e6,100e6,12e6])
+            async def transfer(_,backup,stage,size):
+                sizes.append(size)
+                return size/next(rates)
+            mod._transfer=transfer
+            result,note=await mod._throughput(None,False,"Download")
+            self.assertEqual(result,"96.00 Mbps (12.00 MB/s)")
+            self.assertIn("variable",note)
+            self.assertEqual(sizes[0],mod._MIB)
+            self.assertLessEqual(sum(sizes),97*mod._MIB)
+            # A rejected larger upload reduces the subsequent size and
+            # doesn't treat the rejected request as a successful sample.
+            sizes.clear()
+            async def reject(_,backup,stage,size):
+                sizes.append(size)
+                if size>8*mod._MIB:
+                    raise mod.ProbeError("HTTP 413")
+                return size/100e6
+            mod._transfer=reject
+            result,note=await mod._throughput(None,False,"Upload")
+            self.assertEqual(result,"800.00 Mbps (100.00 MB/s)")
+            self.assertEqual(sizes,[mod._MIB,32*mod._MIB,8*mod._MIB,8*mod._MIB])
+            self.assertIn("2/3 samples",note)
+            # Stream exact bytes with no giant allocation.
+            counter=[0]
+            chunks=[len(block) async for block in mod._payload(2*mod._CHUNK+5,counter)]
+            self.assertEqual(chunks,[mod._CHUNK,mod._CHUNK,5])
+            self.assertEqual(counter[0],sum(chunks))
 
     def test_command_suffix(self):
         with patch.object(config.Config,"CMD_SUFFIX","3",create=True):

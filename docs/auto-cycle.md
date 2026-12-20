@@ -137,11 +137,17 @@ to OS readings. F is available space on the download filesystem and its share
 of total capacity. UP is bot uptime.
 
 The built-in owner/sudo command `/speedtest` (alias `/stest`) follows
-`CMD_SUFFIX`. It measures HTTPS throughput from the running bot to Cloudflare with 8 MiB
-down, 4 MiB up and median warm HTTPS latency. Failed readings are retried
-via LibreSpeed in Amsterdam. Each result identifies its server.
+`CMD_SUFFIX`. It measures HTTPS throughput from the running bot to Cloudflare.
+Each direction starts with a 1 MiB warmup, then up to three sequential,
+adaptively sized samples of 1–32 MiB. The reported throughput is the
+median of valid samples, with warnings for short, variable or incomplete
+sampling. Each provider uses at most 97 MiB per direction, with 64 KiB
+streaming chunks and a 15-second stage deadline. Unavailable readings
+are retried via LibreSpeed in Amsterdam. Each result identifies its server.
+Latency is the median warm HTTPS request time, not ICMP ping.
 No IP or share link is displayed. Results depend on current traffic and
-the network path. One test runs at a time with a one-minute cooldown.
+the network path; test when no transfers are active for the best comparison.
+One test runs at a time with a one-minute cooldown (remaining seconds shown).
 
 ## Verification
 

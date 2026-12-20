@@ -21,8 +21,11 @@ Auto Cycle is independent of INCOMPLETE_TASK_RESUME.
 Set `AUTO_CYCLE_DUMP_CHAT = "-1001234567890|42"` to your own Telegram
 group and topic, or omit `|42` for a whole group or channel. Grant the bot
 permission to post there. An empty value disables new Auto Cycle commands.
-Use a separate destination from the normal leech dump. Normal leeches cannot
-target the reserved destination. Auto Cycle leech ignores personal dump and
+To share a destination, set LEECH_DUMP_CHAT and AUTO_CYCLE_DUMP_CHAT to
+the same chat and topic (or the same chat without a topic on both).
+ENFORCE_GLOBAL_DUMP can stay enabled. Different topics remain separate.
+When the defaults differ, normal leeches cannot use the Auto Cycle destination.
+A bare Auto Cycle chat ID reserves the entire chat in that case. Auto Cycle leech ignores personal dump and
 PM copy settings and rejects `-up`. Mirror jobs still use Drive or rclone.
 
 Finish active jobs before upgrading if their saved destinations differ. A

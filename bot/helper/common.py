@@ -22,6 +22,7 @@ from .. import (
 )
 from ..core.config_manager import Config, BinConfig, auto_cycle_dump
 from ..core.tg_client import TgClient
+from .leech_routes import normal_dumps, upload_path
 from .ext_utils.bot_utils import get_size_bytes, sync_to_async
 from .ext_utils.files_utils import (
     SevenZ,
@@ -271,12 +272,7 @@ class TaskConfig:
             and "USER_TRANSMISSION" not in self.user_dict
         )
 
-        if self.user_dict.get("UPLOAD_PATHS", False):
-            if self.up_dest in self.user_dict["UPLOAD_PATHS"]:
-                self.up_dest = self.user_dict["UPLOAD_PATHS"][self.up_dest]
-        elif "UPLOAD_PATHS" not in self.user_dict and Config.UPLOAD_PATHS:
-            if self.up_dest in Config.UPLOAD_PATHS:
-                self.up_dest = Config.UPLOAD_PATHS[self.up_dest]
+        self.up_dest = upload_path(self.up_dest, self.user_dict)
 
         if self.ffmpeg_cmds and not isinstance(self.ffmpeg_cmds, list):
             if self.user_dict.get("FFMPEG_CMDS", None):
@@ -406,23 +402,11 @@ class TaskConfig:
                 self.up_dest = dump["chat"]
                 self.chat_thread_id = dump["topic"]
                 self.leech_dest = ""
-            elif Config.ENFORCE_GLOBAL_DUMP and Config.LEECH_DUMP_CHAT:
-                self.leech_dest = (
-                    self.up_dest or self.user_dict.get("LEECH_DUMP_CHAT")
-                )
-                self.up_dest = Config.LEECH_DUMP_CHAT
-
-                if self.leech_dest == self.up_dest:
-                    self.leech_dest = ""
-            elif self.up_dest:
-                self.leech_dest = ""
             else:
-                self.leech_dest = self.user_dict.get("LEECH_DUMP_CHAT")
-                self.up_dest = Config.LEECH_DUMP_CHAT
-
-                if not self.up_dest:
-                    self.up_dest = self.leech_dest
-                    self.leech_dest = ""           
+                self.up_dest, self.leech_dest = await normal_dumps(
+                    self.client, self.user_dict, self.up_dest, self.message.chat.id,
+                    getattr(self.message, "message_thread_id", None),
+                )
             self.hybrid_leech = TgClient.IS_PREMIUM_USER and (
                 self.user_dict.get("HYBRID_LEECH")
                 or Config.HYBRID_LEECH
@@ -526,26 +510,6 @@ class TaskConfig:
             ) and not self.is_super_chat:
                 self.user_transmission = False
                 self.hybrid_leech = False
-            if Config.AUTO_CYCLE_DUMP_CHAT and not getattr(self, "is_auto_cycle", False):
-                try:
-                    reserved = auto_cycle_dump()
-                except ValueError:
-                    reserved = None
-                if reserved:
-                    targets = [(self.up_dest or self.message.chat.id,
-                                self.chat_thread_id if self.up_dest else getattr(self.message, "message_thread_id", None))]
-                    if self.leech_dest:
-                        extra = str(self.leech_dest)
-                        if extra.startswith(("b:", "u:", "h:")):
-                            extra = extra[2:]
-                        chat_id, _, thread = extra.partition("|")
-                        targets.append((chat_id, thread or None))
-                    for chat_id, thread in targets:
-                        if str(chat_id).startswith("@"):
-                            chat_id = (await self.client.get_chat(chat_id)).id
-                        if (str(chat_id) == str(reserved["chat"]) and
-                                (reserved["topic"] is None or str(thread) == str(reserved["topic"]))):
-                            raise ValueError("This upload destination is reserved for Auto Cycle.")
             if self.split_size:
                 if self.split_size.isdigit():
                     self.split_size = int(self.split_size)

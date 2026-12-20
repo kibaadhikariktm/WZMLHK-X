@@ -10,6 +10,7 @@ from .. import (LOGGER, intervals, task_dict, task_dict_lock, non_queued_dl, non
                 queue_dict_lock, queued_dl, user_data)
 from ..core.config_manager import Config
 from ..core.tg_client import TgClient
+from .leech_routes import normal_dumps, upload_path
 from .ext_utils.bulk_links import extract_bulk_links
 from .ext_utils.db_handler import database
 from .ext_utils.task_manager import start_from_queued
@@ -165,6 +166,8 @@ async def dispatch(parent, tokens, args, links=None):
                    handler=type(parent).__name__, modes={k:getattr(parent,k,False) for k in MODES},
                    items=items, options=" ".join(options), duplicates=duplicates,
                    results={}, created=time(), state="running")
+        if doc["modes"]["is_leech"]:
+            doc["shared_up"] = args.get("-up", "")
         await launch(parent.client, msg, type(parent), doc)
     except ValueError as exc:
         await send_message(msg.chat.id, escape(str(exc)), **kwargs)
@@ -175,6 +178,15 @@ async def dispatch(parent, tokens, args, links=None):
 
 
 async def launch(client, msg, handler, doc, restored=False):
+    # Older saved jobs lack parsed options. They retain per-child validation.
+    if "shared_up" in doc and Config.AUTO_CYCLE_DUMP_CHAT:
+        prefs = user_data.get(doc["owner"], {})
+        # Individual bulk lines may override their destination independently.
+        has_custom = any(isinstance(item, str) and "-up" in item.split()
+                         for item in doc["items"])
+        if not has_custom:
+            await normal_dumps(client, prefs, upload_path(doc["shared_up"], prefs),
+                               doc["chat"], doc["thread"])
     batch = Batch(client, msg, handler, doc)
     if batch.db is not None and not restored:
         await batch.db.insert_one(doc.copy())

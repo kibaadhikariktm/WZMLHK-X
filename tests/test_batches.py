@@ -43,7 +43,13 @@ class BatchTests(unittest.IsolatedAsyncioTestCase):
         self.config=NS(DISABLE_BULK=False,DISABLE_MULTI=False,BULK_LIMIT=3,MULTI_LIMIT=3,
                        DATABASE_URL="",QUEUE_ALL=0,QUEUE_DOWNLOAD=1,QUEUE_UPLOAD=1,
                        USER_MAX_TASKS=0,BOT_MAX_TASKS=0,DISABLE_SEED=False)
-        stub("bot.core.config_manager",Config=self.config)
+        cfg=load("bot.core.config_manager","bot/core/config_manager.py")
+        cfg.Config=self.config
+        self.config.UPLOAD_PATHS={}
+        self.config.AUTO_CYCLE_DUMP_CHAT=""
+        self.config.LEECH_DUMP_CHAT=""
+        self.config.ENFORCE_GLOBAL_DUMP=True
+        self.routes=load("bot.helper.leech_routes","bot/helper/leech_routes.py")
         stub("bot.core.tg_client",TgClient=NS(ID=123))
         stub("bot.helper.ext_utils.db_handler",database=NS())
         stub("bot.helper.ext_utils.task_manager",start_from_queued=AsyncMock(),pre_task_check=AsyncMock(return_value=(None,None)))
@@ -81,13 +87,72 @@ class BatchTests(unittest.IsolatedAsyncioTestCase):
 
     async def issue(self, command):
         tokens=command.split()
-        args={"link":"","-i":0,"-b":False,"-m":"","-up":""}
+        args={"link":"","-cv":"","-i":0,"-b":False,"-m":"","-up":""}
         self.parser(tokens[1:],args)
         self.assertTrue(await self.b.dispatch(self.parent,tokens,args))
         if self.b.ACTIVE:
             batch=next(iter(self.b.ACTIVE.values()))
             await asyncio.wait_for(batch.runner,2)
             return batch
+
+    async def test_shared_bulk_conversion(self):
+        self.parent.is_leech=True
+        self.config.BULK_LIMIT=5
+        self.config.LEECH_DUMP_CHAT=self.config.AUTO_CYCLE_DUMP_CHAT="-10099|42"
+        self.msg.reply_to_message.text="a\nb\nc\nd\ne"
+        batch=await self.issue("/leech3@mcmcns3bot -cv mp4 -b")
+        self.assertEqual(len(self.sent),5)
+        self.assertTrue(all(m.text.endswith(" -cv mp4") for m in self.sent))
+        self.assertEqual(list(batch.doc["results"].values()),["done"]*5)
+
+    async def test_reserved_personal_dump_once(self):
+        self.parent.is_leech=True
+        self.config.LEECH_DUMP_CHAT="-10099|6"
+        self.config.AUTO_CYCLE_DUMP_CHAT="-10099|42"
+        self.b.user_data[10]={"LEECH_DUMP_CHAT":"u:-10099|42"}
+        self.assertIsNone(await self.issue("/leech3 -cv mp4 -b"))
+        self.assertFalse(self.sent)
+        self.assertEqual(len(self.posts),1)
+        self.assertIn("reserved",self.posts[0][1])
+        self.assertEqual(self.posts[0][2],{"message_thread_id":42})
+
+    async def test_same_group_routing(self):
+        resolve=self.routes.normal_dumps
+        cfg=self.config
+        cfg.LEECH_DUMP_CHAT=-10099
+        cfg.AUTO_CYCLE_DUMP_CHAT="-10099"
+        self.assertEqual(await resolve(self.client,{},"",1,None),(-10099,None))
+        self.assertEqual(await resolve(self.client,{"LEECH_DUMP_CHAT":"b:-10099"},"",1,None),
+                         (-10099,""))
+        cfg.LEECH_DUMP_CHAT="b:-10099|6"
+        with self.assertRaisesRegex(ValueError,"reserved"):
+            await resolve(self.client,{},"",1,None)
+        cfg.AUTO_CYCLE_DUMP_CHAT="-10099|42"
+        self.assertEqual((await resolve(self.client,{},"",1,None))[0],cfg.LEECH_DUMP_CHAT)
+        for enforce in (True,False):
+            cfg.ENFORCE_GLOBAL_DUMP=enforce
+            with self.assertRaisesRegex(ValueError,"reserved"):
+                await resolve(self.client,{},"-10099|42",1,None)
+        cfg.LEECH_DUMP_CHAT="b:-10099|42"
+        self.assertEqual((await resolve(self.client,{},"",1,None))[0],cfg.LEECH_DUMP_CHAT)
+        cfg.LEECH_DUMP_CHAT=""
+        with self.assertRaisesRegex(ValueError,"reserved"):
+            await resolve(self.client,{},"",-10099,42)
+        cfg.AUTO_CYCLE_DUMP_CHAT=""
+        self.assertEqual(await resolve(self.client,{},"",-10099,42),(None,""))
+
+    async def test_multi_shared_and_alias_conflict(self):
+        self.parent.is_leech=True
+        self.config.LEECH_DUMP_CHAT=self.config.AUTO_CYCLE_DUMP_CHAT=-10099
+        self.client.get_messages.side_effect=[[row(1)],row(1)]
+        await self.issue("/leech -i 1")
+        self.assertEqual(len(self.sent),1)
+        self.config.LEECH_DUMP_CHAT=-10055
+        self.config.UPLOAD_PATHS={"other":"-10099"}
+        self.posts.clear()
+        self.assertIsNone(await self.issue("/leech -up other -b"))
+        self.assertEqual(len(self.posts),1)
+        self.assertIn("reserved",self.posts[0][1])
 
     async def test_bulk_is_independent_and_topic_bound(self):
         self.config.DISABLE_MULTI=True

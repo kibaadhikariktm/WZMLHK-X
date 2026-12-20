@@ -93,6 +93,9 @@ bot_loop.create_task(restart_notification())
 from .helper.auto_cycle import recover
 
 bot_loop.create_task(recover())
+from .helper.batches import recover_batches
+
+bot_loop.create_task(recover_batches())
 
 if not Config.DISABLE_PLUGINS:
     from .core.plugin_manager import get_plugin_manager

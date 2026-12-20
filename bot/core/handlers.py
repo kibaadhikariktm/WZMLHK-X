@@ -11,6 +11,7 @@ from ..helper.telegram_helper.bot_commands import BotCommands
 from ..helper.telegram_helper.filters import CustomFilters
 from ..modules import *
 from ..modules.speedtest import speedtest
+from ..helper.batches import retry_failed
 from .tg_client import TgClient
 
 
@@ -60,6 +61,13 @@ def add_handlers():
     TgClient.bot.add_handler(
         CallbackQueryHandler(
             edit_bot_settings, filters=regex("^botset") & CustomFilters.sudo
+        )
+    )
+    TgClient.bot.add_handler(
+        MessageHandler(
+            retry_failed,
+            filters=command(BotCommands.BatchRetryCommand, case_sensitive=True)
+            & CustomFilters.authorized,
         )
     )
     TgClient.bot.add_handler(

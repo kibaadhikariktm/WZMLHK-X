@@ -1,3 +1,4 @@
+from ast import literal_eval
 from base64 import b64encode
 from re import match as re_match
 
@@ -10,7 +11,6 @@ from .. import (
     DOWNLOAD_DIR,
     LOGGER,
     bot_loop,
-    task_dict_lock,
     user_data,
     blacklisted_keywords,
 )
@@ -115,8 +115,12 @@ class Mirror(TaskListener):
     async def new_event(self):
         text = self.message.text.split("\n")
         input_list = text[0].split(" ")
+        if "-i" in input_list or "-b" in input_list:
+            input_list = text[0].split()
+            from ..helper.batches import topic
+            self.message._batch_topic = topic(self.message)
 
-        check_msg, check_button = await pre_task_check(self.message)
+        check_msg, check_button = await pre_task_check(self.message, batch_child=hasattr(self, "batch"))
         if check_msg:
             await delete_links(self.message)
             await auto_delete_message(
@@ -163,6 +167,9 @@ class Mirror(TaskListener):
             "-seedr": False,
         }
 
+        if self.is_qbit and "-ac" in input_list[1:] and {"-i", "-b"}.intersection(input_list):
+            await send_message(self.message, "Use -ac for a single torrent only.")
+            return
         if self.is_qbit and "-ac" in input_list[1:]:
             from ..helper.auto_cycle import cycle_args
 
@@ -181,17 +188,9 @@ class Mirror(TaskListener):
                 return
 
         arg_parser(input_list[1:], args)
-        if Config.DISABLE_BULK and args.get("-b", False):
-            await send_message(self.message, "Bulk downloads are currently disabled.")
+        from ..helper.batches import dispatch
+        if await dispatch(self, input_list, args):
             return
-
-        if Config.DISABLE_MULTI and int(args.get("-i", 1)) > 1:
-            await send_message(
-                self.message,
-                "Multi-downloads are currently disabled. Please try without the -i flag.",
-            )
-            return
-
         if Config.DISABLE_SEED and args.get("-d", False):
             await send_message(
                 self.message,
@@ -274,27 +273,21 @@ class Mirror(TaskListener):
             )
 
         headers = args["-h"]
-        is_bulk = args["-b"]
-
-        bulk_start = 0
-        bulk_end = 0
         ratio = None
         seed_time = None
         reply_to = None
         file_ = None
         session = ""
 
-        try:
-            self.multi = int(args["-i"])
-        except Exception:
-            self.multi = 0
+        # Legacy engines open /status when multi <= 1. Only the first item opens it.
+        self.multi = 2 if getattr(self, "batch_index", 0) else 0
 
         try:
             if args["-ff"]:
                 if isinstance(args["-ff"], set):
                     self.ffmpeg_cmds = args["-ff"]
                 else:
-                    self.ffmpeg_cmds = eval(args["-ff"])
+                    self.ffmpeg_cmds = literal_eval(args["-ff"])
         except Exception as e:
             self.ffmpeg_cmds = None
             LOGGER.error(e)
@@ -306,57 +299,13 @@ class Mirror(TaskListener):
                 seed_time = dargs[1] or None
             self.seed = True
 
-        if not isinstance(is_bulk, bool):
-            dargs = is_bulk.split(":")
-            bulk_start = dargs[0] or 0
-            if len(dargs) == 2:
-                bulk_end = dargs[1] or 0
-            is_bulk = True
-
-        if not is_bulk:
-            if self.multi > 0:
-                if self.folder_name:
-                    async with task_dict_lock:
-                        if self.folder_name in self.same_dir:
-                            self.same_dir[self.folder_name]["tasks"].add(self.mid)
-                            for fd_name in self.same_dir:
-                                if fd_name != self.folder_name:
-                                    self.same_dir[fd_name]["total"] -= 1
-                        elif self.same_dir:
-                            self.same_dir[self.folder_name] = {
-                                "total": self.multi,
-                                "tasks": {self.mid},
-                            }
-                            for fd_name in self.same_dir:
-                                if fd_name != self.folder_name:
-                                    self.same_dir[fd_name]["total"] -= 1
-                        else:
-                            self.same_dir = {
-                                self.folder_name: {
-                                    "total": self.multi,
-                                    "tasks": {self.mid},
-                                }
-                            }
-                elif self.same_dir:
-                    async with task_dict_lock:
-                        for fd_name in self.same_dir:
-                            self.same_dir[fd_name]["total"] -= 1
-        else:
-            await self.init_bulk(input_list, bulk_start, bulk_end, Mirror)
-            return
-
-        if len(self.bulk) != 0:
-            del self.bulk[0]
-
-        await self.run_multi(input_list, Mirror)
-
         await self.get_tag(text)
 
         path = f"{DOWNLOAD_DIR}{self.mid}{self.folder_name}"
 
         if not self.link and (reply_to := self.message.reply_to_message):
             if reply_to.text:
-                self.link = reply_to.text.split("\n", 1)[0].strip()
+                self.link = (reply_to.text or "").split("\n", 1)[0].strip()
         # Keep the submitted source before resolving Telegram links,
         # downloading torrent attachments or generating direct URLs.
         self.original_source = self.link or getattr(reply_to, "link", None)
@@ -370,32 +319,7 @@ class Mirror(TaskListener):
                 return
 
         if isinstance(reply_to, list):
-            self.bulk = reply_to
-            b_msg = input_list[:1]
-            self.options = " ".join(input_list[1:])
-            b_msg.append(f"{self.bulk[0]} -i {len(self.bulk)} {self.options}")
-            nextmsg = await send_message(self.message, " ".join(b_msg))
-            nextmsg = await self.client.get_messages(
-                chat_id=self.message.chat.id, message_ids=nextmsg.id
-            )
-            if self.message.from_user:
-                nextmsg.from_user = self.user
-            else:
-                nextmsg.sender_chat = self.user
-            await Mirror(
-                self.client,
-                nextmsg,
-                self.is_qbit,
-                self.is_leech,
-                self.is_jd,
-                self.is_nzb,
-                self.is_seedr,
-                self.is_uphoster,
-                self.same_dir,
-                self.bulk,
-                self.multi_tag,
-                self.options,
-            ).new_event()
+            await dispatch(self, input_list, args, links=reply_to)
             return
 
         if reply_to:

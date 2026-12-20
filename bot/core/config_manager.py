@@ -55,6 +55,9 @@ class Config:
     DISABLE_TORRENTS = False
     DISABLE_LEECH = False
     DISABLE_BULK = False
+    # Maximum items per command. Zero removes the count limit.
+    MULTI_LIMIT = 100
+    BULK_LIMIT = 500
     DISABLE_MULTI = True
     DISABLE_SEED = True
     DISABLE_SEEDR = True

@@ -239,6 +239,9 @@ async def get_readable_message(sid, is_user, page_no=1, status="All", page_step=
         if task.listener.is_super_chat:
             msg += f" <i>[<a href='{task.listener.message.link}'>Link</a>]</i>"
 
+        batch = getattr(task.listener, "batch", None)
+        if batch is not None:
+            msg += f"\n┠ <b>{batch.doc['kind'].title()}</b> → {len(batch.doc['results'])}/{len(batch.items)} processed"
         if callable(getattr(task, "cycle_files", None)):
             tstatus = task.status()
             progress = task.progress()

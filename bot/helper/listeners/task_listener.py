@@ -127,6 +127,8 @@ class TaskListener(TaskConfig):
             and (Config.INCOMPLETE_TASK_NOTIFIER or Config.INCOMPLETE_TASK_RESUME)
             and Config.DATABASE_URL
         ):
+            if hasattr(self, "batch"):
+                return
             await database.add_incomplete_task(
                 self.message.chat.id, self.message.link, self.tag, self.message.id
             )
@@ -194,6 +196,16 @@ class TaskListener(TaskConfig):
         await sleep(2)
         if self.is_cancelled:
             return
+        if hasattr(self, "batch") and self.folder_name:
+            try:
+                if not await self.batch.collect(self):
+                    if getattr(self, "batch_merged", False):
+                        await self.on_upload_error("Merged into batch")
+                    return
+            except Exception:
+                LOGGER.exception("Batch folder merge failed")
+                await self.on_download_error("Could not merge the batch folder")
+                return
         multi_links = False
         if (
             self.folder_name
@@ -536,6 +548,8 @@ class TaskListener(TaskConfig):
     async def on_upload_complete(
         self, link, files, folders, mime_type, rclone_path="", dir_id=""
     ):
+        if hasattr(self, "batch"):
+            self.batch_result = "done"
         if (
             self.is_super_chat
             and (Config.INCOMPLETE_TASK_NOTIFIER or Config.INCOMPLETE_TASK_RESUME)
@@ -828,6 +842,8 @@ class TaskListener(TaskConfig):
         await start_from_queued()
 
     async def on_download_error(self, error, button=None, is_limit=False):
+        if hasattr(self, "batch") and self.batch_result is None:
+            self.batch_result = "failed"
         async with task_dict_lock:
             if self.mid in task_dict:
                 del task_dict[self.mid]
@@ -923,6 +939,8 @@ class TaskListener(TaskConfig):
             await remove(self.thumb)
 
     async def on_upload_error(self, error):
+        if hasattr(self, "batch") and self.batch_result is None:
+            self.batch_result = "failed"
         async with task_dict_lock:
             if self.mid in task_dict:
                 del task_dict[self.mid]
@@ -951,7 +969,8 @@ class TaskListener(TaskConfig):
                 f"┎ <b>Reason</b> → {escape(str(error))}\n"
                 f"┖ <b>Task By</b> → {self.tag}"
             )
-        await send_message(self.message, msg)
+        if not getattr(self, "batch_merged", False):
+            await send_message(self.message, msg)
         if count == 0:
             await self.clean()
         else:

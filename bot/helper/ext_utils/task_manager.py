@@ -319,7 +319,7 @@ async def user_interval_check(user_id):
     return None
 
 
-async def pre_task_check(message):
+async def pre_task_check(message, *, batch_child=False):
     LOGGER.info("Running Pre Task Checks ...")
     msg = []
     button = None
@@ -343,7 +343,7 @@ async def pre_task_check(message):
             _msg, button = await check_botpm(message, button)
             if _msg:
                 msg.append(_msg)
-    if (uti := Config.USER_TIME_INTERVAL) and (
+    if not batch_child and (uti := Config.USER_TIME_INTERVAL) and (
         ut := await user_interval_check(user_id)
     ):
         msg.append(

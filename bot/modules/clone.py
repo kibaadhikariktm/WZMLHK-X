@@ -67,8 +67,12 @@ class Clone(TaskListener):
     async def new_event(self):
         text = self.message.text.split("\n")
         input_list = text[0].split(" ")
+        if "-i" in input_list or "-b" in input_list:
+            input_list = text[0].split()
+            from ..helper.batches import topic
+            self.message._batch_topic = topic(self.message)
 
-        check_msg, check_button = await pre_task_check(self.message)
+        check_msg, check_button = await pre_task_check(self.message, batch_child=hasattr(self, "batch"))
         if check_msg:
             await delete_links(self.message)
             await auto_delete_message(
@@ -87,39 +91,24 @@ class Clone(TaskListener):
         }
 
         arg_parser(input_list[1:], args)
+        from ..helper.batches import dispatch
+        if await dispatch(self, input_list, args):
+            return
 
-        try:
-            self.multi = int(args["-i"])
-        except Exception:
-            self.multi = 0
+        # Legacy engines open /status when multi <= 1. Only the first item opens it.
+        self.multi = 2 if getattr(self, "batch_index", 0) else 0
 
         self.up_dest = args["-up"]
         self.rc_flags = args["-rcf"]
         self.link = args["link"]
         self.name = args["-n"]
 
-        is_bulk = args["-b"]
         sync = args["-sync"]
-        bulk_start = 0
-        bulk_end = 0
-
-        if not isinstance(is_bulk, bool):
-            dargs = is_bulk.split(":")
-            bulk_start = dargs[0] or 0
-            if len(dargs) == 2:
-                bulk_end = dargs[1] or 0
-            is_bulk = True
-
-        if is_bulk:
-            await self.init_bulk(input_list, bulk_start, bulk_end, Clone)
-            return
-
         await self.get_tag(text)
 
         if not self.link and (reply_to := self.message.reply_to_message):
-            self.link = reply_to.text.split("\n", 1)[0].strip()
+            self.link = (reply_to.text or "").split("\n", 1)[0].strip()
 
-        await self.run_multi(input_list, Clone)
 
         if len(self.link) == 0:
             await send_message(
@@ -139,7 +128,29 @@ class Clone(TaskListener):
         self._set_mode_engine()
         await delete_links(self.message)
 
-        await self._proceed_to_clone(sync)
+        if not hasattr(self, "batch"):
+            await self._proceed_to_clone(sync)
+            return
+        # A server-side clone occupies one upload slot for the transfer.
+        from .. import non_queued_up, queued_up, queue_dict_lock
+        from ..helper.ext_utils.task_manager import check_running_tasks, start_from_queued
+        from ..helper.mirror_leech_utils.status_utils.queue_status import QueueStatus
+        try:
+            waiting, event = await check_running_tasks(self, "up")
+            if waiting:
+                async with task_dict_lock:
+                    task_dict[self.mid] = QueueStatus(self, token_hex(5), "Up")
+                await event.wait()
+            if not self.is_cancelled and not self.batch.stopped:
+                await self._proceed_to_clone(sync)
+        finally:
+            async with task_dict_lock:
+                if getattr(task_dict.get(self.mid), "listener", None) is self:
+                    task_dict.pop(self.mid, None)
+            async with queue_dict_lock:
+                queued_up.pop(self.mid, None)
+                non_queued_up.discard(self.mid)
+            await start_from_queued()
 
     async def _proceed_to_clone(self, sync):
         if is_share_link(self.link):
@@ -175,7 +186,7 @@ class Clone(TaskListener):
             await self.on_download_start()
             LOGGER.info(f"Clone Started: Name: {self.name} - Source: {self.link}")
             drive = GoogleDriveClone(self)
-            if files <= 10:
+            if files <= 10 and not hasattr(self, "batch"):
                 msg = await send_message(
                     self.message, f"Cloning: <code>{self.link}</code>"
                 )

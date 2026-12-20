@@ -69,6 +69,8 @@ DEFAULT_VALUES = {
     "UPSTREAM_BRANCH": "master",
     "DEFAULT_UPLOAD": "rc",
     "BOT_MAX_TASKS": 0,
+    "MULTI_LIMIT": 100,
+    "BULK_LIMIT": 500,
     "QUEUE_ALL": 0,
     "QUEUE_DOWNLOAD": 0,
     "QUEUE_UPLOAD": 0,
@@ -282,7 +284,12 @@ async def update_buttons(message, key=None, edit_type=None, edit_mode=False):
 async def edit_variable(_, message, pre_message, key):
     handler_dict[message.chat.id] = False
     value = message.text
-    if key in ("LINKS_LOG_ID", "AUTO_CYCLE_DUMP_CHAT"):
+    if key in ("MULTI_LIMIT", "BULK_LIMIT"):
+        if not value.strip().isdecimal():
+            await send_message(message, "Enter a non-negative whole number. Zero removes the count limit.")
+            return await update_buttons(pre_message, "var")
+        value = int(value)
+    elif key in ("LINKS_LOG_ID", "AUTO_CYCLE_DUMP_CHAT"):
         try:
             chat_id, topic_id = parse_links_log_id(value)
             if key == "AUTO_CYCLE_DUMP_CHAT" and chat_id and chat_id > 0:

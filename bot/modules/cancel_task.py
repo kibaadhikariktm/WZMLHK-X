@@ -1,7 +1,7 @@
 from asyncio import sleep
 from pyrogram.enums import ButtonStyle
 
-from .. import task_dict, task_dict_lock, multi_tags
+from .. import task_dict, task_dict_lock
 from ..core.tg_client import Config
 from ..helper.ext_utils.bot_utils import new_task
 from ..helper.ext_utils.status_utils import (
@@ -63,21 +63,23 @@ async def cancel(_, message):
     if not gid and len(words) == 2:
         gid = words[1]
     if gid and all(c.isalnum() or c in "_-" for c in gid):
-        if len(gid) == 6:
-            multi_tags.discard(gid)
+        if gid.startswith("batch") and len(gid) == 17:
+            from ..helper.batches import cancel_batch, topic
+            result = await cancel_batch(gid, message)
+            thread = topic(message)
+            await send_message(message.chat.id, result, **({"message_thread_id": thread} if thread else {}))
             return
-        else:
-            task = await get_task_by_gid(gid)
-            if task is None:
-                if Config.DATABASE_URL and len(gid) in (8, 32):
-                    try:
-                        from ..helper.auto_cycle.controller import cancel_persisted
-                        if await cancel_persisted(gid, message):
-                            return
-                    except ImportError:
-                        pass
-                await send_message(message, f"GID: <code>{gid}</code> Not Found.")
-                return
+        task = await get_task_by_gid(gid)
+        if task is None:
+            if Config.DATABASE_URL and len(gid) in (8, 32):
+                try:
+                    from ..helper.auto_cycle.controller import cancel_persisted
+                    if await cancel_persisted(gid, message):
+                        return
+                except ImportError:
+                    pass
+            await send_message(message, f"GID: <code>{gid}</code> Not Found.")
+            return
     elif len(words) == 1 and (reply_to_id := message.reply_to_message_id):
         async with task_dict_lock:
             task = next((item for item in task_dict.values()
@@ -89,6 +91,14 @@ async def cancel(_, message):
                 if task and task.listener.message.chat.id != message.chat.id:
                     task = None
         if task is None:
+            from ..helper.batches import ACTIVE, cancel_batch, topic
+            for tag, batch in list(ACTIVE.items()):
+                if (batch.doc["chat"] == message.chat.id and
+                        reply_to_id in (batch.doc["origin"], getattr(batch.panel, "id", None))):
+                    result = await cancel_batch(tag, message)
+                    thread = topic(message)
+                    await send_message(message.chat.id, result, **({"message_thread_id": thread} if thread else {}))
+                    return
             await send_message(message, "This is not an active task!")
             return
     else:
@@ -128,21 +138,25 @@ async def cancel_multi(_, query):
     if user_id != int(data[1]) and not await CustomFilters.sudo("", query):
         await query.answer("Not Yours!", show_alert=True)
         return
-    tag = int(data[2])
-    if tag in multi_tags:
-        multi_tags.discard(int(data[2]))
-        msg = "Stopped!"
-    else:
-        msg = "Already Stopped/Finished!"
+    from ..helper.batches import cancel_batch
+    msg = await cancel_batch(data[2], query)
     await query.answer(msg, show_alert=True)
-    await delete_message(query.message, query.message.reply_to_message)
 
 
 async def cancel_all(status, user_id, actor=None, is_sudo=False):
+    stopped_batches = False
+    if status.strip() == "All":
+        from ..helper.batches import ACTIVE
+        for batch in list(ACTIVE.values()):
+            if not user_id or batch.doc["owner"] == int(user_id):
+                await batch.cancel()
+                stopped_batches = True
     matches = await get_all_tasks(status.strip(), user_id)
     if not matches:
-        return False
+        return stopped_batches
     for task in matches:
+        if getattr(getattr(task.listener, "batch", None), "stopped", False):
+            continue
         record_cancellation(
             task,
             actor,

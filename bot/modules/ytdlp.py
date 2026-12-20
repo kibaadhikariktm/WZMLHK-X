@@ -1,3 +1,4 @@
+from ast import literal_eval
 from asyncio import Event, wait_for
 from functools import partial
 from time import time
@@ -8,7 +9,7 @@ from yt_dlp import YoutubeDL
 from pyrogram.filters import regex, user
 from pyrogram.handlers import CallbackQueryHandler
 
-from .. import DOWNLOAD_DIR, LOGGER, bot_loop, task_dict_lock
+from .. import DOWNLOAD_DIR, LOGGER, bot_loop
 from ..core.config_manager import Config
 from ..helper.ext_utils.bot_utils import (
     COMMAND_USAGE,
@@ -286,9 +287,13 @@ class YtDlp(TaskListener):
     async def new_event(self):
         text = self.message.text.split("\n")
         input_list = text[0].split(" ")
+        if "-i" in input_list or "-b" in input_list:
+            input_list = text[0].split()
+            from ..helper.batches import topic
+            self.message._batch_topic = topic(self.message)
         qual = ""
 
-        check_msg, check_button = await pre_task_check(self.message)
+        check_msg, check_button = await pre_task_check(self.message, batch_child=hasattr(self, "batch"))
         if check_msg:
             await delete_links(self.message)
             await auto_delete_message(
@@ -328,28 +333,29 @@ class YtDlp(TaskListener):
         }
 
         arg_parser(input_list[1:], args)
+        from ..helper.batches import dispatch
+        if await dispatch(self, input_list, args):
+            return
 
         if Config.DISABLE_FF_MODE and args.get("-ff"):
             await send_message(self.message, "FFmpeg commands are currently disabled.")
             return
 
-        try:
-            self.multi = int(args["-i"])
-        except Exception:
-            self.multi = 0
+        # Legacy engines open /status when multi <= 1. Only the first item opens it.
+        self.multi = 2 if getattr(self, "batch_index", 0) else 0
 
         try:
             if args["-ff"]:
                 if isinstance(args["-ff"], set):
                     self.ffmpeg_cmds = args["-ff"]
                 else:
-                    self.ffmpeg_cmds = eval(args["-ff"])
+                    self.ffmpeg_cmds = literal_eval(args["-ff"])
         except Exception as e:
             self.ffmpeg_cmds = None
             LOGGER.error(e)
 
         try:
-            opt = eval(args["-opt"]) if args["-opt"] else {}
+            opt = literal_eval(args["-opt"]) if args["-opt"] else {}
         except Exception as e:
             LOGGER.error(e)
             opt = {}
@@ -386,54 +392,7 @@ class YtDlp(TaskListener):
                 self.default_metadata_dict, self.metadata_processor.parse_string(meta)
             )
 
-        is_bulk = args["-b"]
-
-        bulk_start = 0
-        bulk_end = 0
         reply_to = None
-
-        if not isinstance(is_bulk, bool):
-            dargs = is_bulk.split(":")
-            bulk_start = dargs[0] or None
-            if len(dargs) == 2:
-                bulk_end = dargs[1] or None
-            is_bulk = True
-
-        if not is_bulk:
-            if self.multi > 0:
-                if self.folder_name:
-                    async with task_dict_lock:
-                        if self.folder_name in self.same_dir:
-                            self.same_dir[self.folder_name]["tasks"].add(self.mid)
-                            for fd_name in self.same_dir:
-                                if fd_name != self.folder_name:
-                                    self.same_dir[fd_name]["total"] -= 1
-                        elif self.same_dir:
-                            self.same_dir[self.folder_name] = {
-                                "total": self.multi,
-                                "tasks": {self.mid},
-                            }
-                            for fd_name in self.same_dir:
-                                if fd_name != self.folder_name:
-                                    self.same_dir[fd_name]["total"] -= 1
-                        else:
-                            self.same_dir = {
-                                self.folder_name: {
-                                    "total": self.multi,
-                                    "tasks": {self.mid},
-                                }
-                            }
-                elif self.same_dir:
-                    async with task_dict_lock:
-                        for fd_name in self.same_dir:
-                            self.same_dir[fd_name]["total"] -= 1
-        else:
-            await self.init_bulk(input_list, bulk_start, bulk_end, YtDlp)
-            return
-
-        if len(self.bulk) != 0:
-            del self.bulk[0]
-
         path = f"{DOWNLOAD_DIR}{self.mid}{self.folder_name}"
 
         await self.get_tag(text)
@@ -441,7 +400,7 @@ class YtDlp(TaskListener):
         opt = opt or self.user_dict.get("YT_DLP_OPTIONS") or Config.YT_DLP_OPTIONS
 
         if not self.link and (reply_to := self.message.reply_to_message):
-            self.link = reply_to.text.split("\n", 1)[0].strip()
+            self.link = (reply_to.text or "").split("\n", 1)[0].strip()
 
         if not is_url(self.link):
             await send_message(
@@ -497,8 +456,6 @@ class YtDlp(TaskListener):
             await self.remove_from_same_dir()
             await delete_links(self.message)
             return
-        finally:
-            await self.run_multi(input_list, YtDlp)
 
         if not qual:
             qual = await YtSelection(self).get_quality(result)

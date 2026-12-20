@@ -31,6 +31,11 @@ from ..ext_utils.status_utils import get_readable_message
 
 
 async def send_message(message, text, buttons=None, block=True, photo=None, **kwargs):
+    if getattr(message, "_batch_topic", None):
+        kwargs.setdefault("message_thread_id", message._batch_topic)
+        if getattr(message, "_batch_child", False):
+            kwargs.setdefault("reply_to_message_id", message.id)
+        message = message.chat.id
     try:
         if photo:
             try:
@@ -228,6 +233,9 @@ async def delete_message(*args):
 
 async def delete_links(message):
     if Config.DELETE_LINKS:
+        if getattr(message, "_batch_child", False) or hasattr(message, "_batch_topic"):
+            # Keep the reply anchor and the original sources available for recovery.
+            return
         await delete_message(message, message.reply_to_message)
 
 
@@ -281,6 +289,10 @@ async def get_tg_link_message(link):
         msg_id = start_id = int(start_id)
         end_id = int(end_id)
         btw = end_id - start_id
+        if btw < 0:
+            raise TgLinkException("The end message must follow the start message.")
+        if Config.DISABLE_MULTI or (Config.MULTI_LIMIT and btw+1 > int(Config.MULTI_LIMIT)):
+            raise TgLinkException("Telegram range disabled or above MULTI_LIMIT.")
         if private:
             link = link.split("&message_id=")[0]
             links.append(f"{link}&message_id={start_id}")

@@ -31,6 +31,7 @@ class BotCommands:
         "RclDelete": "rcldelete",
         "Search": "search",
         "Users": "users",
+        "BatchRetry": "bretry",
         "CancelTask": ["cancel", "c"],
         "CancelAll": ["cancelall", "call"],
         "ForceStart": ["forcestart", "fs"],

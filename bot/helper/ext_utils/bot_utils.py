@@ -153,12 +153,7 @@ def arg_parser(items, arg_base):
         "-all",
         "-purge",
     }
-    if Config.DISABLE_BULK and "-b" in items:
-        arg_base["-b"] = False
-
-    if Config.DISABLE_MULTI and "-i" in items:
-        arg_base["-i"] = 0
-
+    # Batch enablement and per-command limits are checked by the dispatcher.
     if Config.DISABLE_SEED and "-d" in items:
         arg_base["-d"] = False
 

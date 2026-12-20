@@ -31,14 +31,14 @@ Note: Doesn't work with torrents"""
 
 multi_link = """<b>Multi links only by replying to first link/file</b>: -i
 
-/cmd -i 10(number of links/files)"""
+/cmd -i 10 selects 10 messages from the same sender and topic before the command. MULTI_LIMIT applies."""
 
 same_dir = """<b>Move file(s)/folder(s) to new folder</b>: -m
 
 You can use this arg also to move multiple links/torrents contents to the same directory, so all links will be uploaded together as one task
 
 /cmd link -m new folder (only one link inside new folder)
-/cmd -i 10(number of links/files) -m folder name (all links contents in one folder)
+/cmd -i 10 selects 10 messages from the same sender and topic before the command. MULTI_LIMIT applies. -m folder name (all links contents in one folder)
 /cmd -b -m folder name (reply to batch of message/file(each link on new line))
 
 While using bulk you can also use this arg with different folder name along with the links in message or file batch
@@ -116,7 +116,7 @@ Note: Any arg along with the cmd will be setted to all links
 /cmd -b -up remote: -z -m folder name (all links contents in one zipped folder uploaded to one destination)
 so you can't set different upload destinations along with link incase you have added -m along with cmd
 You can set start and end of the links from the bulk like seed, with -b start:end or only end by -b :end or only start by -b start.
-The default start is from zero(first link) to inf."""
+The first nonblank line is index 0. End is exclusive. BULK_LIMIT applies to the selected range before duplicate removal. Do not combine -i, -ac or -b."""
 
 rlone_dl = """<b>Rclone Download</b>:
 
@@ -403,6 +403,7 @@ def get_bot_commands():
         "YtdlLeech": "[link] Leech YouTube, m3u8, Social Media and yt-dlp supported urls",
         "Clone": "[link] Clone files/folders to GDrive",
         "UserSet": "User personal settings",
+        "BatchRetry": "[batch ID] Retry failed items in this topic",
         "ForceStart": "[gid/reply] Prioritize a queued task",
         "Count": "[link] Count no. of files/folders in GDrive",
         "List": "[query] Search any Text which is available in GDrive or Rclone Remotes",
@@ -503,6 +504,8 @@ def get_help_string():
             )
         elif key == "CancelTask":
             help_lines.append(f"{cmd_str} [gid]: Cancel task by gid or reply.")
+        elif key == "BatchRetry":
+            help_lines.append(f"{cmd_str} [batch ID] Retry failed items in this topic.")
         elif key == "ForceStart":
             help_lines.append(f"{cmd_str} [gid]: Prioritize a task by gid or reply.")
         elif key == "CancelAll":

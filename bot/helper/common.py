@@ -3,7 +3,6 @@ from asyncio import gather, sleep
 from contextlib import suppress
 from os import path as ospath, walk
 from re import sub
-from secrets import token_hex
 from shlex import split
 
 from aiofiles.os import listdir, makedirs, remove, path as aiopath
@@ -17,16 +16,13 @@ from .. import (
     cpu_eater_lock,
     excluded_extensions,
     blacklisted_keywords,
-    intervals,
-    multi_tags,
     task_dict,
     task_dict_lock,
     user_data,
 )
 from ..core.config_manager import Config, BinConfig, auto_cycle_dump
 from ..core.tg_client import TgClient
-from .ext_utils.bot_utils import get_size_bytes, new_task, sync_to_async
-from .ext_utils.bulk_links import extract_bulk_links
+from .ext_utils.bot_utils import get_size_bytes, sync_to_async
 from .ext_utils.files_utils import (
     SevenZ,
     get_base_name,
@@ -55,11 +51,9 @@ from .mirror_leech_utils.gdrive_utils.list import GoogleDriveList
 from .mirror_leech_utils.rclone_utils.list import RcloneList
 from .mirror_leech_utils.status_utils.ffmpeg_status import FFmpegStatus
 from .mirror_leech_utils.status_utils.sevenz_status import SevenZStatus
-from .telegram_helper.bot_commands import BotCommands
 from .telegram_helper.message_utils import (
     get_tg_link_message,
     send_message,
-    send_status_message,
 )
 
 
@@ -627,119 +621,6 @@ class TaskConfig:
                 self.tag = self.user.mention
             else:
                 self.tag = self.user.title
-
-    @new_task
-    async def run_multi(self, input_list, obj):
-        await sleep(7)
-        if not self.multi_tag and self.multi > 1:
-            self.multi_tag = token_hex(3)
-            multi_tags.add(self.multi_tag)
-        elif self.multi <= 1:
-            if self.multi_tag in multi_tags:
-                multi_tags.discard(self.multi_tag)
-            return
-        if self.multi_tag and self.multi_tag not in multi_tags:
-            await send_message(
-                self.message, f"{self.tag} Multi Task has been cancelled!"
-            )
-            await send_status_message(self.message)
-            async with task_dict_lock:
-                for fd_name in self.same_dir:
-                    self.same_dir[fd_name]["total"] -= self.multi
-            return
-        if len(self.bulk) != 0:
-            msg = input_list[:1]
-            msg.append(f"{self.bulk[0]} -i {self.multi - 1} {self.options}")
-            msgts = " ".join(msg)
-            if self.multi > 2:
-                msgts += f"\n• <b>Cancel Multi:</b> <i>/{BotCommands.CancelTaskCommand[1]}_{self.multi_tag}</i>"
-            nextmsg = await send_message(self.message, msgts)
-        else:
-            msg = [s.strip() for s in input_list]
-            index = msg.index("-i")
-            msg[index + 1] = f"{self.multi - 1}"
-            nextmsg = await self.client.get_messages(
-                chat_id=self.message.chat.id,
-                message_ids=self.message.reply_to_message_id + 1,
-            )
-            msgts = " ".join(msg)
-            if self.multi > 2:
-                msgts += f"\n• <b>Cancel Multi:</b> <i>/{BotCommands.CancelTaskCommand[1]}_{self.multi_tag}</i>"
-            nextmsg = await send_message(nextmsg, msgts)
-        nextmsg = await self.client.get_messages(
-            chat_id=self.message.chat.id, message_ids=nextmsg.id
-        )
-        if self.message.from_user:
-            nextmsg.from_user = self.user
-        else:
-            nextmsg.sender_chat = self.user
-        if intervals["stopAll"]:
-            return
-
-        await obj(
-            client=self.client,
-            message=nextmsg,
-            is_qbit=self.is_qbit,
-            is_leech=self.is_leech,
-            is_jd=self.is_jd,
-            is_nzb=self.is_nzb,
-            is_seedr=self.is_seedr,
-            is_uphoster=self.is_uphoster,
-            same_dir=self.same_dir,
-            bulk=self.bulk,
-            multi_tag=self.multi_tag,
-            options=self.options,
-        ).new_event()
-
-    async def init_bulk(self, input_list, bulk_start, bulk_end, obj):
-        if Config.DISABLE_BULK:
-            await send_message(self.message, "Bulk downloads are currently disabled.")
-            return
-        try:
-            self.bulk = await extract_bulk_links(self.message, bulk_start, bulk_end)
-            if len(self.bulk) == 0:
-                raise ValueError("Bulk Empty!")
-            b_msg = input_list[:1]
-            self.options = input_list[1:]
-            index = self.options.index("-b")
-            del self.options[index]
-            if bulk_start or bulk_end:
-                del self.options[index]
-            self.options = " ".join(self.options)
-            b_msg.append(f"{self.bulk[0]} -i {len(self.bulk)} {self.options}")
-            msg = " ".join(b_msg)
-            if len(self.bulk) > 2:
-                self.multi_tag = token_hex(3)
-                multi_tags.add(self.multi_tag)
-                msg += f"\n• <b>Cancel Multi:</b> <i>/{BotCommands.CancelTaskCommand[1]}_{self.multi_tag}</i>"
-            nextmsg = await send_message(self.message, msg)
-            nextmsg = await self.client.get_messages(
-                chat_id=self.message.chat.id, message_ids=nextmsg.id
-            )
-            if self.message.from_user:
-                nextmsg.from_user = self.user
-            else:
-                nextmsg.sender_chat = self.user
-
-            await obj(
-                client=self.client,
-                message=nextmsg,
-                is_qbit=self.is_qbit,
-                is_leech=self.is_leech,
-                is_jd=self.is_jd,
-                is_nzb=self.is_nzb,
-                is_seedr=self.is_seedr,
-                is_uphoster=self.is_uphoster,
-                same_dir=self.same_dir,
-                bulk=self.bulk,
-                multi_tag=self.multi_tag,
-                options=self.options,
-            ).new_event()
-        except Exception:
-            await send_message(
-                self.message,
-                "Reply to text file or to telegram message that have links seperated by new line!",
-            )
 
     async def proceed_extract(self, dl_path, gid):
         pswd = self.extract if isinstance(self.extract, str) else ""

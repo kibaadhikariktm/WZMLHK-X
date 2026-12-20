@@ -958,7 +958,15 @@ class StatusAndNetworkTests(unittest.IsolatedAsyncioTestCase):
             async def upload(request):
                 counts.append(sum([len(block) async for block in request.content.iter_chunked(65536)]))
                 return web.Response(text="OK")
+            async def failed(request):
+                return web.Response(status=403)
+            async def backup(request):
+                return web.Response(body=bytes(int(request.query.get("ckSize",0))*1024**2))
             app=web.Application()
+            app.router.add_get("/backup/garbage.php",backup)
+            app.router.add_get("/backup/empty.php",backup)
+            app.router.add_post("/backup/empty.php",upload)
+            app.router.add_route("*","/failed/{path}",failed)
             app.router.add_get("/__down",download)
             app.router.add_post("/__up",upload)
             runner=web.AppRunner(app)
@@ -969,12 +977,33 @@ class StatusAndNetworkTests(unittest.IsolatedAsyncioTestCase):
                 mod._TARGET=f"http://127.0.0.1:{runner.addresses[0][1]}"
                 mod.send_message=AsyncMock(return_value=object())
                 await mod.speedtest(None,object())
-                self.assertEqual(counts,[8*1024*1024])
+                self.assertEqual(counts,[4*1024*1024])
                 self.assertIn("Mbps",mod.edit_message.await_args.args[1])
                 self.assertEqual(mod._rate(1000000,1),"8.00 Mbps (1.00 MB/s)")
                 await mod.speedtest(None,object())
                 self.assertEqual(len(counts),1)
                 mod._next_run=0
+                original=mod._TARGET
+                mod._BACKUP=original+"/backup"
+                mod._TARGET=original+"/failed"
+                report=await mod.measure()
+                self.assertEqual(report.count("LibreSpeed AMS"),3)
+                self.assertEqual(counts,[4*1024**2]*2)
+                mod._BACKUP=mod._TARGET
+                report=await mod.measure()
+                self.assertIn("Download · HTTP 403",report)
+                self.assertEqual(report.count("Unavailable"),3)
+                mod._TARGET=original
+                original_probe=mod._probe
+                async def fail_upload(session, backup, stage, size):
+                    if stage=="Upload":
+                        raise TimeoutError()
+                    return await original_probe(session,backup,stage,size)
+                mod._probe=fail_upload
+                report=await mod.measure()
+                self.assertIn("Mbps",report)
+                self.assertIn("Upload · timed out",report)
+                self.assertEqual(report.count("Unavailable"),1)
                 mod.measure=AsyncMock(side_effect=TimeoutError())
                 await mod.speedtest(None,object())
                 self.assertIn("timed out",mod.edit_message.await_args.args[1])

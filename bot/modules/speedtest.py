@@ -1,20 +1,25 @@
-"""Bounded HTTPS throughput test from the bot's own network."""
+"""Bounded server-side HTTPS speed test with independent stage recovery."""
 import asyncio
+from socket import gaierror
 from statistics import median
 from time import monotonic
 
-from aiohttp import ClientSession, ClientTimeout
+from aiohttp import ClientSession, ClientTimeout, ClientConnectorError, ClientSSLError
 
 from .. import LOGGER
 from ..helper.ext_utils.bot_utils import new_task
 from ..helper.telegram_helper.message_utils import edit_message, send_message
 
 _TARGET = "https://speed.cloudflare.com"
-_CHUNK = 64 * 1024
-_DOWN = 16 * 1024 * 1024
-_UP = 8 * 1024 * 1024
+_BACKUP = "https://ams.speedtest.clouvider.net/backend"
+_CHUNK = 65536
+_MIB = 1024 * 1024
 _lock = asyncio.Lock()
 _next_run = 0.0
+
+
+class ProbeError(Exception):
+    pass
 
 
 async def _payload(size):
@@ -23,27 +28,37 @@ async def _payload(size):
         yield block[:min(size - offset, _CHUNK)]
 
 
-async def _transfer(session, upload, size):
-    start = monotonic()
+async def _transfer(session, backup, stage, size):
+    base = _BACKUP if backup else _TARGET
+    upload = stage == "Upload"
     if upload:
         request = session.post(
-            _TARGET + "/__up", data=_payload(size), allow_redirects=False,
+            base + ("/empty.php" if backup else "/__up"),
+            data=_payload(size), allow_redirects=False,
             headers={"Content-Length": str(size), "Content-Type": "application/octet-stream"},
         )
+    elif backup:
+        request = session.get(base + ("/garbage.php" if size else "/empty.php"),
+                              params={"ckSize": size // _MIB} if size else {},
+                              allow_redirects=False)
     else:
-        request = session.get(
-            _TARGET + "/__down", params={"bytes": size}, allow_redirects=False,
-        )
+        request = session.get(base + "/__down", params={"bytes": size or 1},
+                              allow_redirects=False)
+    start = monotonic()
     async with request as response:
         if not 200 <= response.status < 300:
-            raise RuntimeError(f"HTTP {response.status}")
+            raise ProbeError(f"HTTP {response.status}")
+        if response.content_type == "text/html" and size and not upload:
+            raise ProbeError("HTML instead of test data")
         received = 0
         async for chunk in response.content.iter_chunked(_CHUNK):
             received += len(chunk)
-            if received > (_CHUNK if upload else size):
-                raise RuntimeError("Unexpected response length")
-        if not upload and received != size:
-            raise RuntimeError("Incomplete download")
+            if received > (_CHUNK if upload or not size else size):
+                raise ProbeError("unexpected response size")
+        if size and not upload and received != size:
+            raise ProbeError("incomplete download")
+        if (upload or not size) and received > 0 and response.content_type == "text/html":
+            raise ProbeError("unexpected HTML response")
     return max(monotonic() - start, 0.000001)
 
 
@@ -52,21 +67,57 @@ def _rate(size, seconds):
     return f"{8 * mb:.2f} Mbps ({mb:.2f} MB/s)"
 
 
+def _reason(exc):
+    if isinstance(exc, ProbeError):
+        return str(exc)
+    if isinstance(exc, TimeoutError):
+        return "timed out"
+    if isinstance(exc, ClientSSLError):
+        return "TLS error"
+    if isinstance(exc, ClientConnectorError):
+        return "DNS error" if isinstance(exc.os_error, gaierror) else "connection failed"
+    return type(exc).__name__
+
+
+async def _probe(session, backup, stage, size):
+    if size:
+        return _rate(size, await _transfer(session, backup, stage, size))
+    await _transfer(session, backup, stage, 0)
+    samples = [await _transfer(session, backup, stage, 0) for _ in range(3)]
+    return f"{1000 * median(samples):.1f} ms"
+
+
 async def measure():
+    stages = {"HTTPS latency": 0, "Download": 8 * _MIB, "Upload": 4 * _MIB}
+    results = {}
+    errors = []
     async with ClientSession(
-        timeout=ClientTimeout(total=20, connect=6), auto_decompress=False,
+        timeout=ClientTimeout(total=10, connect=4), auto_decompress=False,
         headers={"Accept-Encoding": "identity", "Cache-Control": "no-cache"},
     ) as session:
-        await _transfer(session, False, 1)  # warm DNS, TCP and TLS
-        samples = [await _transfer(session, False, 1) for _ in range(3)]
-        down = await _transfer(session, False, _DOWN)
-        up = await _transfer(session, True, _UP)
-    return (
-        "<b>Server Speed Test · Cloudflare</b>\n"
-        f"┟ <b>Download</b> → {_rate(_DOWN, down)}\n"
-        f"┠ <b>Upload</b> → {_rate(_UP, up)}\n"
-        f"┖ <b>HTTPS latency</b> → {1000 * median(samples):.1f} ms"
-    )
+        for backup, name in enumerate(("Cloudflare", "LibreSpeed AMS")):
+            for stage, size in stages.items():
+                if stage in results:
+                    continue
+                try:
+                    value = await asyncio.wait_for(
+                        _probe(session, backup, stage, size), 8 if size else 5
+                    )
+                    results[stage] = f"{value} · {name}"
+                except Exception as exc:
+                    reason = _reason(exc)
+                    LOGGER.warning("Speed test %s %s: %s", name, stage, reason)
+                    errors.append(f"{name} · {stage} · {reason}")
+                    if isinstance(exc, ClientConnectorError) or (
+                        isinstance(exc, ProbeError) and reason == "HTTP 429"
+                    ):
+                        break
+    lines = ["<b>Server Speed Test</b>"]
+    for label, stage in zip("┟┠┖", ("Download", "Upload", "HTTPS latency")):
+        lines.append(f"{label} <b>{stage}</b> → {results.get(stage, 'Unavailable')}")
+    if len(results) < len(stages):
+        lines.extend(["", *errors])
+    return "\n".join(lines)
 
 
 @new_task
@@ -81,10 +132,10 @@ async def speedtest(_, message):
         if not panel or isinstance(panel, str):
             return
         try:
-            result = await asyncio.wait_for(measure(), timeout=45)
+            result = await asyncio.wait_for(measure(), timeout=50)
         except Exception as exc:
-            LOGGER.warning("Server speed test failed: %s", type(exc).__name__)
-            result = "Speed test failed or timed out. Check connectivity to speed.cloudflare.com and retry."
+            LOGGER.exception("Server speed test failed")
+            result = f"Speed test failed · {_reason(exc)}"
         finally:
             _next_run = monotonic() + 60
         await edit_message(panel, result)

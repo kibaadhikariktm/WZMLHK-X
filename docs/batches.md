@@ -21,8 +21,12 @@ before any transfer, including for sudo users.
 - Use one batch flag at a time. Auto Cycle is a separate single-torrent mode.
   For -m use matching upload settings for the whole folder. The first completed
   member supplies these settings. The folder must fit on disk.
-- The bot edits a batch summary and sends one short reply anchor per item in
-  the originating topic. Existing upload destinations and log chats still apply.
+- The bot spaces generated commands three seconds apart within each batch.
+  It removes each generated command at download start or when it leaves
+  the queue. Original commands and source messages are retained.
+  The running panel is replaced by a fresh summary in the same topic,
+  mentioning the requester and including a retry command for saved failures.
+  Existing upload destinations and log chats still apply.
   Reply to the summary with the cancel command or use its displayed stop ID.
 - Use `/bretry batchID` with your command suffix in the same topic as the
   same requester. Failed items are cached for up to one hour, bounded by 16

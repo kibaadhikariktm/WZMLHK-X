@@ -159,7 +159,36 @@ class TelegramUploader:
         if self._thumb != "none" and not await aiopath.exists(self._thumb):
             self._thumb = None
 
+    async def _flood_retry(self, operation, *args, **kwargs):
+        # Only repeat the RPC Telegram explicitly rejected. Retain the task's
+        # queue slot and any messages already delivered to other destinations.
+        while not self._listener.is_cancelled:
+            try:
+                return await operation(*args, **kwargs)
+            except (FloodWait, FloodPremiumWait) as exc:
+                seconds = max(1, int(exc.value) + 1)
+                LOGGER.warning("Telegram upload %s delayed for %ds",
+                               getattr(operation, "__name__", "request"), seconds)
+                for _ in range(seconds):
+                    if self._listener.is_cancelled:
+                        return None
+                    await sleep(1)
+        return None
+
     async def _msg_to_reply(self):
+        try:
+            await self._initialize_reply()
+            if self._listener.is_cancelled:
+                return False
+            if self._sent_msg is None or not getattr(self._sent_msg, "chat", None):
+                raise RuntimeError("Telegram did not return a valid upload reply target.")
+            return True
+        except Exception as exc:
+            if not self._listener.is_cancelled:
+                await self._listener.on_upload_error(str(exc) or type(exc).__name__)
+            return False
+
+    async def _initialize_reply(self):
         if self._listener.up_dest:
             msg_link = (
                 self._listener.message.link if self._listener.is_super_chat else ""
@@ -168,65 +197,63 @@ class TelegramUploader:
 ┃
 ┠ <b>User :</b> {self._listener.user.mention} ( #ID{self._listener.user_id} ){f"\n┠ <b>Message Link :</b> <a href='{msg_link}'>Click Here</a>" if msg_link else ""}
 ┖ <b>Source :</b> <a href='{self._listener.source_url}'>Click Here</a>"""
-            try:
-                await TgClient.bot.resolve_peer(self._listener.up_dest)
-                self._log_msg = await TgClient.bot.send_message(
-                    chat_id=self._listener.up_dest,
-                    text=msg,
-                    disable_web_page_preview=True,
-                    message_thread_id=self._listener.chat_thread_id,
-                    disable_notification=True,
+            await self._flood_retry(TgClient.bot.resolve_peer, self._listener.up_dest)
+            self._log_msg = await self._flood_retry(TgClient.bot.send_message,
+                chat_id=self._listener.up_dest,
+                text=msg,
+                disable_web_page_preview=True,
+                message_thread_id=self._listener.chat_thread_id,
+                disable_notification=True,
+            )
+            if self._listener.is_cancelled:
+                return
+            if self._log_msg is None:
+                raise RuntimeError("Telegram did not return the leech start message.")
+            self._sent_msg = self._log_msg
+            if self._user_session:
+                self._sent_msg = await self._flood_retry(TgClient.user.get_messages,
+                    chat_id=self._sent_msg.chat.id,
+                    message_ids=self._sent_msg.id,
                 )
-                self._sent_msg = self._log_msg
-                if self._user_session:
-                    self._sent_msg = await TgClient.user.get_messages(
-                        chat_id=self._sent_msg.chat.id,
-                        message_ids=self._sent_msg.id,
+            else:
+                self._is_private = self._sent_msg.chat.type.name == "PRIVATE"
+            if self._listener.leech_dest:
+                try:
+                    leech_dest = str(self._listener.leech_dest)
+                    thread_id = None
+                    if leech_dest.startswith(("b:", "u:", "h:")):
+                        leech_dest = leech_dest[2:]
+                    if "|" in leech_dest:
+                        leech_dest, thread_id = leech_dest.split("|", 1)
+                        thread_id = int(thread_id)
+                    if leech_dest.lower() == "pm":
+                        leech_dest = self._listener.user_id
+                    elif leech_dest.lstrip("-").isdigit():
+                        leech_dest = int(leech_dest)
+                    self._custom_chat_id = leech_dest
+                    self._custom_thread_id = thread_id
+                    self._custom_log_msg = await self._flood_retry(self._log_msg.copy,
+                        chat_id=leech_dest,
+                        message_thread_id=thread_id,
                     )
-                else:
-                    self._is_private = self._sent_msg.chat.type.name == "PRIVATE"
-                if self._listener.leech_dest:
-                    try:
-                        leech_dest = str(self._listener.leech_dest)
-                        thread_id = None
-
-                        if leech_dest.startswith(("b:", "u:", "h:")):
-                            leech_dest = leech_dest[2:]
-
-                        if "|" in leech_dest:
-                            leech_dest, thread_id = leech_dest.split("|", 1)
-                            thread_id = int(thread_id)
-
-                        if leech_dest.lower() == "pm":
-                            leech_dest = self._listener.user_id
-                        elif leech_dest.lstrip("-").isdigit():
-                            leech_dest = int(leech_dest)
-
-                        self._custom_chat_id = leech_dest
-                        self._custom_thread_id = thread_id
-                        self._custom_log_msg = await self._log_msg.copy(
-                            chat_id=leech_dest,
-                            message_thread_id=thread_id,
+                except Exception as e:
+                    if not self._listener.is_cancelled:
+                        LOGGER.error(
+                            f"Failed to copy 'Leech Started' message to {self._listener.leech_dest}: {e}"
                         )
-                    except Exception as e:
-                        if not self._listener.is_cancelled:
-                            LOGGER.error(
-                                f"Failed to copy 'Leech Started' message to {self._listener.leech_dest}: {e}"
-                            )
-                            await send_message(
-                                self._listener.user_id,
-                                f"Failed to send 'Leech Started' message to {self._listener.leech_dest}\n{e}",
-                            )
-            except Exception as e:
-                await self._listener.on_upload_error(str(e))
-                return False
+                        await send_message(
+                            self._listener.user_id,
+                            f"Failed to send 'Leech Started' message to {self._listener.leech_dest}\n{e}",
+                        )
 
         elif self._user_session:
-            self._sent_msg = await TgClient.user.get_messages(
-                chat_id=self._listener.message.chat.id, message_ids=self._listener.mid
+            self._sent_msg = await self._flood_retry(TgClient.user.get_messages,
+                chat_id=self._listener.message.chat.id,
+                message_ids=(self._listener.message.id if hasattr(self._listener, "batch")
+                             else self._listener.mid)
             )
             if self._sent_msg is None:
-                self._sent_msg = await TgClient.user.send_message(
+                self._sent_msg = await self._flood_retry(TgClient.user.send_message,
                     chat_id=self._listener.message.chat.id,
                     text="Deleted Cmd Message! Don't delete the cmd message again!",
                     disable_web_page_preview=True,
@@ -234,7 +261,6 @@ class TelegramUploader:
                 )
         else:
             self._sent_msg = self._listener.message
-        return True
 
     async def _prepare_file(self, pre_file_, dirpath):
         orig_filenames = self._listener.file_details.get("orig_filenames", {})
@@ -451,7 +477,7 @@ class TelegramUploader:
             if self._listener.leech_dest and self._custom_chat_id is not None:
                 for screenshot_msg in screenshot_msgs:
                     try:
-                        await TgClient.bot.copy_message(
+                        await self._flood_retry(TgClient.bot.copy_message,
                             chat_id=self._custom_chat_id,
                             from_chat_id=screenshot_msg.chat.id,
                             message_id=screenshot_msg.id,
@@ -493,7 +519,7 @@ class TelegramUploader:
     async def _copy_media(self, file_name=None):
         try:
             if (self._bot_pm or self._private_output) and not self._listener.leech_dest:
-                copied = await TgClient.bot.copy_message(
+                copied = await self._flood_retry(TgClient.bot.copy_message,
                     chat_id=self._listener.user_id,
                     from_chat_id=self._sent_msg.chat.id,
                     message_id=self._sent_msg.id,
@@ -558,6 +584,7 @@ class TelegramUploader:
                         LOGGER.error(
                             f"{self._up_path} size is zero, telegram don't upload zero size files"
                         )
+                        self._error = "The output file is empty (0 bytes)."
                         self._corrupted += 1
                         continue
                     if self._listener.is_cancelled:
@@ -609,7 +636,7 @@ class TelegramUploader:
                         )
                         err = err.last_attempt.exception()
                     LOGGER.error(f"{err}. Path: {self._up_path}", exc_info=True)
-                    self._error = str(err)
+                    self._error = str(err) or type(err).__name__
                     self._corrupted += 1
                     if self._listener.is_cancelled:
                         return
@@ -661,8 +688,8 @@ class TelegramUploader:
                 f"┠ Total Files → {self._total_files}\n"
                 f"┖ Failed Files → {self._corrupted}\n\n"
                 "┎ Failure Reason\n"
-                f"┖ {self._error or 'Files may be corrupted, empty or unable to upload.'}\n\n"
-                "💡 Please check your files"
+                f"┖ {self._error or 'Telegram did not confirm the upload.'}\n\n"
+                "Check the bot log before retrying."
             )
             return
         LOGGER.info(f"Leech Completed: {self._listener.name}")
@@ -847,7 +874,7 @@ class TelegramUploader:
 
                     self._custom_chat_id = leech_dest
                     self._custom_thread_id = thread_id
-                    copied_msg = await TgClient.bot.copy_message(
+                    copied_msg = await self._flood_retry(TgClient.bot.copy_message,
                         chat_id=leech_dest,
                         from_chat_id=self._sent_msg.chat.id,
                         message_id=self._sent_msg.id,

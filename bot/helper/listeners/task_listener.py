@@ -1,5 +1,6 @@
 from asyncio import gather, sleep
 from html import escape
+from functools import wraps
 from io import BytesIO
 from time import time
 from mimetypes import guess_type
@@ -70,6 +71,20 @@ from ..telegram_helper.message_utils import (
 )
 
 
+def _batch_notification(callback):
+    """Allow a batch to finish only after the child's notification has returned."""
+    @wraps(callback)
+    async def notify(self, *args, **kwargs):
+        if not hasattr(self, "batch"):
+            return await callback(self, *args, **kwargs)
+        self.batch_reporting = getattr(self, "batch_reporting", 0) + 1
+        try:
+            return await callback(self, *args, **kwargs)
+        finally:
+            self.batch_reporting -= 1
+    return notify
+
+
 class TaskListener(TaskConfig):
     async def clean(self):
         with suppress(Exception):
@@ -97,6 +112,8 @@ class TaskListener(TaskConfig):
                 self.same_dir[self.folder_name]["total"] -= 1
 
     async def on_download_start(self):
+        if hasattr(self, "batch"):
+            await self.batch.started(self)
         mode_name = "Leech" if self.is_leech else "Mirror"
         if (
             self.bot_pm
@@ -545,6 +562,7 @@ class TaskListener(TaskConfig):
             del RCTransfer
         return
 
+    @_batch_notification
     async def on_upload_complete(
         self, link, files, folders, mime_type, rclone_path="", dir_id=""
     ):
@@ -555,7 +573,8 @@ class TaskListener(TaskConfig):
             and (Config.INCOMPLETE_TASK_NOTIFIER or Config.INCOMPLETE_TASK_RESUME)
             and Config.DATABASE_URL
         ):
-            await database.rm_complete_task(self.message.link)
+            if not hasattr(self, "batch"):
+                await database.rm_complete_task(self.message.link)
         msg = (
             f"<b><i>{escape(self.name)}</i></b>\n│"
             f"\n┟ <b>Task Size</b> → {get_readable_file_size(self.size)}"
@@ -841,6 +860,7 @@ class TaskListener(TaskConfig):
 
         await start_from_queued()
 
+    @_batch_notification
     async def on_download_error(self, error, button=None, is_limit=False):
         if hasattr(self, "batch") and self.batch_result is None:
             self.batch_result = "failed"
@@ -916,7 +936,8 @@ class TaskListener(TaskConfig):
             and Config.DATABASE_URL
             and not intervals.get("stopAll", False)
         ):
-            await database.rm_complete_task(self.message.link)
+            if not hasattr(self, "batch"):
+                await database.rm_complete_task(self.message.link)
 
         async with queue_dict_lock:
             if self.mid in queued_dl:
@@ -938,7 +959,12 @@ class TaskListener(TaskConfig):
         if self.thumb and await aiopath.exists(self.thumb):
             await remove(self.thumb)
 
+    @_batch_notification
     async def on_upload_error(self, error):
+        # Cancellation and upload callbacks can race while a reply is pending.
+        if getattr(self, "_upload_error_reported", False):
+            return
+        self._upload_error_reported = True
         if hasattr(self, "batch") and self.batch_result is None:
             self.batch_result = "failed"
         async with task_dict_lock:
@@ -982,7 +1008,8 @@ class TaskListener(TaskConfig):
             and Config.DATABASE_URL
             and not intervals.get("stopAll", False)
         ):
-            await database.rm_complete_task(self.message.link)
+            if not hasattr(self, "batch"):
+                await database.rm_complete_task(self.message.link)
 
         async with queue_dict_lock:
             if self.mid in queued_dl:

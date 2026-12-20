@@ -1,6 +1,7 @@
 """Bounded Multi/Bulk dispatch. Each child uses its normal transfer engine."""
 import asyncio
 from contextlib import suppress
+from copy import copy
 from html import escape
 from io import BytesIO
 from secrets import token_hex
@@ -18,6 +19,7 @@ from .telegram_helper.bot_commands import BotCommands
 from .telegram_helper.filters import CustomFilters
 from .telegram_helper.message_utils import send_message, edit_message
 
+COMMAND_DELAY = 3
 ACTIVE = {}
 # Keep retry data separate from live jobs and never retain complete listener graphs.
 RETRIES = {}
@@ -207,6 +209,43 @@ class Batch:
         self.last_edit = -100
         self.last_text = ""
         self.retry_available = False
+        self.failed_note = ""
+        self.commands = {}
+
+    async def remove_command(self, child):
+        """Only delete messages that this batch generated."""
+        anchor = self.commands.pop(child.mid, None)
+        if anchor is None:
+            return
+        try:
+            await anchor.delete()
+        except Exception:
+            LOGGER.warning("Could not remove batch command %s", child.mid, exc_info=True)
+            self.commands[child.mid] = anchor
+
+    async def started(self, child):
+        """Keep the unique task ID but route later replies to the original command."""
+        if not getattr(child, "batch_started", False):
+            reply = copy(child.message)
+            reply.id = self.doc["origin"]
+            reply.task_id = child.mid
+            child.message = reply
+            child.batch_started = True
+        if child.mid not in queued_dl and not getattr(child, "batch_cleanup_attempted", False):
+            child.batch_cleanup_attempted = True
+            await self.remove_command(child)
+
+    def requester(self):
+        user = self.msg.from_user
+        sender = user or self.msg.sender_chat
+        username = getattr(sender, "username", None)
+        if username:
+            return "@" + escape(username)
+        name = escape(getattr(sender, "first_name", None) or
+                      getattr(sender, "title", None) or str(self.doc["owner"]))
+        if user and self.doc["owner"] > 0:
+            return f'<a href="tg://user?id={self.doc["owner"]}">{name}</a>'
+        return name
 
     async def post(self, text, **kwargs):
         panel = await send_message(self.doc["chat"], text, **self.kwargs, **kwargs)
@@ -228,13 +267,26 @@ class Batch:
                      f"\nStop batch /{BotCommands.CancelTaskCommand[1]}_{self.id}")
         if final and self.retry_available:
             text += f"\nRetry failed items · <code>/{BotCommands.BatchRetryCommand} {self.id}</code>"
+        if final:
+            text += self.failed_note + f"\nTask By · {self.requester()}"
         if text != self.last_text:
-            if self.panel is None:
+            if final and self.panel is not None:
+                old = self.panel
+                try:
+                    self.panel = await self.post(text)
+                except Exception:
+                    # Preserve the result if Telegram refuses a fresh message.
+                    LOGGER.warning("Could not post batch result %s", self.id, exc_info=True)
+                    await edit_message(old, text)
+                else:
+                    try:
+                        await old.delete()
+                    except Exception:
+                        LOGGER.warning("Could not remove progress panel %s", self.id)
+            elif self.panel is None:
                 self.panel = await self.post(text)
             else:
-                result = await edit_message(self.panel, text)
-                if isinstance(result, str) and final:
-                    await self.post(text)
+                await edit_message(self.panel, text)
             self.last_text = text
         self.last_edit = monotonic()
 
@@ -298,6 +350,8 @@ class Batch:
         msg = await self.post(f"<b>{escape(self.doc['command'])}</b> · {i+1}/{len(self.items)}"
                               f" · <code>{self.id}</code>")
         if self.stopped or intervals["stopAll"]:
+            with suppress(Exception):
+                await msg.delete()
             return
         msg.text = " ".join(x for x in (self.doc["command"],value,self.doc["options"]) if x)
         msg.from_user, msg.sender_chat = self.msg.from_user, self.msg.sender_chat
@@ -308,6 +362,7 @@ class Batch:
         msg.message_thread_id = self.doc["thread"]
         msg.is_topic_message = bool(self.doc["thread"])
         child = self.handler(client=self.client, message=msg, **self.doc["modes"])
+        self.commands[child.mid] = msg
         child.batch, child.batch_index = self, i
         child.batch_result = None
         child.batch_staged = False
@@ -350,6 +405,12 @@ class Batch:
 
     async def reap(self):
         for i,(child,task) in list(self.running.items()):
+            if (getattr(child, "batch_started", False)
+                    and not getattr(child, "batch_cleanup_attempted", False)
+                    and child.mid not in queued_dl):
+                await self.started(child)
+            if getattr(child, "batch_reporting", 0):
+                continue
             if child.batch_staged:
                 self.running.pop(i)
                 continue
@@ -361,9 +422,7 @@ class Batch:
             if child.batch_result is None and (not task.done() or child.mid in task_dict):
                 continue
             self.running.pop(i)
-            if getattr(Config, "DELETE_LINKS", False):
-                with suppress(Exception):
-                    await child.message.delete()
+            await self.remove_command(child)
             if not getattr(child,"batch_merged",False):
                 await self.record([i],child.batch_result or "failed")
 
@@ -371,9 +430,13 @@ class Batch:
         try:
             self.sudo = await CustomFilters.sudo("",self.msg)
             await self.progress()
+            dispatched = False
             for i in range(len(self.items)):
                 if str(i) in self.doc["results"]:
                     continue
+                if dispatched:
+                    await asyncio.sleep(COMMAND_DELAY)
+                dispatched = True
                 while not self.stopped and not intervals["stopAll"]:
                     await self.reap()
                     await self.progress()
@@ -394,7 +457,6 @@ class Batch:
                 except Exception as exc:
                     LOGGER.warning("Batch %s item %d: %s",self.id,i+1,type(exc).__name__)
                     await self.record([i],"failed")
-                await asyncio.sleep(1)
             while self.running and not self.stopped and not intervals["stopAll"]:
                 await self.reap()
                 await self.progress()
@@ -406,8 +468,8 @@ class Batch:
                 if self.stopped:
                     continue
                 await child.batch_restored.wait()
-                while not child.batch_result and not self.stopped and not intervals["stopAll"]:
-                    if child.is_cancelled or child.mid not in task_dict:
+                while (not child.batch_result or getattr(child, "batch_reporting", 0)) and not self.stopped and not intervals["stopAll"]:
+                    if not getattr(child, "batch_reporting", 0) and (child.is_cancelled or child.mid not in task_dict):
                         child.batch_result = "failed"
                         break
                     await asyncio.sleep(1)
@@ -415,16 +477,12 @@ class Batch:
                     return
                 if child.batch_result:
                     await self.record(indexes,child.batch_result)
-                    if Config.DELETE_LINKS:
-                        with suppress(Exception):
-                            await child.message.delete()
+                    await self.remove_command(child)
             if self.db is not None:
                 await self.db.delete_one({"_id":self.id})
             failed = [int(i) for i,v in self.doc["results"].items() if v=="failed"]
             if failed and not self.stopped:
                 self.retry_available = remember_failures(self, failed)
-            await self.progress(True)
-            if failed and not self.stopped:
                 data = BytesIO()
                 data.name = "failed_links.txt"
                 for index in sorted(failed):
@@ -438,10 +496,11 @@ class Batch:
                     try:
                         await self.client.send_document(self.doc["owner"],data,caption=f"Failed items · {self.id}")
                     except Exception:
-                        await self.post("Could not send the failed list privately. Failed item numbers: "
-                                        + ", ".join(str(i+1) for i in sorted(failed)[:50]))
-                else:
-                    await self.post("Failed item numbers: " + ", ".join(str(i+1) for i in sorted(failed)[:50]))
+                        self.failed_note = "\nCould not send the failed list privately."
+                if self.failed_note or not self.msg.from_user:
+                    self.failed_note += "\nFailed item numbers: " + ", ".join(
+                        str(i+1) for i in sorted(failed)[:50])
+            await self.progress(True)
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -455,6 +514,10 @@ class Batch:
             for _,event,_ in self.groups.values():
                 event.set()
             ACTIVE.pop(self.id,None)
+            for anchor in list(self.commands.values()):
+                with suppress(Exception):
+                    await anchor.delete()
+            self.commands.clear()
 
 
     async def cancel(self):

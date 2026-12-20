@@ -532,6 +532,96 @@ def install_uploader():
 uploader_env=install_uploader()
 
 
+class TelegramFloodTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        ns = types.SimpleNamespace
+        self.listener = ns(user_id=123, user=ns(mention="@tester"), hybrid_leech=False, user_transmission=False,
+                           thumb=None, up_dest=-100123, chat_thread_id=6, leech_dest="",
+                           is_cancelled=False, is_super_chat=False, source_url="https://example.org",
+                           on_upload_error=AsyncMock(), on_upload_complete=AsyncMock(), name="test.mp4")
+        self.u = uploader_env["TelegramUploader"](self.listener, "/tmp")
+        self.start = ns(id=5, chat=ns(id=-100123, type=ns(name="SUPERGROUP")), copy=AsyncMock())
+        self.client = ns(resolve_peer=AsyncMock(), send_message=AsyncMock(return_value=self.start),
+                         copy_message=AsyncMock())
+        self.pause = AsyncMock()
+        self.enterContext(patch.dict(uploader_env, TgClient=ns(bot=self.client), sleep=self.pause))
+
+    @staticmethod
+    def wait(seconds):
+        error = FloodWait()
+        error.value = seconds
+        return error
+
+    async def test_two_waits_then_one_upload(self):
+        self.client.send_message.side_effect = [self.wait(38), self.wait(31), self.start]
+        self.u._user_settings = AsyncMock()
+        self.u._prepare_file = AsyncMock(return_value="caption")
+        self.u._upload_file = AsyncMock(return_value=True)
+        self.start.link = "https://example.org/5"
+        ns = types.SimpleNamespace
+        with patch.dict(uploader_env, Config=ns(LEECH_DUMP_CHAT="-100123|6", CLEAN_LOG_MSG=False),
+                        natsorted=sorted, sync_to_async=AsyncMock(return_value=[("/tmp",[],["test.mp4"])]),
+                        walk=None, aiopath=ns(exists=AsyncMock(side_effect=[True,False]),
+                                              getsize=AsyncMock(return_value=42))):
+            await self.u.upload()
+        self.assertEqual(self.pause.await_count, 39+32+1)
+        self.assertEqual(self.client.send_message.await_count, 3)
+        for call in self.client.send_message.await_args_list:
+            self.assertEqual(call.kwargs["message_thread_id"], 6)
+        self.u._upload_file.assert_awaited_once()
+        self.listener.on_upload_error.assert_not_awaited()
+        self.listener.on_upload_complete.assert_awaited_once()
+
+    async def test_cancel_while_waiting(self):
+        self.client.send_message.side_effect = self.wait(38)
+        self.pause.side_effect = lambda _: setattr(self.listener, "is_cancelled", True)
+        self.assertFalse(await self.u._msg_to_reply())
+        self.pause.assert_awaited_once()
+        self.client.send_message.assert_awaited_once()
+        self.listener.on_upload_error.assert_not_awaited()
+
+    async def test_copy_wait_does_not_resend_start(self):
+        self.listener.leech_dest = "-10077|12"
+        self.start.copy.side_effect = [self.wait(31), object()]
+        self.assertTrue(await self.u._msg_to_reply())
+        self.client.send_message.assert_awaited_once()
+        self.assertEqual(self.start.copy.await_count, 2)
+        self.assertEqual(self.start.copy.await_args.kwargs["message_thread_id"], 12)
+
+    async def test_permanent_error_stops_before_files(self):
+        self.client.send_message.side_effect = ValueError("chat unavailable")
+        self.u._user_settings = AsyncMock()
+        self.u._upload_file = AsyncMock()
+        await self.u.upload()
+        self.listener.on_upload_error.assert_awaited_once_with("chat unavailable")
+        self.u._upload_file.assert_not_awaited()
+        self.pause.assert_not_awaited()
+
+    async def test_duplicate_error_cleanup(self):
+        from html import escape
+        src = ROOT/"bot/helper/listeners/task_listener.py"
+        node = next(n for n in ast.walk(ast.parse(src.read_text()))
+                    if isinstance(n,ast.AsyncFunctionDef) and n.name=="on_upload_error")
+        env = dict(task_dict_lock=asyncio.Lock(), task_dict={1:object()}, queue_dict_lock=asyncio.Lock(),
+                   queued_dl={}, queued_up={}, non_queued_dl=set(), non_queued_up={1},
+                   start_from_queued=AsyncMock(), sleep=AsyncMock(), clean_download=AsyncMock(),
+                   escape=escape, send_message=AsyncMock())
+        from functools import wraps
+        env["wraps"] = wraps
+        load_functions("bot/helper/listeners/task_listener.py", {"_batch_notification"}, env)
+        exec(compile(ast.Module([node],[]),str(src),"exec"),env)
+        listener = types.SimpleNamespace(mid=1, name="movie.mp4", tag="test", message=object(),
+                    dir="/fake", up_dir="", thumb=None, clean=AsyncMock(), is_super_chat=False,
+                    batch=object(), batch_result=None)
+        await asyncio.gather(*(env["on_upload_error"](listener, reason)
+                               for reason in ("first failure", "secondary failure")))
+        env["send_message"].assert_awaited_once()
+        env["clean_download"].assert_awaited_once()
+        env["start_from_queued"].assert_awaited_once()
+        self.assertEqual(listener.batch_result,"failed")
+        self.assertFalse(env["non_queued_up"])
+
+
 class OriginalUploaderTests(unittest.IsolatedAsyncioTestCase):
     async def test_all_media_and_document_preference(self):
         cases=[("movie.mp4",(True,True,False),"video"),("song.mp3",(False,True,False),"audio"),

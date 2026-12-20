@@ -57,13 +57,18 @@ class BatchTests(unittest.IsolatedAsyncioTestCase):
         stub("bot.helper.telegram_helper.bot_commands",BotCommands=NS(BatchRetryCommand="bretry3",CancelTaskCommand=["cancel3","c3"]))
         stub("bot.helper.telegram_helper.filters",CustomFilters=NS(sudo=AsyncMock(return_value=False)))
         self.posts=[]
+        self.messages=[]
+        self.delays=[]
         async def post(chat,text,**kw):
             self.posts.append((chat,text,kw))
-            return row(100+len(self.posts),text=text)
+            msg=row(100+len(self.posts),text=text,delete=AsyncMock())
+            self.messages.append(msg)
+            return msg
         stub("bot.helper.telegram_helper.message_utils",send_message=post,edit_message=AsyncMock())
         self.links=load("bot.helper.ext_utils.bulk_links","bot/helper/ext_utils/bulk_links.py")
         self.b=load("bot.helper.batches","bot/helper/batches.py")
         async def tick(_):
+            self.delays.append(_)
             await asyncio.sleep(0)
         self.b.asyncio=NS(gather=asyncio.gather,get_running_loop=asyncio.get_running_loop,create_task=asyncio.create_task,Lock=asyncio.Lock,Event=asyncio.Event,
                           sleep=tick,CancelledError=asyncio.CancelledError)
@@ -94,6 +99,85 @@ class BatchTests(unittest.IsolatedAsyncioTestCase):
             batch=next(iter(self.b.ACTIVE.values()))
             await asyncio.wait_for(batch.runner,2)
             return batch
+
+    async def test_bulk_delay_cleanup_and_mention(self):
+        self.msg.from_user.username="example"
+        self.msg.reply_to_message.text="a\nbad\nc"
+        self.msg.delete=AsyncMock()
+        self.msg.reply_to_message.delete=AsyncMock()
+        batch=await self.issue("/l3 -b")
+        self.assertEqual(self.delays.count(3),2)
+        self.assertEqual(len(self.messages),5)
+        for msg in self.messages[:-1]:
+            msg.delete.assert_awaited_once()
+        self.messages[-1].delete.assert_not_awaited()
+        self.assertIn("Bulk · Finished",self.posts[-1][1])
+        self.assertIn("Task By · @example",self.posts[-1][1])
+        self.assertIn("Completed 2/3 · Failed 1",self.posts[-1][1])
+        self.assertIn("/bretry3 "+batch.id,self.posts[-1][1])
+        self.assertEqual(self.posts[-1][2],{"message_thread_id":42})
+        self.msg.delete.assert_not_awaited()
+        self.msg.reply_to_message.delete.assert_not_awaited()
+
+    async def test_multi_start_and_final_notification(self):
+        self.msg.from_user.first_name="A & B"
+        self.client.get_messages.side_effect=[[row(1),row(2)],row(1),row(2)]
+        observed=[]
+        async def child_run(child):
+            generated=child.message
+            await child.batch.started(child)
+            observed.append((generated.delete.await_count,child.message.id,child.mid,
+                             child.message.reply_to_message.id))
+            child.batch_result="done"
+        self.cls.new_event=child_run
+        await self.issue("/l3 -i 2")
+        self.assertEqual(observed,[(1,20,102,1),(1,20,103,2)])
+        self.assertEqual(self.delays.count(3),1)
+        self.assertIn("Multi · Finished",self.posts[-1][1])
+        self.assertIn('tg://user?id=10">A &amp; B</a>',self.posts[-1][1])
+        self.messages[0].delete.assert_awaited_once()
+        self.assertEqual(self.messages[-1].id,104)
+
+    async def test_wait_for_queue_and_notification(self):
+        batch=await self.issue("/l3 -b")
+        anchor=row(702,delete=AsyncMock())
+        child=NS(mid=702,message=anchor,batch_result=None,batch_staged=False)
+        batch.commands[702]=anchor
+        self.b.queued_dl[702]=object()
+        await batch.started(child)
+        anchor.delete.assert_not_awaited()
+        self.b.queued_dl.clear()
+        child.batch_reporting=1
+        child.batch_result="done"
+        task=asyncio.create_task(asyncio.sleep(0))
+        batch.running[5]=(child,task)
+        await batch.reap()
+        anchor.delete.assert_awaited_once()
+        self.assertIn(5,batch.running)
+        child.batch_reporting=0
+        await task
+        await batch.reap()
+        self.assertFalse(batch.running)
+        anchor.delete.assert_awaited_once()
+
+    async def test_single_final_when_private_list_fails(self):
+        self.client.send_document.side_effect=ValueError("no PM")
+        self.msg.reply_to_message.text="bad"
+        await self.issue("/l3 -b")
+        self.assertEqual(len(self.posts),3)
+        self.assertIn("Failed item numbers: 1",self.posts[-1][1])
+        self.assertIn("Bulk · Finished",self.posts[-1][1])
+
+    async def test_final_post_failure_keeps_panel(self):
+        batch=await self.issue("/l3 -b")
+        panel=batch.panel
+        batch.post=AsyncMock(side_effect=RuntimeError("unavailable"))
+        batch.last_text=""
+        with self.assertLogs("batchtest",level="WARNING"):
+            await batch.progress(True)
+        panel.delete.assert_not_awaited()
+        self.assertIs(self.b.edit_message.await_args.args[0],panel)
+        self.assertIn("Bulk · Finished",self.b.edit_message.await_args.args[1])
 
     async def test_shared_bulk_conversion(self):
         self.parent.is_leech=True

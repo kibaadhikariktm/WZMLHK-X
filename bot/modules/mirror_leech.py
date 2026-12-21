@@ -40,7 +40,7 @@ from ..helper.ext_utils.links_utils import (
     is_telegram_link,
     is_url,
 )
-from ..helper.ext_utils.task_manager import pre_task_check, check_blacklisted_keywords
+from ..helper.ext_utils.task_manager import ordered_task, pre_task_check, check_blacklisted_keywords
 from ..helper.ext_utils.telegraph_helper import telegraph
 from ..helper.listeners.task_listener import TaskListener
 from ..helper.mirror_leech_utils.download_utils.aria2_download import (
@@ -112,6 +112,7 @@ class Mirror(TaskListener):
         self.is_seedr = is_seedr
         self.is_uphoster = is_uphoster
 
+    @ordered_task
     async def new_event(self):
         text = self.message.text.split("\n")
         input_list = text[0].split(" ")

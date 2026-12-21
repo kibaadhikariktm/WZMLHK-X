@@ -951,7 +951,7 @@ class TaskListener(TaskConfig):
             if self.mid in non_queued_up:
                 non_queued_up.remove(self.mid)
 
-        await start_from_queued()
+        await start_from_queued(self.mid)
         await sleep(3)
         await clean_download(self.dir)
         if self.up_dir:
@@ -1023,7 +1023,7 @@ class TaskListener(TaskConfig):
             if self.mid in non_queued_up:
                 non_queued_up.remove(self.mid)
 
-        await start_from_queued()
+        await start_from_queued(self.mid)
         await sleep(3)
         await clean_download(self.dir)
         if self.up_dir:

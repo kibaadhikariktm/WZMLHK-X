@@ -382,7 +382,10 @@ async def slot(status, kind):
     finally:
         async with queue_dict_lock:
             waiting.pop(status.mid, None)
-            target.discard(status.mid)
+            # During a successful handoff, keep the combined slot reserved
+            # until check_running_tasks atomically switches DL to UL.
+            if not (kind == "dl" and getattr(status, "handoff", False)):
+                target.discard(status.mid)
         await start_from_queued()
 
 
@@ -560,6 +563,20 @@ async def publish_progress(status):
 
 
 async def run_cycle(qb, status, receipts):
+    status.handoff = False
+    try:
+        return await _run_cycle(qb, status, receipts)
+    finally:
+        if status.handoff:
+            async with queue_dict_lock:
+                non_queued_dl.discard(status.mid)
+            status.handoff = False
+        # Each partial batch gets a new place. Also release on metadata
+        # failures, cancellation, disk waits and empty selections.
+        await start_from_queued(status.mid)
+
+
+async def _run_cycle(qb, status, receipts):
     job = status.job
     root = folder_for(job)
     batch_dir, scratch = root / "payload", root / "scratch"
@@ -604,6 +621,7 @@ async def run_cycle(qb, status, receipts):
                 raise RuntimeError("No pending file fits currently available disk space.")
             await save(status, batch=batch, batch_number=job.get("batch_number", 0) + 1)
         await download(qb, status, row, files, batch, batch_dir, piece)
+        status.handoff = Config.QUEUE_FCFS and Config.QUEUE_ALL > 0
     async with slot(status, "up"):
         status.phase = MirrorStatus.STATUS_UPLOAD
         status.dlspeed = 0

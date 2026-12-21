@@ -1,9 +1,11 @@
-from asyncio import Event
+from asyncio import CancelledError, Event
+from functools import wraps
 from time import time
 
 from ... import (
     LOGGER,
     bot_cache,
+    task_dict,
     non_queued_dl,
     non_queued_up,
     queue_dict_lock,
@@ -178,6 +180,98 @@ async def _rclone_stop_duplicate_check(name):
     return msg, None
 
 
+# Insertion order, independent of Telegram chat IDs. Never retain listeners or files.
+# A ticket survives download and conversion until the upload slot is granted.
+_order = {}
+
+
+def ordered_task(handler):
+    @wraps(handler)
+    async def admit(listener):
+        if not Config.QUEUE_FCFS:
+            return await handler(listener)
+        # Batch parents and Auto Cycle commands launch their own transfer units.
+        flags = listener.message.text.split("\n", 1)[0].split()[1:]
+        if any(flag in flags for flag in ("-i", "-b", "-ac")):
+            return await handler(listener)
+        mid = listener.mid
+        async with queue_dict_lock:
+            _order.setdefault(mid, "preparing")
+        try:
+            return await handler(listener)
+        except (CancelledError, Exception):
+            # No coroutine will consume a queued reservation after its
+            # launcher exits exceptionally.
+            async with queue_dict_lock:
+                if mid in queued_dl or mid in queued_up or mid not in task_dict:
+                    queued_dl.pop(mid, None)
+                    queued_up.pop(mid, None)
+                    non_queued_dl.discard(mid)
+                    non_queued_up.discard(mid)
+                    _order.pop(mid, None)
+                    _drain_queues()
+            raise
+        finally:
+            # Validation failures never reach an engine. Background engines
+            # retain their registered task after the command handler returns.
+            async with queue_dict_lock:
+                if _order.get(mid) == "preparing" or (
+                    mid in _order and mid not in task_dict and mid not in queued_up
+                    and mid not in queued_dl and not getattr(listener, "batch_staged", False)
+                ):
+                    _order.pop(mid, None)
+                    non_queued_dl.discard(mid)
+                    _drain_queues()
+    return admit
+
+
+def queue_position(mid):
+    if not Config.QUEUE_FCFS:
+        return None
+    if mid in queued_up:
+        return next((i for i, key in enumerate(_order, 1) if key == mid), None)
+    if mid in queued_dl:
+        waiting = (key for key, phase in _order.items()
+                   if phase == "preparing" or key in queued_dl)
+        return next((i for i, key in enumerate(waiting, 1) if key == mid), None)
+    return None
+
+
+def _drain_fcfs(total):
+    # On live enable, keep existing waiters in their current per-stage order.
+    for mid in queued_up:
+        _order.setdefault(mid, "up")
+    for mid in queued_dl:
+        _order.setdefault(mid, "dl")
+    dl, up = safe_int(Config.QUEUE_DOWNLOAD), safe_int(Config.QUEUE_UPLOAD)
+
+    def room(active, cap):
+        if total > 0:
+            return len(non_queued_dl) + len(non_queued_up) < total
+        return cap <= 0 or len(active) < cap
+
+    while queued_up and room(non_queued_up, up):
+        mid = next(iter(_order))
+        if mid not in queued_up:
+            break
+        _order.pop(mid)
+        non_queued_up.add(mid)
+        queued_up.pop(mid).set()
+
+    # Limit the backlog on disk. Always admit the earliest unfinished
+    # download even if later files already occupy the waiting queue.
+    backlog = total if total > 0 else max(1, dl or 2)
+    for mid, phase in _order.items():
+        if not queued_dl or not room(non_queued_dl, dl) or phase == "preparing":
+            break
+        if mid not in queued_dl:
+            continue
+        if len(queued_up) >= backlog and mid != next(iter(_order)):
+            break
+        non_queued_dl.add(mid)
+        queued_dl.pop(mid).set()
+
+
 def _prioritize(waiting, mid):
     # Keep existing Event objects so every waiting coroutine retains its signal.
     event = waiting.pop(mid)
@@ -190,6 +284,9 @@ def _prioritize(waiting, mid):
 def _drain_queues():
     """Called with queue_dict_lock held. Reserve each slot before waking its waiter."""
     total = safe_int(Config.QUEUE_ALL)
+    if Config.QUEUE_FCFS:
+        return _drain_fcfs(total)
+    _order.clear()
     for waiting, active, limit in (
         (queued_up, non_queued_up, Config.QUEUE_UPLOAD),
         (queued_dl, non_queued_dl, Config.QUEUE_DOWNLOAD),
@@ -216,7 +313,9 @@ async def check_running_tasks(listener, state="dl"):
         if mid not in active:
             if mid not in waiting:
                 waiting[mid] = Event()
-            if listener.force_run or (listener.force_upload if upload else listener.force_download):
+            if Config.QUEUE_FCFS:
+                _order[mid] = state
+            elif listener.force_run or (listener.force_upload if upload else listener.force_download):
                 _prioritize(waiting, mid)
         _drain_queues()
         return mid in waiting, waiting.get(mid)
@@ -224,6 +323,8 @@ async def check_running_tasks(listener, state="dl"):
 
 async def prioritize_queued(listener, state):
     async with queue_dict_lock:
+        if Config.QUEUE_FCFS:
+            return False
         if state != "dl":
             listener.force_upload = True
         if state != "up":
@@ -236,8 +337,10 @@ async def prioritize_queued(listener, state):
         return False
 
 
-async def start_from_queued():
+async def start_from_queued(finished=None):
     async with queue_dict_lock:
+        if finished is not None:
+            _order.pop(finished, None)
         _drain_queues()
 
 
@@ -366,6 +469,14 @@ async def pre_task_check(message, *, batch_child=False):
         msg.append(token_msg)
 
     if msg:
+        # An admission error can leave a temporary notice up for 90 seconds.
+        # It should never occupy a place during the auto-delete delay.
+        if Config.QUEUE_FCFS:
+            mid = getattr(message, "task_id", message.id)
+            async with queue_dict_lock:
+                if _order.get(mid) == "preparing":
+                    _order.pop(mid)
+                    _drain_queues()
         username = message.from_user.mention
         final_msg = f"⌬ <b>Task Checks :</b>\n│\n┟ <b>Name</b> → {username}\n┃\n"
         for i, m_part in enumerate(msg, 1):

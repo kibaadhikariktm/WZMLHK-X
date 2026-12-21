@@ -38,8 +38,25 @@ With `QUEUE_ALL = 0`, set `QUEUE_DOWNLOAD = 2` and `QUEUE_UPLOAD = 1`
 for two downloads and one upload. Zero for a direction removes that limit.
 A positive `QUEUE_ALL` replaces both limits. For example, 4 permits four
 downloads, four uploads or any mix of four. Existing transfers finish when
-limits are lowered. Force-start gives priority within a queue and respects
+limits are lowered. With QUEUE_FCFS disabled, force-start gives priority within a queue and respects
 the cap. When both directions wait for a combined slot, uploads go first.
+
+Set `QUEUE_FCFS = True` for ordered starts. It defaults to False and can
+be changed through bot settings. Use two downloads, one upload and zero
+QUEUE_ALL for parallel downloading with strictly serial uploads. With more
+upload slots, uploads start in order and may finish in a different order.
+Preparation, conversion and slow sources can hold up later uploads. Force
+flags and force-start cannot jump the line. Cancel a stalled job to advance.
+With FCFS, new downloads pause when the upload backlog reaches the combined
+limit or the download limit (two if both are unlimited). This counts tasks,
+not bytes. Existing work may still finish and use more disk.
+
+Each dispatched Multi/Bulk item joins individually. A merged -m folder
+joins for upload once assembled. Auto Cycle joins when its worker requests
+each batch. Clones use an upload slot. FCFS positions are per bot, in memory,
+and exclude active uploads. Recovered work enters in recovery order. Enable
+when idle for a clean ordering boundary. Live changes leave active work
+running, and disabling FCFS restores normal priority rules.
 
 Each Auto Cycle batch releases its download slot and waits in the regular
 upload queue with qBittorrent stopped. After uploading the batch it releases

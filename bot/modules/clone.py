@@ -5,7 +5,7 @@ from secrets import token_hex
 from aiofiles.os import remove
 
 from .. import LOGGER, bot_loop, task_dict, task_dict_lock
-from ..core.config_manager import BinConfig
+from ..core.config_manager import BinConfig, Config
 from ..helper.ext_utils.bot_utils import (
     COMMAND_USAGE,
     arg_parser,
@@ -20,6 +20,7 @@ from ..helper.ext_utils.links_utils import (
     is_share_link,
 )
 from ..helper.ext_utils.task_manager import (
+    ordered_task,
     pre_task_check,
     stop_duplicate_check,
     limit_checker,
@@ -64,6 +65,7 @@ class Clone(TaskListener):
         super().__init__()
         self.is_clone = True
 
+    @ordered_task
     async def new_event(self):
         text = self.message.text.split("\n")
         input_list = text[0].split(" ")
@@ -128,7 +130,7 @@ class Clone(TaskListener):
         self._set_mode_engine()
         await delete_links(self.message)
 
-        if not hasattr(self, "batch"):
+        if not hasattr(self, "batch") and not Config.QUEUE_FCFS:
             await self._proceed_to_clone(sync)
             return
         # A server-side clone occupies one upload slot for the transfer.
@@ -141,7 +143,7 @@ class Clone(TaskListener):
                 async with task_dict_lock:
                     task_dict[self.mid] = QueueStatus(self, token_hex(5), "Up")
                 await event.wait()
-            if not self.is_cancelled and not self.batch.stopped:
+            if not self.is_cancelled and not getattr(getattr(self, "batch", None), "stopped", False):
                 await self._proceed_to_clone(sync)
         finally:
             async with task_dict_lock:
@@ -150,7 +152,7 @@ class Clone(TaskListener):
             async with queue_dict_lock:
                 queued_up.pop(self.mid, None)
                 non_queued_up.discard(self.mid)
-            await start_from_queued()
+            await start_from_queued(self.mid)
 
     async def _proceed_to_clone(self, sync):
         if is_share_link(self.link):

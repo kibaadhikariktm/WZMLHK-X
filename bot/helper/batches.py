@@ -376,7 +376,7 @@ class Batch:
         child.seed = False
         async with queue_dict_lock:
             non_queued_dl.discard(child.mid)
-        await start_from_queued()
+        await start_from_queued(child.mid)
         async with self.lock:
             if self.stopped:
                 raise RuntimeError("Batch stopped")
@@ -548,7 +548,7 @@ class Batch:
                         non_queued_dl.discard(child.mid)
                         non_queued_up.discard(child.mid)
                         queued_dl.pop(child.mid, None)
-                    await start_from_queued()
+                    await start_from_queued(child.mid)
             except Exception:
                 LOGGER.exception("Batch cancellation failed for %s",child.mid)
 

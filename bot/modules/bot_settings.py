@@ -71,6 +71,7 @@ DEFAULT_VALUES = {
     "BOT_MAX_TASKS": 0,
     "MULTI_LIMIT": 100,
     "BULK_LIMIT": 500,
+    "QUEUE_FCFS": False,
     "QUEUE_ALL": 0,
     "QUEUE_DOWNLOAD": 0,
     "QUEUE_UPLOAD": 0,
@@ -284,7 +285,12 @@ async def update_buttons(message, key=None, edit_type=None, edit_mode=False):
 async def edit_variable(_, message, pre_message, key):
     handler_dict[message.chat.id] = False
     value = message.text
-    if key in ("MULTI_LIMIT", "BULK_LIMIT"):
+    if key == "QUEUE_FCFS":
+        if value.strip().lower() not in ("true", "false"):
+            await send_message(message, "Enter True or False for QUEUE_FCFS.")
+            return await update_buttons(pre_message, "var")
+        value = value.strip().lower() == "true"
+    elif key in ("MULTI_LIMIT", "BULK_LIMIT"):
         if not value.strip().isdecimal():
             await send_message(message, "Enter a non-negative whole number. Zero removes the count limit.")
             return await update_buttons(pre_message, "var")
@@ -400,7 +406,7 @@ async def edit_variable(_, message, pre_message, key):
     await database.update_config({key: value})
     if key in ["SEARCH_PLUGINS", "SEARCH_API_LINK"]:
         await initiate_search_tools()
-    elif key in ["QUEUE_ALL", "QUEUE_DOWNLOAD", "QUEUE_UPLOAD"]:
+    elif key in ["QUEUE_ALL", "QUEUE_DOWNLOAD", "QUEUE_UPLOAD", "QUEUE_FCFS"]:
         await start_from_queued()
     elif key in [
         "RCLONE_SERVE_URL",
@@ -746,7 +752,7 @@ async def edit_bot_settings(client, query):
         await database.update_config({data[2]: value})
         if data[2] in ["SEARCH_PLUGINS", "SEARCH_API_LINK"]:
             await initiate_search_tools()
-        elif data[2] in ["QUEUE_ALL", "QUEUE_DOWNLOAD", "QUEUE_UPLOAD"]:
+        elif data[2] in ["QUEUE_ALL", "QUEUE_DOWNLOAD", "QUEUE_UPLOAD", "QUEUE_FCFS"]:
             await start_from_queued()
         elif data[2] in [
             "RCLONE_SERVE_URL",

@@ -42,6 +42,8 @@ async def remove_from_queue(_, message):
     ):
         await send_message(message, "This task is not for you!")
         return
+    if Config.QUEUE_FCFS:
+        return await send_message(message, "Priority overrides are disabled while QUEUE_FCFS is enabled.")
     state = {"fu": "up", "fd": "dl"}.get(status, "")
     started = await prioritize_queued(task.listener, state)
     await send_message(message, "Task started." if started else "Priority enabled. Queue limits still apply.")

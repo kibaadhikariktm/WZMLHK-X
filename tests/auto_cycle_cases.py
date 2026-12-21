@@ -202,7 +202,7 @@ bot_module.non_queued_up=set()
 bot_module.intervals={"stopAll":False}
 config=sys.modules["bot.core.config_manager"]
 config.Config=types.SimpleNamespace(STORAGE_LIMIT=0, TORRENT_TIMEOUT=0,
-                                    QUEUE_ALL=0, QUEUE_DOWNLOAD=0, QUEUE_UPLOAD=0)
+                                    QUEUE_FCFS=False, QUEUE_ALL=0, QUEUE_DOWNLOAD=0, QUEUE_UPLOAD=0)
 config.Config.AUTO_CYCLE_DUMP_CHAT="-1001234567890|42"
 def load_functions(path, names, env):
     nodes = [node for node in ast.parse((ROOT / path).read_text()).body
@@ -222,8 +222,13 @@ manager=stub("bot.helper.ext_utils.task_manager", check_blacklisted_keywords=Asy
              Config=config.Config, Event=asyncio.Event, safe_int=int)
 for field in ("queue_dict_lock","queued_dl","queued_up","non_queued_dl","non_queued_up"):
     setattr(manager, field, getattr(bot_module,field))
+from functools import wraps
+manager.wraps=wraps
+manager.CancelledError=asyncio.CancelledError
+manager._order={}
+manager.task_dict=bot_module.task_dict
 load_functions("bot/helper/ext_utils/task_manager.py",
-    {"check_running_tasks","start_from_queued","_prioritize","prioritize_queued","_drain_queues"},
+    {"check_running_tasks","start_from_queued","_prioritize","prioritize_queued","_drain_queues","_drain_fcfs","ordered_task","queue_position"},
     vars(manager))
 stub("bot.helper.ext_utils.status_utils", MirrorStatus=types.SimpleNamespace(
     STATUS_METADATA="Metadata",STATUS_PAUSED="Pause",STATUS_QUEUEDL="QueueDl",STATUS_QUEUEUP="QueueUp",
@@ -842,6 +847,201 @@ class SharedQueueTests(unittest.IsolatedAsyncioTestCase):
 
     def normal(self,mid):
         return types.SimpleNamespace(mid=mid, force_run=False,force_upload=False,force_download=False)
+
+    def enable_fcfs(self):
+        self.enterContext(patch.object(config.Config,"QUEUE_FCFS",True))
+        self.addCleanup(manager._order.clear)
+
+    async def test_conversion_and_reverse_finish(self):
+        self.enable_fcfs()
+        a,b,c = map(self.normal, (100,10,1))
+        for x in (a,b,c):
+            await manager.check_running_tasks(x)
+        self.assertEqual(manager.non_queued_dl,{100,10})
+        self.assertEqual(manager.queue_position(1),1)
+        manager.non_queued_dl.remove(a.mid)  # conversion, still holds turn
+        await manager.start_from_queued()
+        self.assertIn(1,manager.non_queued_dl)
+        _,last=await manager.check_running_tasks(c,"up")
+        _,middle=await manager.check_running_tasks(b,"up")
+        self.assertEqual(manager.queue_position(c.mid),3)
+        self.assertFalse(last.is_set() or middle.is_set())
+        self.assertEqual(await manager.check_running_tasks(a,"up"),(False,None))
+        manager.non_queued_up.remove(a.mid)
+        await manager.start_from_queued()
+        self.assertTrue(middle.is_set())
+        self.assertFalse(last.is_set())
+        manager.non_queued_up.remove(b.mid)
+        await manager.start_from_queued()
+        self.assertTrue(last.is_set())
+        self.assertFalse(manager._order)
+
+    async def test_rejected_preparation_and_force(self):
+        self.enable_fcfs()
+        a,b=self.normal(10),self.normal(2)
+        a.message=types.SimpleNamespace(text="/leech a")
+        b.force_run=True
+        entered,release=asyncio.Event(),asyncio.Event()
+        @manager.ordered_task
+        async def reject(_):
+            entered.set()
+            await release.wait()
+        task=asyncio.create_task(reject(a))
+        await entered.wait()
+        _,event=await manager.check_running_tasks(b)
+        self.assertFalse(event.is_set())
+        self.assertFalse(await manager.prioritize_queued(b,"dl"))
+        release.set()
+        await task
+        self.assertTrue(event.is_set())
+        self.assertEqual(list(manager._order),[2])
+
+    async def test_late_metadata_does_not_invert_downloads(self):
+        self.enable_fcfs()
+        config.Config.QUEUE_DOWNLOAD=1
+        a,b=self.normal(55),self.normal(32)
+        a.message=types.SimpleNamespace(text="/leech a")
+        @manager.ordered_task
+        async def prepare(first):
+            _,later=await manager.check_running_tasks(b)
+            self.assertFalse(later.is_set())
+            await manager.check_running_tasks(first)
+            self.assertEqual(manager.non_queued_dl,{first.mid})
+            self.assertFalse(later.is_set())
+            # Simulate failure before any engine is registered.
+        await prepare(a)
+        self.assertEqual(manager.non_queued_dl,{b.mid})
+
+    async def test_failed_head_and_merged_group(self):
+        self.enable_fcfs()
+        a,b=self.normal(1),self.normal(2)
+        await manager.check_running_tasks(a)
+        await manager.check_running_tasks(b)
+        _,waiting=await manager.check_running_tasks(b,"up")
+        manager.non_queued_dl.remove(1)
+        await manager.start_from_queued(1)
+        self.assertTrue(waiting.is_set())
+        # The parked -m representative re-enters after assembly.
+        _,merged=await manager.check_running_tasks(a,"up")
+        self.assertFalse(merged.is_set())
+        manager.non_queued_up.clear()
+        await manager.start_from_queued()
+        self.assertTrue(merged.is_set())
+
+    async def test_combined_limit_and_cycle_handoff(self):
+        self.enable_fcfs()
+        config.Config.QUEUE_ALL=1
+        status=self.status
+        async with controller.slot(status,"dl"):
+            _,later=await manager.check_running_tasks(self.normal(5))
+            status.handoff=True
+        self.assertFalse(later.is_set())
+        async with controller.slot(status,"up"):
+            self.assertEqual(manager.non_queued_up,{status.mid})
+            self.assertFalse(later.is_set())
+        self.assertTrue(later.is_set())
+        self.assertEqual(manager.non_queued_dl,{5})
+        self.assertEqual(list(manager._order),[5])
+
+    async def test_cycle_yields_to_normal_and_requeues(self):
+        self.enable_fcfs()
+        a=self.normal(10)
+        status=self.status
+        async with controller.slot(status,"dl"):
+            await manager.check_running_tasks(a)
+        _,next_upload=await manager.check_running_tasks(a,"up")
+        async with controller.slot(status,"up"):
+            self.assertFalse(next_upload.is_set())
+        self.assertTrue(next_upload.is_set())
+        await manager.check_running_tasks(self.normal(11))
+        async with controller.slot(status,"dl"):
+            self.assertEqual(list(manager._order),[11,status.mid])
+        with patch.object(controller,"_run_cycle",AsyncMock(side_effect=RuntimeError("disk full"))):
+            with self.assertRaises(RuntimeError):
+                await controller.run_cycle(None,status,None)
+        self.assertEqual(list(manager._order),[11])
+
+    async def test_live_disable_and_backlog(self):
+        self.enable_fcfs()
+        first=self.normal(1)
+        await manager.check_running_tasks(first)
+        for n in (2,3):
+            await manager.check_running_tasks(self.normal(n))
+            await manager.check_running_tasks(self.normal(n),"up")
+        _,queued=await manager.check_running_tasks(self.normal(4))
+        self.assertFalse(queued.is_set())
+        config.Config.QUEUE_FCFS=False
+        await manager.start_from_queued()
+        self.assertTrue(queued.is_set())
+        self.assertEqual(manager.non_queued_up,{2})
+        self.assertFalse(manager._order)
+
+    async def test_parallel_upload_starts_and_combined_override(self):
+        self.enable_fcfs()
+        config.Config.QUEUE_ALL=3
+        config.Config.QUEUE_DOWNLOAD=config.Config.QUEUE_UPLOAD=1
+        for n in (1,2,3):
+            await manager.check_running_tasks(self.normal(n))
+        self.assertEqual(manager.non_queued_dl,{1,2,3})
+        for n in (3,2,1):
+            await manager.check_running_tasks(self.normal(n),"up")
+            if n!=1:
+                self.assertFalse(manager.non_queued_up)
+        self.assertEqual(manager.non_queued_up,{1,2,3})
+
+    async def test_fcfs_cancel_queued_launcher(self):
+        self.enable_fcfs()
+        config.Config.QUEUE_DOWNLOAD=1
+        await manager.check_running_tasks(self.normal(1))
+        entered=asyncio.Event()
+        @manager.ordered_task
+        async def waiting(listener):
+            _,event=await manager.check_running_tasks(listener)
+            entered.set()
+            await event.wait()
+        second=self.normal(2)
+        second.message=types.SimpleNamespace(text="/leech https://example.org")
+        runner=asyncio.create_task(waiting(second))
+        await entered.wait()
+        _,third=await manager.check_running_tasks(self.normal(3))
+        runner.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await runner
+        self.assertNotIn(2,manager._order)
+        self.assertNotIn(2,manager.queued_dl)
+        manager.non_queued_dl.discard(1)
+        await manager.start_from_queued(1)
+        self.assertTrue(third.is_set())
+
+    async def test_fcfs_batch_stress(self):
+        self.enable_fcfs()
+        for total in (0,1,4):
+            config.Config.QUEUE_ALL=total
+            observed=[]
+            async def transfer(n):
+                item=self.normal(n)
+                queued,wait=await manager.check_running_tasks(item)
+                if queued:
+                    await wait.wait()
+                for _ in range((19-n)%7):
+                    await asyncio.sleep(0)
+                queued,wait=await manager.check_running_tasks(item,"up")
+                if queued:
+                    await wait.wait()
+                if total:
+                    self.assertLessEqual(len(manager.non_queued_dl)+len(manager.non_queued_up),total)
+                else:
+                    self.assertLessEqual(len(manager.non_queued_up),1)
+                    self.assertLessEqual(len(manager.non_queued_dl),2)
+                observed.append(n)
+                await asyncio.sleep(0)
+                manager.non_queued_up.remove(n)
+                await manager.start_from_queued()
+            await asyncio.wait_for(asyncio.gather(*(transfer(n) for n in range(40))),4)
+            if not total or total==1:
+                self.assertEqual(observed,list(range(40)))
+            self.assertEqual(sorted(observed),list(range(40)))
+            self.assertFalse(manager._order)
 
     async def test_bidirectional_handoff(self):
         normal=self.normal(9)

@@ -211,6 +211,9 @@ WEB_PINCODE = True
 
 # Queueing system
 # A positive QUEUE_ALL overrides both separate limits. Zero means unlimited for that queue.
+# Preserve submission order through conversion and upload. Use QUEUE_UPLOAD = 1
+# and QUEUE_ALL = 0 for sequential uploads with parallel downloads.
+QUEUE_FCFS = False
 QUEUE_ALL = 0
 QUEUE_DOWNLOAD = 0
 QUEUE_UPLOAD = 0

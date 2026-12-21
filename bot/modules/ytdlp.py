@@ -18,7 +18,7 @@ from ..helper.ext_utils.bot_utils import (
     sync_to_async,
 )
 from ..helper.ext_utils.links_utils import is_url
-from ..helper.ext_utils.task_manager import pre_task_check
+from ..helper.ext_utils.task_manager import ordered_task, pre_task_check
 from ..helper.ext_utils.status_utils import get_readable_file_size, get_readable_time
 from ..helper.listeners.task_listener import TaskListener
 from ..helper.mirror_leech_utils.download_utils.yt_dlp_download import YoutubeDLHelper
@@ -284,6 +284,7 @@ class YtDlp(TaskListener):
         self.is_ytdlp = True
         self.is_leech = is_leech
 
+    @ordered_task
     async def new_event(self):
         text = self.message.text.split("\n")
         input_list = text[0].split(" ")

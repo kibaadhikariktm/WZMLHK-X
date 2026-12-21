@@ -379,7 +379,7 @@ class BatchTests(unittest.IsolatedAsyncioTestCase):
             tree=ast.parse((ROOT/f"bot/modules/{filename}.py").read_text())
             cls=next(n for n in tree.body if getattr(n,"name","")==name)
             method=next(n for n in cls.body if getattr(n,"name","")=="new_event")
-            env=dict(__package__="bot.modules",arg_parser=self.parser,
+            env=dict(__package__="bot.modules",ordered_task=lambda fn:fn,arg_parser=self.parser,
                      pre_task_check=AsyncMock(return_value=(None,None)))
             exec(compile(ast.Module([method],[]),"handler","exec"),env)
             self.msg.text="/leech -b :2"

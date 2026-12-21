@@ -37,7 +37,6 @@ from ..helper.mirror_leech_utils.status_utils.gdrive_status import GoogleDriveSt
 from ..helper.mirror_leech_utils.status_utils.rclone_status import RcloneStatus
 from ..helper.telegram_helper.message_utils import (
     auto_delete_message,
-    delete_links,
     delete_message,
     send_message,
     send_status_message,
@@ -76,7 +75,6 @@ class Clone(TaskListener):
 
         check_msg, check_button = await pre_task_check(self.message, batch_child=hasattr(self, "batch"))
         if check_msg:
-            await delete_links(self.message)
             await auto_delete_message(
                 await send_message(self.message, check_msg, check_button)
             )
@@ -116,7 +114,6 @@ class Clone(TaskListener):
             await send_message(
                 self.message, COMMAND_USAGE["clone"][0], COMMAND_USAGE["clone"][1]
             )
-            await delete_links(self.message)
             return
         self.original_source = self.link
         LOGGER.info(self.link)
@@ -124,11 +121,9 @@ class Clone(TaskListener):
             await self.before_start()
         except Exception as e:
             await send_message(self.message, e)
-            await delete_links(self.message)
             return
 
         self._set_mode_engine()
-        await delete_links(self.message)
 
         if not hasattr(self, "batch") and not Config.QUEUE_FCFS:
             await self._proceed_to_clone(sync)

@@ -1,0 +1,254 @@
+"""Offline coverage for deferred source deletion and bounded /status pages."""
+import ast
+import asyncio
+import html
+import logging
+import re
+import sys
+import types
+import unittest
+from datetime import datetime, timezone
+from pathlib import Path
+from unittest.mock import AsyncMock, Mock, patch
+from time import time
+
+ROOT = Path(__file__).resolve().parents[1]
+NS = types.SimpleNamespace
+
+
+def functions(path, names, env):
+    tree = ast.parse((ROOT / path).read_text())
+    nodes = [n for n in ast.walk(tree) if getattr(n, "name", None) in names
+             and isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))]
+    for node in nodes:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            node.decorator_list = []
+    exec(compile(ast.Module(nodes, []), path, "exec"), env)
+    return env
+
+
+STATUS_UTILS = "bot/helper/ext_utils/status_utils.py"
+MESSAGE_UTILS = "bot/helper/telegram_helper/message_utils.py"
+LISTENER = "bot/helper/listeners/task_listener.py"
+ERROR = "Telegram says: [400 MESSAGE_TOO_LONG]"
+
+
+class Buttons:
+    def __init__(self): self.buttons = []
+    def data_button(self, key, data, **kw): self.buttons.append((key, data))
+    def build_menu(self, *_): return self.buttons
+
+
+class Task:
+    engine = "qBittorrent"
+    def __init__(self, index, name):
+        self.index, self.title = index, name
+        self.listener = NS(
+            subname="", message=NS(date=datetime.now(timezone.utc),
+                from_user=NS(id=99, mention=lambda **kw:"<a href='tg://user?id=99'>A &amp; B</a>"),
+                link="https://t.me/c/123/42/999"),
+            user_id=99, is_super_chat=True, progress=True, is_torrent=True,
+            is_qbit=True, mode=("#qBit", "#Leech"), mid=index,
+        )
+        self.status = AsyncMock(return_value="Download")
+    def name(self): return self.title
+    def progress(self): return "50%"
+    def processed_bytes(self): return "200MB"
+    def size(self): return "400MB"
+    def speed(self): return "10MB/s"
+    def eta(self): return "20s"
+    def gid(self): return f"{self.index:08d}"
+    def seeders_num(self): return 10
+    def leechers_num(self): return 20
+
+
+class StatusTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.enterContext(patch.dict(sys.modules))
+        for name in ("bot", "bot.helper", "bot.helper.telegram_helper", "bot.helper.ext_utils"):
+            mod = types.ModuleType(name)
+            mod.__path__ = []
+            sys.modules[name] = mod
+        command = types.ModuleType("bot.helper.telegram_helper.bot_commands")
+        command.BotCommands = NS(CancelTaskCommand=["cancel3", "c3"])
+        sys.modules[command.__name__] = command
+        self.tasks = [Task(i, "Example & <file> " + "🎬"*110) for i in range(1, 11)]
+        self.state = {1:{}}
+        self.env = functions(STATUS_UTILS,
+            {"MirrorStatus", "get_readable_message", "render_status_task", "compact_status_task",
+             "short_status_text", "status_units", "get_progress_bar_string", "get_readable_time",
+             "get_raw_time", "get_readable_file_size", "stats_footer"},
+            dict(__package__="bot.helper.ext_utils", get_specific_tasks=AsyncMock(return_value=self.tasks),
+                 Config=NS(STATUS_LIMIT=10, QUEUE_FCFS=False), status_dict=self.state,
+                 ButtonMaker=Buttons, ButtonStyle=NS(PRIMARY=1), LOGGER=logging.getLogger("status-test"),
+                 escape=html.escape, unescape=html.unescape, sub=re.sub, findall=re.findall,
+                 iscoroutinefunction=asyncio.iscoroutinefunction, time=time, DOWNLOAD_DIR=".",
+                 bot_start_time=time(), SIZE_UNITS=["B","KB","MB","GB","TB","PB"],
+                 resource_snapshot=AsyncMock(return_value=(20,40,1024**3,25)), STATUSES={"ALL":"All","UP":"Upload"}))
+        self.render = self.env["get_readable_message"]
+        self.units = self.env["status_units"]
+
+    def ids(self, text):
+        self.assertLessEqual(self.units(text), 3900)
+        self.assertIn("Bot Stats", text)
+        self.assertIn("Task By", text)
+        return [int(mid) for mid in re.findall(r"/c3_(\d{8})", text)]
+
+    async def test_ten_long_tasks_fit_across_pages_without_loss(self):
+        text, buttons = await self.render(1,False)
+        pages = int(re.search(r"Page:</b> 1/(\d+)",text)[1])
+        self.assertGreater(pages,1)
+        self.assertLess(len(self.ids(text)),10)
+        self.assertIn((">>","status 1 nex"),buttons)
+        all_ids = []
+        for page in range(1,pages+1):
+            text,_=await self.render(1,False,page)
+            all_ids += self.ids(text)
+        self.assertEqual(all_ids, list(range(1,11)))
+        text,_=await self.render(1,False,0)
+        self.assertEqual(self.state[1]["page_no"],pages)
+        self.assertIn(f"Page:</b> {pages}/{pages}",text)
+        text,_=await self.render(1,False,pages+1)
+        self.assertEqual(self.state[1]["page_no"],1)
+
+    async def test_refresh_only_polls_visible_tasks_and_growing_page_reflows(self):
+        for task in self.tasks: task.title = "short"
+        text,_=await self.render(1,False)
+        initial = self.ids(text)
+        for task in self.tasks: task.status.reset_mock()
+        text,_=await self.render(1,False)
+        self.assertEqual(sum(task.status.await_count for task in self.tasks),len(initial))
+        for task in self.tasks: task.title = "<>&🎬"*1000
+        text,_=await self.render(1,False)
+        self.assertLess(len(self.ids(text)),len(initial))
+        pages = len(self.state[1]["status_layout"][1])
+        all_ids=[]
+        for p in range(1,pages+1):
+            text,_=await self.render(1,False,p)
+            all_ids += self.ids(text)
+        self.assertEqual(all_ids,list(range(1,11)))
+        self.assertIn("…",text)
+
+    async def test_task_limit_config_changes_and_user_pages(self):
+        self.env["Config"].STATUS_LIMIT=2
+        text,_=await self.render(1,True)
+        self.assertEqual(self.ids(text),[1,2])
+        text,_=await self.render(1,True,3)
+        self.assertEqual(self.ids(text),[5,6])
+        del self.tasks[0]
+        text,_=await self.render(1,True,1)
+        self.assertEqual(self.ids(text),[2,3])
+        self.env["Config"].STATUS_LIMIT=0
+        text,_=await self.render(1,True,1)
+        self.assertEqual(self.ids(text),[2])
+
+    async def test_compact_fallback_is_bounded(self):
+        for task in self.tasks: task.title="🎬"*2000
+        text,_=await self.render(1,False,compact=True)
+        self.assertLessEqual(self.units(text),3900)
+        self.assertIn("Bot Stats",text)
+        self.assertIn("/c3_",text)
+        self.assertIn("…",text)
+
+    async def test_no_tasks_and_filters(self):
+        self.tasks.clear()
+        self.assertEqual(await self.render(1,False), (None,None))
+        text,_=await self.render(1,False,status="Upload")
+        self.assertIn("No Active Upload Tasks!", text)
+
+
+class Message:
+    def __init__(self, mid=10, reply=None):
+        self.id, self.reply_to_message = mid, reply
+        self.chat=NS(id=-100123)
+        self.service=None
+        self.text="old"
+        self.delete=AsyncMock()
+
+
+class CleanupTests(unittest.IsolatedAsyncioTestCase):
+    async def test_delete_completed_source_and_skip_shared_or_disabled(self):
+        cfg=NS(DELETE_LINKS=False)
+        delete=AsyncMock()
+        extra=AsyncMock()
+        env = functions(MESSAGE_UTILS,{"delete_links"},dict(
+            Config=cfg,Message=Message,delete_message=delete,TgClient=NS(bot=NS(delete_messages=extra)),
+            LOGGER=logging.getLogger("delete-test")))
+        reply=Message(11)
+        msg=Message(reply=reply)
+        await env["delete_links"](msg)
+        delete.assert_not_awaited()
+        cfg.DELETE_LINKS=True
+        msg._batch_child=True
+        await env["delete_links"](msg)
+        delete.assert_not_awaited()
+        msg._batch_child=False
+        msg.task_id=1001
+        await env["delete_links"](msg)
+        delete.assert_not_awaited()
+        msg.task_id=msg.id
+        await env["delete_links"](msg,extra_ids=[10,11,12,13,13])
+        delete.assert_awaited_once_with(msg,reply)
+        extra.assert_awaited_once_with(msg.chat.id,[12,13])
+        reply.service=True
+        delete.reset_mock()
+        await env["delete_links"](msg)
+        delete.assert_awaited_once_with(msg,None)
+
+    async def test_normal_completion_and_partial_upload(self):
+        delete=AsyncMock()
+        cfg=NS(INCOMPLETE_TASK_NOTIFIER=False,INCOMPLETE_TASK_RESUME=False,DATABASE_URL="",
+               DELETE_LINKS=True,CLEAN_LOG_MSG=False)
+        env=functions(LISTENER,{"on_upload_complete"},dict(
+            Config=cfg, intervals={"stopAll":False}, delete_links=delete,
+            LOGGER=logging.getLogger("completion-test"), escape=html.escape,time=time,
+            get_readable_file_size=str,get_readable_time=str,send_message=AsyncMock(),
+            clean_target=AsyncMock(),clean_download=AsyncMock(),queue_dict_lock=asyncio.Lock(),
+            task_dict_lock=asyncio.Lock(),non_queued_up=set(),task_dict={},start_from_queued=AsyncMock()))
+        def listener(**kw):
+            values=dict(is_super_chat=False,is_leech=True,is_yt=False,private_output=False,
+                        bot_pm=False, name="test",size=100,message=NS(date=datetime.now(timezone.utc),chat=NS(id=1)),
+                        tag="@example",mode=("#qBit","#Leech"),is_cancelled=False,
+                        seed=False,up_dir="",dir="",mid=1,pm_msg=None,clean=AsyncMock())
+            values.update(kw)
+            return NS(**values)
+        for item,failed,expected in [(listener(),0,True), (listener(),1,False),
+             (listener(is_cancelled=True),0,False),(listener(pm_copy_failures=1),0,False),
+             (listener(batch=NS()),0,False),(listener(batch=NS()),1,False),
+             (listener(seed=True),0,True)]:
+            delete.reset_mock()
+            await env["on_upload_complete"](item,None,{},1,failed)
+            self.assertEqual(delete.await_count, int(expected))
+            if hasattr(item,"batch"):
+                self.assertEqual(item.batch_keep_sources,bool(failed))
+
+    async def test_status_edit_recovers_or_preserves_timer_on_rejection(self):
+        for second in (Message(),ERROR):
+            panel, timer=Message(),Mock()
+            state={1:dict(page_no=1,page_step=1,status="All",is_user=False,time=0,message=panel)}
+            intervals={"stopAll":False,"status":{1:timer}}
+            edit=AsyncMock(side_effect=[ERROR,second])
+            env=functions(MESSAGE_UTILS,{"update_status_message","status_too_long"},dict(
+                intervals=intervals,status_dict=state,task_dict_lock=asyncio.Lock(),time=time,
+                get_readable_message=AsyncMock(side_effect=[("full",None),("compact",None)]),
+                edit_message=edit,LOGGER=logging.getLogger("edit-test")))
+            await env["update_status_message"](1,force=True)
+            self.assertIn(1,state)
+            self.assertIn(1,intervals["status"])
+            timer.cancel.assert_not_called()
+            self.assertTrue(state[1]["status_compact"])
+            self.assertEqual(edit.await_count,2)
+
+    async def test_status_first_send_fallback(self):
+        send=AsyncMock(side_effect=[ERROR,Message()])
+        env=functions(MESSAGE_UTILS,{"send_status_page","status_too_long"},dict(
+            get_readable_message=AsyncMock(side_effect=[("full",None),("compact",None)]),
+            send_message=send))
+        result,text,compact=await env["send_status_page"](Message(),1,False)
+        self.assertIsInstance(result,Message)
+        self.assertEqual(text,"compact")
+        self.assertTrue(compact)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

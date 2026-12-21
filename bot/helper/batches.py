@@ -17,7 +17,7 @@ from .ext_utils.db_handler import database
 from .ext_utils.task_manager import start_from_queued
 from .telegram_helper.bot_commands import BotCommands
 from .telegram_helper.filters import CustomFilters
-from .telegram_helper.message_utils import send_message, edit_message
+from .telegram_helper.message_utils import send_message, edit_message, delete_links
 
 COMMAND_DELAY = 3
 ACTIVE = {}
@@ -290,18 +290,23 @@ class Batch:
             self.last_text = text
         self.last_edit = monotonic()
 
-    async def record(self, indexes, value):
+    async def record(self, indexes, value, keep_sources=False):
         fields = {str(i):value for i in indexes}
+        updates = {f"results.{k}":v for k,v in fields.items()}
+        if keep_sources:
+            updates["keep_sources"] = True
         if self.db is not None:
             for attempt in range(3):
                 try:
-                    await self.db.update_one({"_id":self.id}, {"$set":{f"results.{k}":v for k,v in fields.items()}})
+                    await self.db.update_one({"_id":self.id}, {"$set":updates})
                     break
                 except Exception:
                     if attempt == 2:
                         raise
                     await asyncio.sleep(2 ** attempt)
         self.doc["results"].update(fields)
+        if keep_sources:
+            self.doc["keep_sources"] = True
 
     def room(self):
         # Bound preprocessing and queued children even with unlimited engine slots.
@@ -424,7 +429,8 @@ class Batch:
             self.running.pop(i)
             await self.remove_command(child)
             if not getattr(child,"batch_merged",False):
-                await self.record([i],child.batch_result or "failed")
+                await self.record([i],child.batch_result or "failed",
+                                  getattr(child, "batch_keep_sources", False))
 
     async def run(self):
         try:
@@ -476,7 +482,8 @@ class Batch:
                 if intervals["stopAll"]:
                     return
                 if child.batch_result:
-                    await self.record(indexes,child.batch_result)
+                    await self.record(indexes,child.batch_result,
+                                      getattr(child, "batch_keep_sources", False))
                     await self.remove_command(child)
             if self.db is not None:
                 await self.db.delete_one({"_id":self.id})
@@ -501,6 +508,15 @@ class Batch:
                     self.failed_note += "\nFailed item numbers: " + ", ".join(
                         str(i+1) for i in sorted(failed)[:50])
             await self.progress(True)
+            if (
+                not self.stopped and not intervals["stopAll"]
+                and not self.doc.get("keep_sources")
+                and len(self.doc["results"]) == len(self.items)
+                and all(value == "done" for value in self.doc["results"].values())
+            ):
+                # Delete only after every child has reached a durable successful result.
+                extra = (i for i in self.items if isinstance(i, int))
+                await delete_links(self.msg, extra_ids=extra)
         except asyncio.CancelledError:
             raise
         except Exception:

@@ -1,13 +1,14 @@
 from asyncio import gather, iscoroutinefunction
-from html import escape
+from html import escape, unescape
 from pyrogram.enums import ButtonStyle
-from re import findall
+from re import findall, sub
 from time import time
 
 from .resource_stats import resource_snapshot
 
 from ... import (
     DOWNLOAD_DIR,
+    LOGGER,
     bot_cache,
     bot_start_time,
     status_dict,
@@ -203,107 +204,220 @@ def get_progress_bar_string(pct):
     return f"[{p_str}]"
 
 
-async def get_readable_message(sid, is_user, page_no=1, status="All", page_step=1):
+def status_units(text):
+    """Count displayed UTF-16 units after the generated HTML is parsed."""
+    return len(unescape(sub(r"<[^>]*>", "", text)).encode("utf-16-le")) // 2
+
+
+def short_status_text(value, limit):
+    # Slice before encoding to avoid allocating a huge buffer from an unusual title.
+    value = str(value)
+    head = value[:limit]
+    units = head.encode("utf-16-le")
+    if len(value) <= limit and len(units) <= limit * 2:
+        return head
+    return units[:(limit - 1) * 2].decode("utf-16-le", errors="ignore") + "…"
+
+
+def compact_status_task(task, index, tstatus):
+    from ..telegram_helper.bot_commands import BotCommands
+
+    try:
+        name = task.name()
+    except Exception:
+        name = getattr(task.listener, "name", "Task")
+    title = escape(short_status_text(name, 320))
+    status = escape(short_status_text(tstatus, 64))
+    try:
+        gid = escape(str(task.gid())[:8])
+        stop = f"┖ <b>Stop</b> → <i>/{BotCommands.CancelTaskCommand[1]}_{gid}</i>"
+    except Exception:
+        stop = "┖ Task details temporarily unavailable"
+    return (
+        f"<b>{index}.</b> <b><i>{title}</i></b>\n"
+        f"┠ <b>Status</b> → <b>{status}</b>\n"
+        f"{stop}\n\n"
+    )
+
+
+async def render_status_task(task, index, status, compact=False):
     msg = ""
-    button = None
+    if status != "All":
+        tstatus = status
+    elif iscoroutinefunction(task.status):
+        tstatus = await task.status()
+    else:
+        tstatus = task.status()
+    if compact:
+        return compact_status_task(task, index, tstatus)
+    msg += f"<b>{index}.</b> "
+    msg += f"<b><i>{escape(short_status_text(task.name(), 512))}</i></b>"
+    if task.listener.subname:
+        msg += f"\n┖ <b>Sub Name</b> → <i>{escape(short_status_text(task.listener.subname, 256))}</i>"
+    elapsed = time() - task.listener.message.date.timestamp()
 
-    tasks = await get_specific_tasks(status, sid if is_user else None)
+    msg += f"\n\n<b>Task By {task.listener.message.from_user.mention(style='html')} </b> ( #ID{task.listener.message.from_user.id} )"
+    if task.listener.is_super_chat:
+        msg += f" <i>[<a href='{task.listener.message.link}'>Link</a>]</i>"
 
-    STATUS_LIMIT = Config.STATUS_LIMIT
-    tasks_no = len(tasks)
-    pages = (max(tasks_no, 1) + STATUS_LIMIT - 1) // STATUS_LIMIT
-    if page_no > pages:
-        page_no = (page_no - 1) % pages + 1
-        status_dict[sid]["page_no"] = page_no
-    elif page_no < 1:
-        page_no = pages - (abs(page_no) % pages)
-        status_dict[sid]["page_no"] = page_no
-    start_position = (page_no - 1) * STATUS_LIMIT
-
-    for index, task in enumerate(
-        tasks[start_position : STATUS_LIMIT + start_position], start=1
+    if getattr(Config, "QUEUE_FCFS", False):
+        from .task_manager import queue_position
+        position = queue_position(task.listener.mid)
+        if position:
+            msg += f"\n┠ <b>FCFS position</b> → #{position}"
+    batch = getattr(task.listener, "batch", None)
+    if batch is not None:
+        msg += f"\n┠ <b>{batch.doc['kind'].title()}</b> → {len(batch.doc['results'])}/{len(batch.items)} processed"
+    if callable(getattr(task, "cycle_files", None)):
+        tstatus = task.status()
+        progress = task.progress()
+        msg += f"\n┟ {get_progress_bar_string(progress)} <i>{escape(str(progress))}</i>"
+        msg += f"\n┠ <b>Processed</b> → <i>{escape(str(task.processed_bytes()))} / {escape(str(task.size()))}</i>"
+        msg += f"\n┠ <b>Files</b> → <i>{escape(str(task.cycle_files()))}</i>"
+        msg += f"\n┠ <b>Batch</b> → <i>{escape(str(task.batch_text()))}</i>"
+        active = tstatus in (MirrorStatus.STATUS_DOWNLOAD, MirrorStatus.STATUS_UPLOAD)
+        icon = {MirrorStatus.STATUS_UPLOAD: "📤 ", MirrorStatus.STATUS_DOWNLOAD: "📥 "}.get(tstatus, "")
+        msg += f"\n┠ <b>Status</b> → <b>{icon}{escape(str(tstatus))}</b> | <b>Speed</b> → <i>{escape(str(task.speed() if active else '—'))}</i>"
+        msg += f"\n┠ <b>ETA</b> → <i>{escape(str(task.eta()))}</i> | <b>Elapsed</b> → <i>{get_readable_time(elapsed)}</i>"
+    elif (
+        tstatus not in [MirrorStatus.STATUS_SEED, MirrorStatus.STATUS_QUEUEUP]
+        and task.listener.progress
     ):
-        if status != "All":
-            tstatus = status
-        elif iscoroutinefunction(task.status):
-            tstatus = await task.status()
-        else:
-            tstatus = task.status()
-        msg += f"<b>{index + start_position}.</b> "
-        msg += f"<b><i>{escape(f'{task.name()}')}</i></b>"
+        progress = task.progress()
+        msg += f"\n┟ {get_progress_bar_string(progress)} <i>{escape(str(progress))}</i>"
         if task.listener.subname:
-            msg += f"\n┖ <b>Sub Name</b> → <i>{escape(str(task.listener.subname))}</i>"
-        elapsed = time() - task.listener.message.date.timestamp()
-
-        msg += f"\n\n<b>Task By {task.listener.message.from_user.mention(style='html')} </b> ( #ID{task.listener.message.from_user.id} )"
-        if task.listener.is_super_chat:
-            msg += f" <i>[<a href='{task.listener.message.link}'>Link</a>]</i>"
-
-        if getattr(Config, "QUEUE_FCFS", False):
-            from .task_manager import queue_position
-            position = queue_position(task.listener.mid)
-            if position:
-                msg += f"\n┠ <b>FCFS position</b> → #{position}"
-        batch = getattr(task.listener, "batch", None)
-        if batch is not None:
-            msg += f"\n┠ <b>{batch.doc['kind'].title()}</b> → {len(batch.doc['results'])}/{len(batch.items)} processed"
-        if callable(getattr(task, "cycle_files", None)):
-            tstatus = task.status()
-            progress = task.progress()
-            msg += f"\n┟ {get_progress_bar_string(progress)} <i>{progress}</i>"
-            msg += f"\n┠ <b>Processed</b> → <i>{task.processed_bytes()} / {task.size()}</i>"
-            msg += f"\n┠ <b>Files</b> → <i>{task.cycle_files()}</i>"
-            msg += f"\n┠ <b>Batch</b> → <i>{task.batch_text()}</i>"
-            active = tstatus in (MirrorStatus.STATUS_DOWNLOAD, MirrorStatus.STATUS_UPLOAD)
-            icon = {MirrorStatus.STATUS_UPLOAD: "📤 ", MirrorStatus.STATUS_DOWNLOAD: "📥 "}.get(tstatus, "")
-            msg += f"\n┠ <b>Status</b> → <b>{icon}{tstatus}</b> | <b>Speed</b> → <i>{task.speed() if active else '—'}</i>"
-            msg += f"\n┠ <b>ETA</b> → <i>{task.eta()}</i> | <b>Elapsed</b> → <i>{get_readable_time(elapsed)}</i>"
-        elif (
-            tstatus not in [MirrorStatus.STATUS_SEED, MirrorStatus.STATUS_QUEUEUP]
-            and task.listener.progress
-        ):
-            progress = task.progress()
-            msg += f"\n┟ {get_progress_bar_string(progress)} <i>{progress}</i>"
-            if task.listener.subname:
-                subsize = f" / {get_readable_file_size(task.listener.subsize)}"
-                ac = len(task.listener.files_to_proceed)
-                count = f"( {task.listener.proceed_count} / {ac or '?'} )"
-            else:
-                subsize = ""
-                count = ""
-            msg += f"\n┠ <b>Processed</b> → <i>{task.processed_bytes()}{subsize} of {task.size()}</i>"
-            if count:
-                msg += f"\n┠ <b>File Progress</b> → <b>{count}</b>"
-            msg += f"\n┠ <b>Status</b> → <b>{tstatus}</b>"
-            msg += f"\n┠ <b>Speed</b> → <i>{task.speed()}</i>"
-            eta = task.eta()
-            msg += f"\n┠ <b>ETA</b> → <i>{eta}</i> | <b>Elapsed</b> → <i>{get_readable_time(elapsed)}</i>"
-            msg += f"\n┠ <b>Est. Total</b> → <i>{get_readable_time(elapsed + get_raw_time(eta))}</i>"
-            if tstatus == MirrorStatus.STATUS_DOWNLOAD and (
-                task.listener.is_torrent or task.listener.is_qbit
-            ):
-                try:
-                    msg += f"\n┠ <b>Seeders</b> → {task.seeders_num()} | <b>Leechers</b> → {task.leechers_num()}"
-                except Exception:
-                    pass
-            # TODO: Add Connected Peers
-        elif tstatus == MirrorStatus.STATUS_SEED:
-            msg += f"\n┠ <b>Size</b> → <i>{task.size()}</i> | <b>Uploaded</b>  → <i>{task.uploaded_bytes()}</i>"
-            msg += f"\n┠ <b>Status</b> → <b>{tstatus}</b>"
-            msg += f"\n┠ <b>Speed</b> → <i>{task.seed_speed()}</i>"
-            msg += f"\n┠ <b>Ratio</b> → <i>{task.ratio()}</i>"
-            msg += f"\n┠ <b>Time</b> → <i>{task.seeding_time()}</i> | <b>Elapsed</b> → <i>{get_readable_time(elapsed)}</i>"
+            subsize = f" / {get_readable_file_size(task.listener.subsize)}"
+            ac = len(task.listener.files_to_proceed)
+            count = f"( {task.listener.proceed_count} / {ac or '?'} )"
         else:
-            msg += f"\n┠ <b>Size</b> → <i>{task.size()}</i>"
-            msg += f"\n┠ <b>Status</b> → <b>{tstatus}</b>"
-            msg += f"\n┠ <b>Elapsed</b> → <i>{get_readable_time(elapsed)}</i>"
-        msg += f"\n┠ <b>Engine</b> → <i>{task.engine}</i>"
-        msg += f"\n┠ <b>In / Out Mode</b> → <i>{task.listener.mode[0]}</i> | <i>{task.listener.mode[1]}</i>"
-        # TODO: Add Bt Sel
-        from ..telegram_helper.bot_commands import BotCommands
+            subsize = ""
+            count = ""
+        msg += f"\n┠ <b>Processed</b> → <i>{escape(str(task.processed_bytes()))}{subsize} of {escape(str(task.size()))}</i>"
+        if count:
+            msg += f"\n┠ <b>File Progress</b> → <b>{count}</b>"
+        msg += f"\n┠ <b>Status</b> → <b>{escape(str(tstatus))}</b>"
+        msg += f"\n┠ <b>Speed</b> → <i>{escape(str(task.speed()))}</i>"
+        eta = task.eta()
+        msg += f"\n┠ <b>ETA</b> → <i>{escape(str(eta))}</i> | <b>Elapsed</b> → <i>{get_readable_time(elapsed)}</i>"
+        msg += f"\n┠ <b>Est. Total</b> → <i>{get_readable_time(elapsed + get_raw_time(eta))}</i>"
+        if tstatus == MirrorStatus.STATUS_DOWNLOAD and (
+            task.listener.is_torrent or task.listener.is_qbit
+        ):
+            try:
+                msg += f"\n┠ <b>Seeders</b> → {escape(str(task.seeders_num()))} | <b>Leechers</b> → {escape(str(task.leechers_num()))}"
+            except Exception:
+                pass
+        # TODO: Add Connected Peers
+    elif tstatus == MirrorStatus.STATUS_SEED:
+        msg += f"\n┠ <b>Size</b> → <i>{escape(str(task.size()))}</i> | <b>Uploaded</b>  → <i>{escape(str(task.uploaded_bytes()))}</i>"
+        msg += f"\n┠ <b>Status</b> → <b>{escape(str(tstatus))}</b>"
+        msg += f"\n┠ <b>Speed</b> → <i>{escape(str(task.seed_speed()))}</i>"
+        msg += f"\n┠ <b>Ratio</b> → <i>{escape(str(task.ratio()))}</i>"
+        msg += f"\n┠ <b>Time</b> → <i>{escape(str(task.seeding_time()))}</i> | <b>Elapsed</b> → <i>{get_readable_time(elapsed)}</i>"
+    else:
+        msg += f"\n┠ <b>Size</b> → <i>{escape(str(task.size()))}</i>"
+        msg += f"\n┠ <b>Status</b> → <b>{escape(str(tstatus))}</b>"
+        msg += f"\n┠ <b>Elapsed</b> → <i>{get_readable_time(elapsed)}</i>"
+    msg += f"\n┠ <b>Engine</b> → <i>{escape(str(task.engine))}</i>"
+    msg += f"\n┠ <b>In / Out Mode</b> → <i>{escape(str(task.listener.mode[0]))}</i> | <i>{escape(str(task.listener.mode[1]))}</i>"
+    # TODO: Add Bt Sel
+    from ..telegram_helper.bot_commands import BotCommands
 
-        msg += f"\n<b>┖ Stop</b> → <i>/{BotCommands.CancelTaskCommand[1]}_{task.gid()[:8]}</i>\n\n"
+    msg += f"\n<b>┖ Stop</b> → <i>/{BotCommands.CancelTaskCommand[1]}_{task.gid()[:8]}</i>\n\n"
 
+    return msg
+
+
+async def get_readable_message(sid, is_user, page_no=1, status="All", page_step=1, compact=False):
+    tasks = await get_specific_tasks(status, sid if is_user else None)
+    tasks_no = len(tasks)
+    if not tasks and status == "All":
+        return None, None
+
+    # STATUS_LIMIT is the maximum task count. The actual page length is bounded
+    # independently, including the footer and navigation text.
+    limit = max(1, int(Config.STATUS_LIMIT or 1))
+    footer = await stats_footer()
+    nav_reserve = (f"\n<b>Page:</b> {tasks_no}/{tasks_no} | <b>Tasks:</b> {tasks_no} | "
+                   f"<b>Step:</b> {page_step}\n")
+    budget = 3900 - max(256, status_units("⌬ <b><u>Bot Stats</u></b>" + nav_reserve + footer))
+    state = status_dict.get(sid)
+    key = (status, limit, compact, budget, tuple(id(task) for task in tasks))
+    layout = state.get("status_layout") if state is not None else None
+    if layout and layout[0] == key:
+        boundaries = layout[1]
+    else:
+        boundaries = None
+    rendered = {}
+
+    async def block(index):
+        if index not in rendered:
+            task = tasks[index]
+            try:
+                item = await render_status_task(task, index + 1, status, compact=compact)
+                if status_units(item) > budget:
+                    # Defensive escape hatch for an extreme engine/user-provided field.
+                    if status == "All":
+                        tstatus = await task.status() if iscoroutinefunction(task.status) else task.status()
+                    else:
+                        tstatus = status
+                    item = compact_status_task(task, index + 1, tstatus)
+            except Exception:
+                # A failure in one engine must not hide all other tasks, especially
+                # while calculating the first set of page ranges.
+                LOGGER.warning("Could not render status for task %s", index + 1, exc_info=True)
+                item = compact_status_task(task, index + 1, "Temporarily unavailable")
+            rendered[index] = item
+        return rendered[index]
+
+    msg = ""
+    if boundaries:
+        page_no = (page_no - 1) % len(boundaries) + 1
+        start, stop = boundaries[page_no - 1]
+        msg = "".join([await block(i) for i in range(start, stop)])
+        if status_units(msg) > budget:
+            # A task acquired new details. Recalculate immediately so no task
+            # disappears from the page or causes Telegram to reject the message.
+            boundaries = None
+
+    if boundaries is None:
+        # Only cache page ranges, not every formatted task. A refresh reuses the
+        # ranges and polls just the visible engines until the layout needs rebuilding.
+        requested = page_no
+        boundaries = []
+        start = used = 0
+        selected = []
+        current = []
+        # If the requested page wraps, keep the temporary pages long enough to
+        # choose it without polling the same engines again. Nothing is cached
+        # except the index ranges. The common first-page case keeps just one page.
+        wrap_pages = [] if requested != 1 else None
+        for i in range(tasks_no):
+            item = await block(i)
+            units = status_units(item)
+            if i > start and (i - start >= limit or used + units > budget):
+                boundaries.append((start, i))
+                if wrap_pages is not None:
+                    wrap_pages.append("".join(current))
+                    current.clear()
+                start, used = i, 0
+            if wrap_pages is not None:
+                current.append(item)
+            elif len(boundaries) + 1 == requested:
+                selected.append(item)
+            used += units
+            rendered.pop(i, None)
+        boundaries.append((start, tasks_no))
+        if wrap_pages is not None:
+            wrap_pages.append("".join(current))
+        page_no = (requested - 1) % len(boundaries) + 1
+        msg = "".join(selected) if wrap_pages is None else wrap_pages[page_no - 1]
+        if state is not None:
+            state["status_layout"] = (key, boundaries)
+
+    if state is not None:
+        state["page_no"] = page_no
+    pages = len(boundaries)
     if len(msg) == 0:
         if status == "All":
             return None, None
@@ -319,7 +433,7 @@ async def get_readable_message(sid, is_user, page_no=1, status="All", page_step=
             position="header",
             style=ButtonStyle.PRIMARY,
         )
-    if len(tasks) > STATUS_LIMIT:
+    if pages > 1:
         msg += f"\n<b>Page:</b> {page_no}/{pages} | <b>Tasks:</b> {tasks_no} | <b>Step:</b> {page_step}\n"
         buttons.data_button("<<", f"status {sid} pre", position="header")
         buttons.data_button(">>", f"status {sid} nex", position="header")
@@ -334,7 +448,7 @@ async def get_readable_message(sid, is_user, page_no=1, status="All", page_step=
         "♻️ Refresh", f"status {sid} ref", position="header", style=ButtonStyle.PRIMARY
     )
     button = buttons.build_menu(8)
-    msg += await stats_footer()
+    msg += footer
     return msg, button
 
 

@@ -231,12 +231,39 @@ async def delete_message(*args):
             )
 
 
-async def delete_links(message):
-    if Config.DELETE_LINKS:
-        if getattr(message, "_batch_child", False) or hasattr(message, "_batch_topic"):
-            # Keep the reply anchor and the original sources available for recovery.
-            return
-        await delete_message(message, message.reply_to_message)
+async def delete_links(message, *, extra_ids=()):
+    """Delete original inputs only after a caller confirms successful completion."""
+    if not Config.DELETE_LINKS or not isinstance(message, Message):
+        return
+    if getattr(message, "_batch_child", False):
+        return
+    # Auto-leech may create several independent tasks from one shared message.
+    # An individual child's success must never remove that common source.
+    if getattr(message, "task_id", message.id) != message.id:
+        return
+    reply = message.reply_to_message
+    if reply and getattr(reply, "service", None):
+        reply = None
+    await delete_message(message, reply)
+    # Multi uses validated source message IDs from the same chat/topic.
+    seen = {message.id, getattr(reply, "id", None)}
+    chunk = []
+    for mid in extra_ids:
+        if mid in seen:
+            continue
+        seen.add(mid)
+        chunk.append(mid)
+        if len(chunk) == 100:
+            try:
+                await TgClient.bot.delete_messages(message.chat.id, chunk)
+            except Exception:
+                LOGGER.warning("Could not delete completed multi sources", exc_info=True)
+            chunk = []
+    if chunk:
+        try:
+            await TgClient.bot.delete_messages(message.chat.id, chunk)
+        except Exception:
+            LOGGER.warning("Could not delete completed multi sources", exc_info=True)
 
 
 async def auto_delete_message(*args, stime=90):
@@ -338,6 +365,25 @@ async def get_tg_link_message(link):
         raise TgLinkException("Private: Please report!")
 
 
+def status_too_long(result):
+    return isinstance(result, str) and "MESSAGE_TOO_LONG" in result.upper()
+
+
+async def send_status_page(msg, sid, is_user, page_no=1, status="All", page_step=1):
+    text, buttons = await get_readable_message(sid, is_user, page_no, status, page_step)
+    if text is None:
+        return None, None, False
+    message = await send_message(msg, text, buttons, block=False)
+    compact = status_too_long(message)
+    if compact:
+        text, buttons = await get_readable_message(
+            sid, is_user, page_no, status, page_step, compact=True
+        )
+        if text is not None:
+            message = await send_message(msg, text, buttons, block=False)
+    return message, text, compact
+
+
 async def update_status_message(sid, force=False):
     if intervals["stopAll"]:
         return
@@ -355,7 +401,8 @@ async def update_status_message(sid, force=False):
         is_user = status_dict[sid]["is_user"]
         page_step = status_dict[sid]["page_step"]
         text, buttons = await get_readable_message(
-            sid, is_user, page_no, status, page_step
+            sid, is_user, page_no, status, page_step,
+            compact=status_dict[sid].get("status_compact", False),
         )
         if text is None:
             del status_dict[sid]
@@ -367,6 +414,20 @@ async def update_status_message(sid, force=False):
             message = await edit_message(
                 status_dict[sid]["message"], text, buttons, block=False
             )
+            if status_too_long(message):
+                status_dict[sid]["status_compact"] = True
+                page_no = status_dict[sid]["page_no"]
+                text, buttons = await get_readable_message(
+                    sid, is_user, page_no, status, page_step, compact=True
+                )
+                if text is not None:
+                    message = await edit_message(
+                        status_dict[sid]["message"], text, buttons, block=False
+                    )
+                if text is None or status_too_long(message):
+                    # Keep the current panel and its timer alive for a later refresh.
+                    LOGGER.warning("Status %s exceeded Telegram's text limit", sid)
+                    return
             if isinstance(message, str):
                 if message.startswith("Telegram says: [40"):
                     del status_dict[sid]
@@ -392,8 +453,8 @@ async def send_status_message(msg, user_id=0):
             page_no = status_dict[sid]["page_no"]
             status = status_dict[sid]["status"]
             page_step = status_dict[sid]["page_step"]
-            text, buttons = await get_readable_message(
-                sid, is_user, page_no, status, page_step
+            message, text, compact = await send_status_page(
+                msg, sid, is_user, page_no, status, page_step
             )
             if text is None:
                 del status_dict[sid]
@@ -402,7 +463,6 @@ async def send_status_message(msg, user_id=0):
                     del intervals["status"][sid]
                 return
             old_message = status_dict[sid]["message"]
-            message = await send_message(msg, text, buttons, block=False)
             if not isinstance(message, Message):
                 LOGGER.error(
                     f"Status with id: {sid} haven't been sent. Error: {message}"
@@ -410,12 +470,11 @@ async def send_status_message(msg, user_id=0):
                 return
             await delete_message(old_message)
             message.text = text
-            status_dict[sid].update({"message": message, "time": time()})
+            status_dict[sid].update({"message": message, "time": time(), "status_compact": compact})
         else:
-            text, buttons = await get_readable_message(sid, is_user)
+            message, text, compact = await send_status_page(msg, sid, is_user)
             if text is None:
                 return
-            message = await send_message(msg, text, buttons, block=False)
             if not isinstance(message, Message):
                 LOGGER.error(
                     f"Status with id: {sid} haven't been sent. Error: {message}"
@@ -429,6 +488,7 @@ async def send_status_message(msg, user_id=0):
                 "page_step": 1,
                 "status": "All",
                 "is_user": is_user,
+                "status_compact": compact,
             }
         if not intervals["status"].get(sid) and not is_user:
             intervals["status"][sid] = SetInterval(

@@ -304,6 +304,21 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(jobs.job["status"],"completed")
             self.assertFalse(Path(d,job["_id"]).exists())
 
+    async def test_delete_source_after_completed_cycle_only(self):
+        job = {"chat": -100123, "message_id": 99, "status": "running"}
+        original = types.SimpleNamespace(empty=False)
+        client = types.SimpleNamespace(get_messages=AsyncMock(return_value=original))
+        with patch.object(controller.Config, "DELETE_LINKS", True, create=True), \
+             patch.object(controller.TgClient, "bot", client), \
+             patch.object(controller, "delete_links", AsyncMock()) as remove:
+            for status in ("running", "waiting", "cancelled", "failed"):
+                await controller.delete_cycle_source(dict(job, status=status))
+            client.get_messages.assert_not_awaited()
+            remove.assert_not_awaited()
+            await controller.delete_cycle_source(dict(job, status="completed"))
+            client.get_messages.assert_awaited_once_with(chat_id=-100123, message_ids=99)
+            remove.assert_awaited_once_with(original)
+
     async def test_cancel_is_durable_before_worker_cancel(self):
         job={"_id":"d"*32,"status":"running","created":0,"user_id":1,"chat":1,
              "message_id":2,"is_leech":True,"name":"test","done":[],
@@ -1189,7 +1204,10 @@ class StatusAndNetworkTests(unittest.IsolatedAsyncioTestCase):
         with patch.dict(sys.modules):
             stub("bot.helper.telegram_helper.bot_commands",
                  BotCommands=types.SimpleNamespace(CancelTaskCommand=["cancel3","c3"]))
+            from html import unescape
+            from re import sub
             env=dict(__package__="bot.helper.ext_utils",get_specific_tasks=AsyncMock(return_value=[cycle]),
+                     status_dict={}, unescape=unescape, sub=sub, LOGGER=logging.getLogger("test"),
                      Config=types.SimpleNamespace(STATUS_LIMIT=5),ButtonMaker=lambda:unittest.mock.Mock(),
                      ButtonStyle=types.SimpleNamespace(PRIMARY=1),time=time,escape=controller.escape,
                      iscoroutinefunction=asyncio.iscoroutinefunction,MirrorStatus=controller.MirrorStatus,
@@ -1197,7 +1215,8 @@ class StatusAndNetworkTests(unittest.IsolatedAsyncioTestCase):
                      bot_start_time=time()-60, SIZE_UNITS=["B","KB"])
             load_functions("bot/helper/ext_utils/status_utils.py",
                 {"get_readable_message","stats_footer","get_readable_time","get_readable_file_size",
-                 "get_progress_bar_string"},env)
+                 "get_progress_bar_string","status_units","short_status_text","compact_status_task",
+                 "render_status_task"},env)
             msg,_=await env["get_readable_message"](1,False)
             self.assertIn("A &lt; B",msg)
             self.assertIn("#2 · 200 / 300",msg)

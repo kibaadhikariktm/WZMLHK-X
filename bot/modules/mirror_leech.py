@@ -70,7 +70,6 @@ from ..helper.mirror_leech_utils.download_utils.telegram_download import (
 from ..helper.telegram_helper.message_utils import (
     auto_delete_message,
     delete_message,
-    delete_links,
     get_tg_link_message,
     send_message,
     edit_message,
@@ -123,7 +122,6 @@ class Mirror(TaskListener):
 
         check_msg, check_button = await pre_task_check(self.message, batch_child=hasattr(self, "batch"))
         if check_msg:
-            await delete_links(self.message)
             await auto_delete_message(
                 await send_message(self.message, check_msg, check_button)
             )
@@ -316,7 +314,6 @@ class Mirror(TaskListener):
             except Exception as e:
                 await send_message(self.message, f"ERROR: {e}")
                 await self.remove_from_same_dir()
-                await delete_links(self.message)
                 return
 
         if isinstance(reply_to, list):
@@ -367,7 +364,6 @@ class Mirror(TaskListener):
                 self.message, COMMAND_USAGE["mirror"][0], COMMAND_USAGE["mirror"][1]
             )
             await self.remove_from_same_dir()
-            await delete_links(self.message)
             return
 
         if len(self.link) > 0:
@@ -381,7 +377,6 @@ class Mirror(TaskListener):
         except Exception as e:
             await send_message(self.message, e)
             await self.remove_from_same_dir()
-            await delete_links(self.message)
             return
 
         self._set_mode_engine()
@@ -414,15 +409,12 @@ class Mirror(TaskListener):
                     if e.startswith("ERROR:"):
                         await send_message(self.message, e)
                         await self.remove_from_same_dir()
-                        await delete_links(self.message)
                         return
                 except Exception as e:
                     await send_message(self.message, e)
                     await self.remove_from_same_dir()
-                    await delete_links(self.message)
                     return
 
-        await delete_links(self.message)
 
         if file_ is not None:
             await TelegramDownloadHelper(self).add_download(

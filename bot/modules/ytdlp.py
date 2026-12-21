@@ -25,7 +25,6 @@ from ..helper.mirror_leech_utils.download_utils.yt_dlp_download import YoutubeDL
 from ..helper.telegram_helper.button_build import ButtonMaker
 from ..helper.telegram_helper.message_utils import (
     auto_delete_message,
-    delete_links,
     delete_message,
     edit_message,
     send_message,
@@ -296,7 +295,6 @@ class YtDlp(TaskListener):
 
         check_msg, check_button = await pre_task_check(self.message, batch_child=hasattr(self, "batch"))
         if check_msg:
-            await delete_links(self.message)
             await auto_delete_message(
                 await send_message(self.message, check_msg, check_button)
             )
@@ -408,7 +406,6 @@ class YtDlp(TaskListener):
                 self.message, COMMAND_USAGE["yt"][0], COMMAND_USAGE["yt"][1]
             )
             await self.remove_from_same_dir()
-            await delete_links(self.message)
             return
 
         self.original_source = self.link
@@ -420,7 +417,6 @@ class YtDlp(TaskListener):
         except Exception as e:
             await send_message(self.message, e)
             await self.remove_from_same_dir()
-            await delete_links(self.message)
             return
 
         self._set_mode_engine()
@@ -455,7 +451,6 @@ class YtDlp(TaskListener):
             msg = str(e).replace("<", " ").replace(">", " ")
             await send_message(self.message, f"{self.tag} {msg}")
             await self.remove_from_same_dir()
-            await delete_links(self.message)
             return
 
         if not qual:
@@ -468,7 +463,6 @@ class YtDlp(TaskListener):
         playlist = "entries" in result
 
         ydl = YoutubeDLHelper(self)
-        await delete_links(self.message)
         await ydl.add_download(path, qual, playlist, opt)
 
 

@@ -65,6 +65,7 @@ from ..mirror_leech_utils.youtube_utils.youtube_upload import YouTubeUpload
 from ..telegram_helper.button_build import ButtonMaker
 from ..telegram_helper.message_utils import (
     delete_message,
+    delete_links,
     delete_status,
     send_message,
     update_status_message,
@@ -566,8 +567,20 @@ class TaskListener(TaskConfig):
     async def on_upload_complete(
         self, link, files, folders, mime_type, rclone_path="", dir_id=""
     ):
+        # A completion summary may include failed files or partial destinations.
+        # Keep the original inputs available for retry in those cases.
+        fully_uploaded = (
+            not self.is_cancelled
+            and not intervals.get("stopAll", False)
+            and (not self.is_leech or not mime_type)
+            and not getattr(self, "pm_copy_failures", 0)
+            and not (isinstance(link, dict) and any(
+                result.get("error") for result in link.values() if isinstance(result, dict)
+            ))
+        )
         if hasattr(self, "batch"):
             self.batch_result = "done"
+            self.batch_keep_sources = not fully_uploaded
         if (
             self.is_super_chat
             and (Config.INCOMPLETE_TASK_NOTIFIER or Config.INCOMPLETE_TASK_RESUME)
@@ -833,6 +846,9 @@ class TaskListener(TaskConfig):
             else:
                 group_btn = button
             await send_message(self.message, group_msg, group_btn)
+        if (fully_uploaded and not self.is_cancelled
+                and not intervals.get("stopAll", False) and not hasattr(self, "batch")):
+            await delete_links(self.message)
         if self.seed:
             await clean_target(self.up_dir)
             async with queue_dict_lock:

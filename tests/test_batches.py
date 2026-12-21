@@ -64,7 +64,8 @@ class BatchTests(unittest.IsolatedAsyncioTestCase):
             msg=row(100+len(self.posts),text=text,delete=AsyncMock())
             self.messages.append(msg)
             return msg
-        stub("bot.helper.telegram_helper.message_utils",send_message=post,edit_message=AsyncMock())
+        self.delete_links = AsyncMock()
+        stub("bot.helper.telegram_helper.message_utils",send_message=post,edit_message=AsyncMock(),delete_links=self.delete_links)
         self.links=load("bot.helper.ext_utils.bulk_links","bot/helper/ext_utils/bulk_links.py")
         self.b=load("bot.helper.batches","bot/helper/batches.py")
         async def tick(_):
@@ -118,6 +119,27 @@ class BatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.posts[-1][2],{"message_thread_id":42})
         self.msg.delete.assert_not_awaited()
         self.msg.reply_to_message.delete.assert_not_awaited()
+        self.delete_links.assert_not_awaited()
+
+    async def test_delete_only_after_complete_batch(self):
+        async def child_run(child):
+            self.delete_links.assert_not_awaited()
+            child.batch_result = "done"
+        self.cls.new_event = child_run
+        batch = await self.issue("/l3 -b")
+        self.assertEqual(batch.doc["results"], {"0":"done","1":"done","2":"done"})
+        self.delete_links.assert_awaited_once()
+        self.assertIs(self.delete_links.await_args.args[0], self.msg)
+        self.assertEqual(list(self.delete_links.await_args.kwargs["extra_ids"]), [])
+
+    async def test_partial_upload_keeps_batch_source(self):
+        async def child_run(child):
+            child.batch_result = "done"
+            child.batch_keep_sources = True
+        self.cls.new_event = child_run
+        batch = await self.issue("/l3 -b")
+        self.assertTrue(batch.doc["keep_sources"])
+        self.delete_links.assert_not_awaited()
 
     async def test_multi_start_and_final_notification(self):
         self.msg.from_user.first_name="A & B"
@@ -137,6 +159,8 @@ class BatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('tg://user?id=10">A &amp; B</a>',self.posts[-1][1])
         self.messages[0].delete.assert_awaited_once()
         self.assertEqual(self.messages[-1].id,104)
+        self.delete_links.assert_awaited_once()
+        self.assertEqual(list(self.delete_links.await_args.kwargs["extra_ids"]), [1,2])
 
     async def test_wait_for_queue_and_notification(self):
         batch=await self.issue("/l3 -b")

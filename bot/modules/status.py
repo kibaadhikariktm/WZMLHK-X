@@ -6,7 +6,6 @@ from .. import (
     task_dict_lock,
     status_dict,
     task_dict,
-    intervals,
     sabnzbd_client,
 )
 from ..core.torrent_manager import TorrentManager
@@ -50,10 +49,7 @@ async def task_status(_, message):
                 user_id = 0
         else:
             user_id = 0
-            sid = message.chat.id
-            if obj := intervals["status"].get(sid):
-                obj.cancel()
-                del intervals["status"][sid]
+        # Keep the old panel's updater running until a replacement is accepted.
         await send_status_message(message, user_id)
         await delete_message(message)
 
@@ -89,10 +85,12 @@ async def status_pages(_, query):
                     status_dict[key]["page_no"] += status_dict[key]["page_step"]
                 else:
                     status_dict[key]["page_no"] -= status_dict[key]["page_step"]
+        await update_status_message(key, force=True)
     elif data[2] == "ps":
         async with task_dict_lock:
             if key in status_dict:
                 status_dict[key]["page_step"] = int(data[3])
+        await update_status_message(key, force=True)
     elif data[2] == "st":
         async with task_dict_lock:
             if key in status_dict:

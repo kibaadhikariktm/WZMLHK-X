@@ -94,6 +94,7 @@ IMDB_TEMPLATE = """<b>Title: </b> {title} [{year}]
 # Task Tools
 FORCE_SUB_IDS = ""
 MEDIA_STORE = True
+# Delete original command/source messages only after successful task completion.
 DELETE_LINKS = False
 CLEAN_LOG_MSG = False
 

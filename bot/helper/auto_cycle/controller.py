@@ -240,7 +240,6 @@ async def start_cycle(listener, args):
                                                **topic_kwargs(log_topic))
         except Exception:
             LOGGER.warning("Auto Cycle link log failed")
-    await delete_links(msg)
 
 
 class CycleStatus:
@@ -798,6 +797,22 @@ async def process(job, jobs, receipts):
         except Exception:
             LOGGER.exception("Could not deliver Auto Cycle file list")
             await notice(job, ("" if sent else summary(job)) + "\n⚠️ File list incomplete.")
+        await delete_cycle_source(job)
+
+
+async def delete_cycle_source(job):
+    # The submission may predate a restart. Do not depend on an in-memory listener.
+    if not getattr(Config, "DELETE_LINKS", False) or job.get("status") != "completed":
+        return
+    try:
+        original = await TgClient.bot.get_messages(
+            chat_id=job["chat"], message_ids=job["message_id"]
+        )
+        if original and not original.empty:
+            await delete_links(original)
+    except Exception:
+        LOGGER.warning("Could not remove completed Auto Cycle source", exc_info=True)
+
 
 
 async def heartbeat(jobs, token, task):

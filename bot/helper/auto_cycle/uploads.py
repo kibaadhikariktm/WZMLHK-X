@@ -68,7 +68,7 @@ class Uploads:
     async def telegram_album(self, items):
         from pyrogram.errors import BadRequest
         from .telegram import send_album
-        from ..mirror_leech_utils.upload_utils.photo_albums import confirmed_group
+        from ..mirror_leech_utils.upload_utils.photo_albums import confirmed_group, PhotoRepairError
 
         pending = []
         for entry, source in items:
@@ -103,7 +103,7 @@ class Uploads:
         try:
             sent = await send_album(self.job, pending, dest, self.temp_dir, self.status,
                                     before_publish=before_publish)
-        except BadRequest:
+        except (BadRequest, PhotoRepairError):
             await self.record(album_key, state="album_rejected")
             # Explicit rejection, so normal per-file fallback is safe.
             for entry, source in pending:

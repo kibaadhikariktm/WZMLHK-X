@@ -51,7 +51,7 @@ from ...ext_utils.media_utils import (
 from ...ext_utils.tmdb_utils import get_poster_thumb
 from ...telegram_helper.message_utils import delete_message
 
-from .photo_albums import album_size, eligible_photo, stage_photo, publish_photos, confirmed_group, check_cancelled
+from .photo_albums import album_size, eligible_photo, stage_photo, publish_photos, confirmed_group, check_cancelled, send_photo_with_repair, PhotoRepairError
 
 LOGGER = getLogger(__name__)
 
@@ -687,8 +687,8 @@ class TelegramUploader:
             check_cancelled(self._listener)
             sent = await publish_photos(client, chat, topic, staged,
                 self._flood_retry, self._plain_caption)
-        except BadRequest:
-            # Telegram explicitly refused the album; retain the normal photo/
+        except (BadRequest, PhotoRepairError):
+            # Telegram explicitly refused the album or local photo preparation failed; retain the normal photo/
             # document fallback and do not double count staged bytes.
             self._processed_bytes = before
             for item in items:
@@ -1017,14 +1017,19 @@ class TelegramUploader:
                 key = "photos"
                 if self._listener.is_cancelled:
                     return
-                self._sent_msg = await self._send_with_caption_fallback(
-                    self._sent_msg.reply_photo,
-                    photo=self._up_path,
-                    quote=True,
-                    caption=cap_mono,
-                    disable_notification=True,
-                    progress=self._upload_progress,
-                )
+                async def send_photo(path, progress):
+                    return await self._send_with_caption_fallback(
+                        self._sent_msg.reply_photo,
+                        photo=path,
+                        quote=True,
+                        caption=cap_mono,
+                        disable_notification=True,
+                        progress=progress,
+                    )
+                self._sent_msg = await send_photo_with_repair(
+                    self._up_path, send_photo, self._upload_progress,
+                    lambda: check_cancelled(self._listener))
+
 
             if not self._sent_msg or not getattr(self._sent_msg, "id", None):
                 if self._listener.is_cancelled:
@@ -1110,7 +1115,7 @@ class TelegramUploader:
                 await remove(thumb)
             err_type = "RPCError: " if isinstance(err, RPCError) else ""
             LOGGER.error(f"{err_type}{err}. Path: {self._up_path}", exc_info=True)
-            if isinstance(err, BadRequest) and key in ("photos", "videos", "audios"):
+            if isinstance(err, (BadRequest, PhotoRepairError)) and key in ("photos", "videos", "audios"):
                 LOGGER.error(f"Retrying As Document. Path: {self._up_path}")
                 return await self._upload_file(cap_mono, file, o_path, True)
             raise err

@@ -543,6 +543,7 @@ def install_uploader():
         album_size=photo_albums.album_size, eligible_photo=photo_albums.eligible_photo,
         stage_photo=photo_albums.stage_photo, publish_photos=photo_albums.publish_photos,
         confirmed_group=photo_albums.confirmed_group, check_cancelled=photo_albums.check_cancelled,
+        send_photo_with_repair=photo_albums.send_photo_with_repair, PhotoRepairError=photo_albums.PhotoRepairError,
         CancelledError=asyncio.CancelledError, RetryError=type("RetryError",(Exception,),{}),
         html_unescape=__import__("html").unescape,
         re_match=re.match,re_sub=re.sub,rename=AsyncMock(side_effect=os.rename),
@@ -1606,6 +1607,93 @@ class PhotoAlbumTests(unittest.IsolatedAsyncioTestCase):
             await uploader_env["TelegramUploader"]._user_settings(self.u)
         self.assertFalse(self.u._media_group)
         self.assertEqual(self.u._photo_album_size,10)
+
+    async def test_oversized_photo_is_prepared_for_album(self):
+        from PIL import Image
+        path = Path(self.folder, "wide.jpg")
+        Image.new("RGB", (10001, 32), "blue").save(path)
+        original = path.read_bytes()
+        self.assertTrue(self.helpers.eligible_photo(str(path), len(original)))
+        seen = []
+        progress = AsyncMock()
+        async def sender(candidate, callback):
+            self.assertNotEqual(candidate, str(path))
+            self.assertTrue(Path(candidate).is_file())
+            with Image.open(candidate) as image:
+                w, h = image.size
+                self.assertEqual(image.format, "JPEG")
+                self.assertLessEqual(max(w, h), 2048)
+                self.assertLessEqual(max(w, h), 20 * min(w, h))
+            actual = Path(candidate).stat().st_size
+            await callback(actual, actual)
+            seen.append(candidate)
+            return "photo-id"
+        self.assertEqual(await self.helpers.send_photo_with_repair(
+            str(path), sender, progress, lambda: None), "photo-id")
+        self.assertEqual(len(seen), 1)
+        progress.assert_awaited_once_with(len(original), len(original))
+        self.assertFalse(Path(seen[0]).exists())
+        self.assertEqual(path.read_bytes(), original)
+
+    async def test_repair_after_explicit_photo_dimension_rejection(self):
+        from pyrogram.errors import BadRequest
+        path = self.photo("photo.jpg")
+        original = path.read_bytes()
+        paths = []
+        async def sender(candidate, callback):
+            paths.append(candidate)
+            if len(paths) == 1:
+                raise BadRequest("PHOTO_INVALID_DIMENSIONS")
+            self.assertTrue(Path(candidate).is_file())
+            self.assertNotEqual(candidate, str(path))
+            return "photo-id"
+        self.assertEqual(await self.helpers.send_photo_with_repair(
+            str(path), sender, None, lambda: None), "photo-id")
+        self.assertEqual(paths[0], str(path))
+        self.assertEqual(len(paths), 2)
+        self.assertFalse(Path(paths[-1]).exists())
+        self.assertEqual(path.read_bytes(), original)
+
+    async def test_single_upload_retries_photo_then_document_if_needed(self):
+        from pyrogram.errors import BadRequest
+        path = self.photo("single.jpg")
+        original = path.read_bytes()
+        self.listener.file_details = {}
+        self.u._up_path = str(path)
+        self.u._thumb = None
+        self.u._copy_media = AsyncMock()
+        self.u._sent_msg.reply_photo = AsyncMock(side_effect=[
+            BadRequest("PHOTO_INVALID_DIMENSIONS"), BadRequest("PHOTO_INVALID_DIMENSIONS")])
+        self.u._sent_msg.reply_document = AsyncMock(return_value=self.message())
+        anchor = self.u._sent_msg
+        self.u._upload_file = uploader_env["TelegramUploader"]._upload_file.__get__(self.u)
+        with patch.dict(uploader_env, get_document_type=AsyncMock(return_value=(False, False, True))):
+            result = await uploader_env["TelegramUploader"]._upload_file(
+                self.u, "caption", path.name, str(path))
+        self.assertTrue(result)
+        self.assertEqual(anchor.reply_photo.await_count, 2)
+        self.assertEqual(anchor.reply_photo.await_args_list[0].kwargs["photo"], str(path))
+        repaired = anchor.reply_photo.await_args_list[1].kwargs["photo"]
+        self.assertNotEqual(repaired, str(path))
+        self.assertFalse(Path(repaired).exists())
+        anchor.reply_document.assert_awaited_once()
+        self.assertEqual(anchor.reply_document.await_args.kwargs["document"], str(path))
+        self.assertEqual(path.read_bytes(), original)
+
+    async def test_photo_repair_does_not_retry_uncertain_delivery(self):
+        path = self.photo("photo.jpg")
+        send = AsyncMock(side_effect=TimeoutError("unknown delivery"))
+        with self.assertRaises(TimeoutError):
+            await self.helpers.send_photo_with_repair(str(path), send, None, lambda: None)
+        send.assert_awaited_once()
+
+    async def test_album_repair_failure_uses_singles(self):
+        for i in range(3):
+            self.photo(f"{i}.jpg")
+        self.stage.side_effect = self.helpers.PhotoRepairError("Image safety limit")
+        await self.u.upload()
+        self.assertEqual(self.singles, ["0.jpg", "1.jpg", "2.jpg"])
+        self.assertEqual(self.u._corrupted, 0)
 
     def test_photo_header_limit_and_animation(self):
         from PIL import Image

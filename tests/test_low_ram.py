@@ -120,6 +120,57 @@ if __name__ == "__main__":
                 self.assertTrue(p.is_file())
                 self.assertFalse(any(x.name.startswith(".sample-") for x in Path(d).iterdir()))
 
+        async def test_remux_only(self):
+            if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+                self.skipTest("FFmpeg unavailable")
+            src=ROOT/"bot/helper/ext_utils/media_utils.py"
+            cls=next(n for n in ast.parse(src.read_text()).body
+                     if isinstance(n,ast.ClassDef) and n.name=="FFMpeg")
+            async def info(path):
+                data=await mrt.probe(path)
+                return (round(float(data["format"]["duration"])),None,None)
+            env=dict(run_media=mrt.run_media,ospath=os.path,time=time,
+                     get_media_info=info, BinConfig=types.SimpleNamespace(FFMPEG_NAME="ffmpeg"),
+                     LOGGER=__import__("logging").getLogger(__name__),
+                     aiopath=types.SimpleNamespace(exists=AsyncMock(side_effect=os.path.exists)),
+                     time_to_seconds=lambda t:float(t.split(":")[-1]))
+            exec(compile(ast.Module(body=[cls],type_ignores=[]),str(src),"exec"),env)
+            with tempfile.TemporaryDirectory() as d:
+                source=Path(d,"clip.mkv")
+                subprocess.run(["ffmpeg","-v","error","-f","lavfi","-i","testsrc2=s=160x120:d=2",
+                                "-f","lavfi","-i","sine=frequency=1000:duration=2",
+                                "-c:v","libx264","-threads","1","-c:a","aac",str(source)],check=True)
+                original=source.read_bytes()
+                listener=types.SimpleNamespace(is_cancelled=False,subsize=len(original))
+                ffmpeg=env["FFMpeg"](listener)
+                with patch.object(ffmpeg,"_run",wraps=ffmpeg._run) as runner:
+                    result=await ffmpeg.convert_video(str(source),"mp4")
+                    self.assertEqual(runner.await_count,1)
+                    cmd=runner.call_args.args[0]
+                    self.assertEqual(cmd[cmd.index("-c")+1],"copy")
+                    self.assertIn("+faststart",cmd)
+                self.assertEqual(result,str(source.with_suffix(".mp4")))
+                old_meta=await mrt.probe(source)
+                new_meta=await mrt.probe(result)
+                self.assertEqual([x["codec_name"] for x in old_meta["streams"]],
+                                 [x["codec_name"] for x in new_meta["streams"]])
+                self.assertEqual(source.read_bytes(),original)
+                saved=Path(result).read_bytes()
+                self.assertFalse(await ffmpeg.convert_video(str(source),"mp4"))
+                self.assertEqual(Path(result).read_bytes(),saved)
+                subtitle=Path(d,"subtitle.srt")
+                subtitle.write_text("1\n00:00:00,000 --> 00:00:01,000\nTest subtitle\n")
+                unsupported=Path(d,"subtitled.mkv")
+                subprocess.run(["ffmpeg","-v","error","-i",str(source),"-i",str(subtitle),
+                                "-map","0","-map","1:s","-c","copy",str(unsupported)],check=True)
+                data=unsupported.read_bytes()
+                with patch.object(ffmpeg,"_run",wraps=ffmpeg._run) as runner:
+                    self.assertFalse(await ffmpeg.convert_video(str(unsupported),"mp4"))
+                    self.assertEqual(runner.await_count,1)
+                self.assertEqual(unsupported.read_bytes(),data)
+                self.assertFalse(unsupported.with_suffix(".mp4").exists())
+                self.assertFalse(any(p.name.startswith(".remux-") for p in Path(d).iterdir()))
+
     class CacheTests(unittest.IsolatedAsyncioTestCase):
         async def test_ttl_and_lru(self):
             closed=[]

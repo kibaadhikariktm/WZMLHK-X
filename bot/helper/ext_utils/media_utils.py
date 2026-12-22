@@ -553,44 +553,28 @@ class FFMpeg:
             return False
 
     async def convert_video(self, video_file, ext, retry=False):
+        """Remux only: never fall back to transcoding video, audio or subtitles."""
+        from os import link
+        from tempfile import TemporaryDirectory
         self.clear()
+        ext = ext.lower().lstrip(".")
+        if not ext.isalnum():
+            LOGGER.warning(f"Invalid video container: {ext}")
+            return False
+        if self._listener.is_cancelled:
+            return False
         self._total_time = (await get_media_info(video_file))[0]
         base_name = ospath.splitext(video_file)[0]
         output = f"{base_name}.{ext}"
-        if retry:
+        if await aiopath.exists(output):
+            LOGGER.warning(f"Remux skipped: output already exists: {output}")
+            return False
+
+        # Publish only a complete remux; a failed/cancelled conversion must
+        # never delete the original or overwrite another file in a torrent.
+        with TemporaryDirectory(prefix=".remux-", dir=ospath.dirname(video_file) or ".") as temp:
+            staged = ospath.join(temp, f"output.{ext}")
             cmd = [
-                "taskset",
-                "-c",
-                f"{cores}",
-                BinConfig.FFMPEG_NAME,
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-progress",
-                "pipe:1",
-                "-i",
-                video_file,
-                "-map",
-                "0",
-                "-c:v",
-                "libx264",
-                "-c:a",
-                "aac",
-                "-threads",
-                f"{threads}",
-                output,
-            ]
-            if ext == "mp4":
-                cmd[17:17] = ["-c:s", "mov_text"]
-            elif ext == "mkv":
-                cmd[17:17] = ["-c:s", "ass"]
-            else:
-                cmd[17:17] = ["-c:s", "copy"]
-        else:
-            cmd = [
-                "taskset",
-                "-c",
-                f"{cores}",
                 BinConfig.FFMPEG_NAME,
                 "-hide_banner",
                 "-loglevel",
@@ -603,33 +587,30 @@ class FFMpeg:
                 "0",
                 "-c",
                 "copy",
-                "-threads",
-                f"{threads}",
-                output,
             ]
-        if self._listener.is_cancelled:
-            return False
-        code, stderr = await self._run(cmd)
-        if self._listener.is_cancelled:
-            return False
-        if code == 0:
-            return output
-        elif code == -9:
-            self._listener.is_cancelled = True
-            return False
-        else:
-            if await aiopath.exists(output):
-                await remove(output)
-            if not retry:
-                return await self.convert_video(video_file, ext, True)
-            try:
-                stderr = stderr.decode().strip()
-            except Exception:
-                stderr = "Unable to decode the error!"
-            LOGGER.error(
-                f"{stderr}. Something went wrong while converting video, mostly file need specific codec. Path: {video_file}"
+            if ext in ("mp4", "m4v", "mov"):
+                cmd += ["-movflags", "+faststart"]
+            cmd.append(staged)
+            code, stderr = await self._run(cmd)
+            if self._listener.is_cancelled:
+                return False
+            if code == -9:
+                self._listener.is_cancelled = True
+                return False
+            if code == 0 and ospath.isfile(staged) and ospath.getsize(staged) > 0:
+                try:
+                    link(staged, output)
+                except OSError as exc:
+                    LOGGER.warning(f"Could not publish remux: {output}: {exc}")
+                    return False
+                return output
+
+            if isinstance(stderr, bytes):
+                stderr = stderr.decode(errors="replace").strip()
+            LOGGER.warning(
+                f"Remux failed without re-encoding. Original retained: {video_file}. {stderr}"
             )
-        return False
+            return False
 
     async def convert_audio(self, audio_file, ext):
         self.clear()

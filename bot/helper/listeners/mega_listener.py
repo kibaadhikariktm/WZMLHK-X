@@ -1,4 +1,6 @@
+from ..ext_utils.file_filters import for_listener, NO_ELIGIBLE
 from time import time
+from pathlib import Path, PurePosixPath
 from secrets import token_hex
 from aiofiles.os import makedirs
 from asyncio import create_subprocess_exec, subprocess, wait_for
@@ -46,6 +48,8 @@ class MegaAppListener:
         self._is_cleaned = False
         self._last_time = time()
         self._val_last = 0
+        self._offset = 0
+        self._is_folder = False
         mega_tasks[self.gid] = self.temp_path
 
     async def login(self):
@@ -83,6 +87,7 @@ class MegaAppListener:
             if match:
                 size_str = match.group(1)
                 self.name = match.group(2).strip()
+                self._is_folder = size_str == "-"
                 self.size = int(size_str) if size_str.isdigit() else 0
                 break
 
@@ -111,12 +116,57 @@ class MegaAppListener:
         except Exception as e:
             LOGGER.error(f"Mega Cleanup Failed: {e}")
 
+    async def filtered_folder(self, target, filt):
+        if not filt.active or not self._is_folder:
+            return None
+        stdout, _, code = await cmd_exec(
+            ["mega-find", target, "--type=f", "-l", "--show-handles", "--time-format=SHORT"]
+        )
+        if code or not stdout.strip():
+            return None
+        rows = []
+        seen = set()
+        for line in stdout.splitlines():
+            if not line.strip():
+                continue
+            # Same size/date representation as mega-ls -l, with an explicit
+            # cloud handle. Never hand a wildcard-containing filename to mega-get.
+            match = re_search(r"\s(\d+)\s+\S+\s+\d{2}:\d{2}:\d{2}\s+(.+?)\s+<?(H:[A-Za-z0-9_-]+)>?\s*$", line)
+            if not match:
+                LOGGER.info("MEGA file listing format not recognized; post-download filter retained.")
+                return None
+            size, full, handle = match.groups()
+            if not full.startswith(target.rstrip("/") + "/"):
+                return None
+            relative = full[len(target.rstrip("/")) + 1:]
+            parts = relative.split("/")
+            if not relative or any(p in ("", ".", "..") for p in parts) or relative in seen:
+                return None
+            seen.add(relative)
+            if len(seen) > 10000:
+                return None
+            if not filt.match(relative, early=True):
+                rows.append((handle, relative, int(size)))
+        if not rows:
+            raise ValueError(NO_ELIGIBLE)
+        # If there's nothing to skip, retain efficient native folder transfer.
+        if len(rows) == len(seen):
+            self.listener.size = self.size = sum(row[2] for row in rows)
+            return None
+        self.listener.size = self.size = sum(row[2] for row in rows)
+        return rows
+
     async def download(self, path):
         try:
             await self.login()
             await self.create_temp_path()
             await self.import_link()
             target_node = await self.get_metadata_and_target()
+            filt = for_listener(self.listener)
+            if not self._is_folder and self.size > 0 and filt.match(self.name, early=True):
+                await self.listener.on_download_error(NO_ELIGIBLE)
+                return
+            selected = await self.filtered_folder(target_node, filt)
 
             msg, button = await stop_duplicate_check(self.listener)
             if msg:
@@ -157,51 +207,27 @@ class MegaAppListener:
 
             await makedirs(path, exist_ok=True)
 
-            command = ["mega-get", target_node, path]
-
-            self.process = await create_subprocess_exec(
-                *command,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-            )
-
-            while True:
-                if self.listener.is_cancelled:
-                    break
-
-                try:
-                    line_bytes = await wait_for(
-                        self.process.stdout.readuntil(b"\r"), timeout=5
-                    )
-                    line = line_bytes.decode().strip()
-                    if not line:
-                        if self.process.returncode is not None:
-                            break
-                        continue
-                    self._parse_progress(line)
-                except TimeoutError:
-                    await self.update_daemon_status()
-                    if self.process.returncode is not None:
-                        break
-                    continue
-                except Exception:
-                    break
-
-                if self.process.returncode is not None:
-                    break
-
-            await self.process.wait()
-
-            if self.process.returncode == 0:
+            if selected is None:
+                await self.transfer(["mega-get", target_node, path])
+            else:
+                if Path(self.name).name != self.name or self.name in (".", ".."):
+                    raise ValueError("Unsafe MEGA folder name.")
+                root = Path(path, self.name)
+                for handle, relative, size in selected:
+                    if self.listener.is_cancelled:
+                        return
+                    local = root.joinpath(*PurePosixPath(relative).parts)
+                    await makedirs(str(local.parent), exist_ok=True)
+                    self._offset = self.mega_status._downloaded_bytes
+                    await self.transfer(["mega-get", handle, str(local.parent)])
+                    if self.listener.is_cancelled:
+                        return
+                    if not local.is_file() or local.stat().st_size != size:
+                        raise ValueError("MEGA selective download did not produce the expected file.")
+                    self.mega_status._downloaded_bytes = self._offset + size
+            if not self.listener.is_cancelled:
                 await self.cleanup()
                 await self.listener.on_download_complete()
-            else:
-                if self.listener.is_cancelled:
-                    return
-                if self.process.returncode != -9:
-                    await self.listener.on_download_error(
-                        f"MegaCMD exited with {self.process.returncode}"
-                    )
         except Exception as e:
             if self.listener.is_cancelled:
                 return
@@ -210,6 +236,43 @@ class MegaAppListener:
         finally:
             await self.cleanup()
 
+    async def transfer(self, command):
+        self.process = await create_subprocess_exec(
+            *command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        )
+
+        while True:
+            if self.listener.is_cancelled:
+                break
+
+            try:
+                line_bytes = await wait_for(
+                    self.process.stdout.readuntil(b"\r"), timeout=5
+                )
+                line = line_bytes.decode().strip()
+                if not line:
+                    if self.process.returncode is not None:
+                        break
+                    continue
+                self._parse_progress(line)
+            except TimeoutError:
+                await self.update_daemon_status()
+                if self.process.returncode is not None:
+                    break
+                continue
+            except Exception:
+                break
+
+            if self.process.returncode is not None:
+                break
+
+        await self.process.wait()
+
+        if not self.listener.is_cancelled and self.process.returncode != 0:
+            raise RuntimeError(f"MegaCMD exited with {self.process.returncode}")
+
     def _parse_progress(self, line):
         multipliers = {"K": 1024, "M": 1024**2, "G": 1024**3, "T": 1024**4, "B": 1}
         match = re_search(r"\(([\d\.]+)/([\d\.]+)\s([KMGT]?B)", line)
@@ -217,7 +280,7 @@ class MegaAppListener:
             dl_val = float(match.group(1))
             unit_char = (match.group(3))[0].upper()
             mult = multipliers.get(unit_char, 1)
-            self.mega_status._downloaded_bytes = int(dl_val * mult)
+            self.mega_status._downloaded_bytes = self._offset + int(dl_val * mult)
 
             if not self.listener.size or self.listener.size == 0:
                 total_val = float(match.group(2))
@@ -237,7 +300,7 @@ class MegaAppListener:
         try:
             stdout, _, _ = await cmd_exec(["mega-transfers", "--col-separator=|"])
             for line in stdout.splitlines():
-                if self.gid in line:
+                if self.gid in line or f"{self.listener.dir}/" in line:
                     parts = line.split("|")
                     if len(parts) > 1:
                         self.mega_tags.add(parts[1].strip())
@@ -264,7 +327,7 @@ class MegaAppListener:
         try:
             stdout, _, _ = await cmd_exec(["mega-transfers"])
             for line in stdout.splitlines():
-                if self.gid in line:
+                if self.gid in line or f"{self.listener.dir}/" in line:
                     parts = line.split()
                     if (
                         len(parts) > 1

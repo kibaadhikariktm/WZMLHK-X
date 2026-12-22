@@ -1,3 +1,4 @@
+from ...ext_utils.file_filters import filter_contents, NO_ELIGIBLE
 from secrets import token_hex
 
 from .... import (
@@ -21,7 +22,14 @@ async def add_direct_download(listener, path):
     if not (contents := details.get("contents")):
         await listener.on_download_error("There is nothing to download!")
         return
-    listener.size = details["total_size"]
+    try:
+        contents, listener.size = filter_contents(listener, contents, details["total_size"])
+    except ValueError as exc:
+        await listener.on_download_error(str(exc))
+        return
+    if not contents:
+        await listener.on_download_error(NO_ELIGIBLE)
+        return
 
     if not listener.name:
         listener.name = details["title"]

@@ -1,3 +1,4 @@
+from ..ext_utils.file_filters import for_listener, NO_ELIGIBLE
 from asyncio import gather, sleep
 from html import escape
 from functools import wraps
@@ -36,6 +37,7 @@ from ..ext_utils.db_handler import database
 from ..ext_utils.files_utils import (
     clean_download,
     clean_target,
+    clean_unwanted,
     create_recursive_symlink,
     get_path_size,
     join_files,
@@ -303,13 +305,24 @@ class TaskListener(TaskConfig):
         if self.seed:
             up_dir = self.up_dir = f"{self.dir}10000"
             up_path = f"{self.up_dir}/{self.name}"
-            await create_recursive_symlink(self.dir, self.up_dir)
+            await create_recursive_symlink(self.dir, self.up_dir, getattr(self, "excluded_torrent_paths", None))
+            if getattr(self, "auto_filtered", False):
+                await clean_unwanted(self.up_dir)
             LOGGER.info(f"Shortcut created: {dl_path} -> {up_path}")
         else:
             up_dir = self.dir
             up_path = dl_path
 
-        await remove_excluded_files(self.up_dir or self.dir, self.excluded_extensions)
+        try:
+            kept = await remove_excluded_files(self.up_dir or self.dir, for_listener(self),
+                                               preserve=bool((self.extract and not self.is_nzb) or self.join))
+        except Exception as exc:
+            await self.on_upload_error(str(exc))
+            return
+        if not kept or not await aiopath.exists(up_path):
+            await self.on_upload_error(NO_ELIGIBLE)
+            return
+        self.size = await get_path_size(up_dir)
 
         if not Config.QUEUE_ALL:
             async with queue_dict_lock:
@@ -319,6 +332,16 @@ class TaskListener(TaskConfig):
 
         if self.join and not self.is_file:
             await join_files(up_path)
+            if not self.extract:
+                try:
+                    kept = await remove_excluded_files(up_dir, for_listener(self))
+                except Exception as exc:
+                    await self.on_upload_error(str(exc))
+                    return
+                if not kept:
+                    await self.on_upload_error(NO_ELIGIBLE)
+                    return
+                self.size = await get_path_size(up_dir)
 
         if self.extract and not self.is_nzb:
             up_path = await self.proceed_extract(up_path, gid)
@@ -328,7 +351,15 @@ class TaskListener(TaskConfig):
             self.name = up_path.replace(f"{up_dir}/", "").split("/", 1)[0]
             self.size = await get_path_size(up_dir)
             self.clear()
-            await remove_excluded_files(up_dir, self.excluded_extensions)
+            try:
+                kept = await remove_excluded_files(up_dir, for_listener(self))
+            except Exception as exc:
+                await self.on_upload_error(str(exc))
+                return
+            if not kept:
+                await self.on_upload_error(NO_ELIGIBLE)
+                return
+            self.size = await get_path_size(up_dir)
 
         if self.ffmpeg_cmds:
             up_path = await self.proceed_ffmpeg(

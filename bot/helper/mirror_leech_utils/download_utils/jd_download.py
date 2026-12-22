@@ -1,4 +1,6 @@
+from ...ext_utils.file_filters import for_listener, NO_ELIGIBLE
 from asyncio import wait_for, Event, sleep
+from contextlib import suppress
 from functools import partial
 from pyrogram.enums import ButtonStyle
 from pyrogram.filters import regex, user
@@ -116,6 +118,31 @@ async def get_jd_download_directory():
         "org.jdownloader.settings.GeneralSettings", None, "DefaultDownloadFolder"
     )
     return f"/{res.strip('/')}/"
+
+
+async def filter_jd_links(listener, package_ids):
+    filt = for_listener(listener)
+    if not filt.active:
+        return package_ids
+    grabber = jdownloader.device.linkgrabber
+    rows = await grabber.query_links([{"packageUUIDs": package_ids,
+                                      "maxResults": -1, "startAt": 0, "bytesTotal": True}])
+    if not rows or any(not row.get("name") or not row.get("uuid") for row in rows):
+        raise MYJDException("Could not verify JDownloader file list for filtering.")
+    kept = [row for row in rows if not filt.match(row["name"], early=True)]
+    if not kept:
+        raise MYJDException(NO_ELIGIBLE)
+    keep_ids = {row["uuid"] for row in kept}
+    rejected = [row["uuid"] for row in rows if row["uuid"] not in keep_ids]
+    if rejected:
+        await grabber.remove_links(rejected)
+        fresh = await grabber.query_links([{"packageUUIDs": package_ids, "maxResults": -1, "startAt": 0, "bytesTotal": True}])
+        if {row["uuid"] for row in fresh} != keep_ids:
+            raise MYJDException("Could not verify JDownloader file exclusions.")
+    sizes = [int(row.get("bytesTotal", -1)) for row in kept]
+    if all(n >= 0 for n in sizes):
+        listener.size = sum(sizes)
+    return package_ids
 
 
 async def add_jd_download(listener, path):
@@ -254,6 +281,7 @@ async def add_jd_download(listener, path):
                 )
 
         listener.name = listener.name or name
+        await filter_jd_links(listener, online_packages)
 
         msg, button = await stop_duplicate_check(listener)
         if msg:
@@ -310,6 +338,7 @@ async def add_jd_download(listener, path):
             async with jd_listener_lock:
                 jd_downloads[gid]["ids"] = online_packages
 
+        await filter_jd_links(listener, online_packages)
         await jdownloader.device.linkgrabber.move_to_downloadlist(
             package_ids=online_packages
         )
@@ -352,6 +381,9 @@ async def add_jd_download(listener, path):
             if listener.multi <= 1:
                 await send_status_message(listener.message)
     except (Exception, MYJDException) as e:
+        if for_listener(listener).active and "online_packages" in locals() and online_packages:
+            with suppress(Exception):
+                await jdownloader.device.linkgrabber.remove_links(package_ids=online_packages)
         await listener.on_download_error(f"{e}".strip())
         async with jd_listener_lock:
             if gid in jd_downloads:

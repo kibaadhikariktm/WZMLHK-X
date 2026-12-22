@@ -1,3 +1,4 @@
+from html import escape
 from asyncio import (
     create_subprocess_exec,
     create_subprocess_shell,
@@ -107,7 +108,7 @@ async def get_buttons(key=None, edit_type=None, edit_mode=False):
                 "TG_PROXY",
             ]:
                 msg += "Restart required for this edit to take effect! You will not see the changes in bot vars, the edit will be in database only!\n\n"
-            msg += f"Send a valid value for {key}. Current value is '{Config.get(key)}'. Timeout: 60 sec"
+            msg += f"Send a valid value for {key}. Current value is '{escape(str(Config.get(key)))}'. Timeout: 60 sec"
         elif edit_type == "ariavar":
             buttons.data_button("Back", "botset aria")
             if key != "newkey":
@@ -285,7 +286,15 @@ async def update_buttons(message, key=None, edit_type=None, edit_mode=False):
 async def edit_variable(_, message, pre_message, key):
     handler_dict[message.chat.id] = False
     value = message.text
-    if key == "QUEUE_FCFS":
+    if key in ("FILE_BLACKLIST_KEYWORDS", "FILE_BLACKLIST_REGEX"):
+        if key == "FILE_BLACKLIST_REGEX":
+            from ..helper.ext_utils.file_filters import FileFilter
+            try:
+                FileFilter(regexes=value)
+            except ValueError as exc:
+                await send_message(message, escape(str(exc)))
+                return await update_buttons(pre_message, "var")
+    elif key == "QUEUE_FCFS":
         if value.strip().lower() not in ("true", "false"):
             await send_message(message, "Enter True or False for QUEUE_FCFS.")
             return await update_buttons(pre_message, "var")
@@ -343,17 +352,11 @@ async def edit_variable(_, message, pre_message, key):
                 f"gunicorn -k uvicorn.workers.UvicornWorker -w 1 web.wserver:app --bind 0.0.0.0:{value}"
             )
     elif key == "EXCLUDED_EXTENSIONS":
-        fx = value.split()
-        excluded_extensions.clear()
-        excluded_extensions.extend(["aria2", "!qB"])
-        for x in fx:
-            x = x.lstrip(".")
-            excluded_extensions.append(x.strip().lower())
+        from ..helper.ext_utils.file_filters import extensions
+        excluded_extensions[:] = extensions(["aria2", "!qB"] + extensions(value))
     elif key == "BLACKLISTED_KEYWORDS":
-        kw_list = value.split()
-        blacklisted_keywords.clear()
-        for x in kw_list:
-            blacklisted_keywords.append(x.strip().lower())
+        from ..helper.ext_utils.file_filters import words
+        blacklisted_keywords[:] = words(value)
     elif key == "GDRIVE_ID":
         if drives_names and drives_names[0] == "Main":
             drives_ids[0] = value
@@ -705,6 +708,8 @@ async def edit_bot_settings(client, query):
                     )
         elif data[2] == "RSS_SIZE_LIMIT":
             value = 0
+        elif data[2] == "BLACKLISTED_KEYWORDS":
+            blacklisted_keywords.clear()
         elif data[2] == "EXCLUDED_EXTENSIONS":
             excluded_extensions.clear()
             excluded_extensions.extend(["aria2", "!qB"])
@@ -745,6 +750,12 @@ async def edit_bot_settings(client, query):
             auth_chats.clear()
         elif data[2] == "SUDO_USERS":
             sudo_users.clear()
+        if data[2] == "BLACKLISTED_KEYWORDS":
+            from ..helper.ext_utils.file_filters import words
+            blacklisted_keywords[:] = words(value)
+        elif data[2] == "EXCLUDED_EXTENSIONS":
+            from ..helper.ext_utils.file_filters import extensions
+            excluded_extensions[:] = extensions(["aria2", "!qB"] + extensions(value))
         Config.set(data[2], value)
         await update_buttons(message, "var")
         if data[2] == "DATABASE_URL":

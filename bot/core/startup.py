@@ -254,16 +254,10 @@ async def update_variables():
         for id_ in aid:
             sudo_users.append(int(id_.strip()))
 
-    if Config.EXCLUDED_EXTENSIONS:
-        fx = Config.EXCLUDED_EXTENSIONS.split()
-        for x in fx:
-            x = x.lstrip(".")
-            excluded_extensions.append(x.strip().lower())
+    from ..helper.ext_utils.file_filters import extensions, words
+    excluded_extensions[:] = extensions(["aria2", "!qB"] + extensions(Config.EXCLUDED_EXTENSIONS))
+    blacklisted_keywords[:] = words(Config.BLACKLISTED_KEYWORDS)
 
-    if Config.BLACKLISTED_KEYWORDS:
-        kw_list = Config.BLACKLISTED_KEYWORDS.split()
-        for x in kw_list:
-            blacklisted_keywords.append(x.strip().lower())
 
     if Config.GDRIVE_ID:
         drives_names.append("Main")

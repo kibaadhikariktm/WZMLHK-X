@@ -394,7 +394,20 @@ class Mirror(TaskListener):
             and not is_gdrive_id(self.link)
             and not is_mega_link(self.link)
         ):
-            content_type = await get_content_type(self.link)
+            from ..helper.ext_utils.file_filters import for_listener, NO_ELIGIBLE
+            filt = for_listener(self)
+            if filt.active:
+                content_type, source_name = await get_content_type(self.link, include_filename=True)
+                try:
+                    if (source_name and not source_name.lower().endswith(".torrent")
+                            and filt.match(source_name, early=True)):
+                        await self.on_download_error(NO_ELIGIBLE)
+                        return
+                except ValueError as exc:
+                    await self.on_download_error(str(exc))
+                    return
+            else:
+                content_type = await get_content_type(self.link)
             if content_type is None or re_match(r"text/html|text/plain", content_type):
                 try:
                     self.link = await sync_to_async(direct_link_generator, self.link)

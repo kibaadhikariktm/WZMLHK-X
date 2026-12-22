@@ -1,3 +1,7 @@
+from asyncio import sleep
+from time import monotonic
+from contextlib import suppress
+from urllib.parse import urlsplit
 from aiofiles.os import remove, path as aiopath
 from aiofiles import open as aiopen
 from base64 import b64encode
@@ -8,10 +12,13 @@ from .... import task_dict_lock, task_dict, LOGGER
 from ....core.config_manager import Config
 from ....core.torrent_manager import TorrentManager, is_metadata, aria2_name
 from ...ext_utils.bot_utils import bt_selection_buttons
+from ...ext_utils.file_filters import for_listener, NO_ELIGIBLE
+from ...ext_utils.torrent_filters import filter_aria
 from ...ext_utils.task_manager import (
     check_running_tasks,
     stop_duplicate_check,
     check_blacklisted_keywords,
+    limit_checker,
 )
 from ...mirror_leech_utils.status_utils.aria2_status import Aria2Status
 from ...telegram_helper.message_utils import send_status_message, send_message
@@ -48,6 +55,20 @@ async def add_aria2_download(listener, dpath, header, ratio, seed_time):
     if TORRENT_TIMEOUT := Config.TORRENT_TIMEOUT:
         a2c_opt["bt-stop-timeout"] = f"{TORRENT_TIMEOUT}"
 
+    filt = for_listener(listener)
+    if filt.active:
+        # A known torrent can be safely paused through the metadata hand-off.
+        is_torrent = (listener.link.lower().startswith("magnet:")
+                      or urlsplit(listener.link).path.lower().endswith(".torrent")
+                      or await aiopath.exists(listener.link))
+        if is_torrent:
+            await _add_filtered_torrent(listener, dpath, a2c_opt)
+            return
+        if listener.name and filt.match(listener.name, early=True):
+            await listener.on_download_error(NO_ELIGIBLE)
+            return
+        # Also pause torrents discovered through a URL with no .torrent suffix.
+        a2c_opt["pause-metadata"] = "true"
     add_to_queue, event = await check_running_tasks(listener)
     if add_to_queue:
         if listener.link.startswith("magnet:"):
@@ -130,3 +151,104 @@ async def add_aria2_download(listener, dpath, header, ratio, seed_time):
 
         await TorrentManager.aria2.unpause(new_gid)
         LOGGER.info(f"Start Queued Download from Aria2c: {name}. Gid: {new_gid}")
+
+
+async def _add_filtered_torrent(listener, dpath, options):
+    api = TorrentManager.aria2
+    current = None
+    started = False
+    listener.filter_metadata_managed = True
+    listener.filter_preparing = True
+    try:
+        queued, event = await check_running_tasks(listener)
+        options = dict(options, pause="true", **{"pause-metadata": "true"})
+        if await aiopath.exists(listener.link):
+            async with aiopen(listener.link, "rb") as tf:
+                encoded = b64encode(await tf.read()).decode()
+            current = await api.jsonrpc("addTorrent", [encoded, [], options])
+        else:
+            current = await api.addUri(uris=[listener.link], options=options)
+        download = await api.tellStatus(current)
+        if download.get("errorMessage"):
+            raise ValueError(download["errorMessage"])
+        async with task_dict_lock:
+            task_dict[listener.mid] = Aria2Status(listener, current, queued=queued)
+        await listener.on_download_start()
+        if listener.multi <= 1 and not listener.is_rss:
+            await send_status_message(listener.message)
+        if queued:
+            await event.wait()
+            if listener.is_cancelled:
+                return
+            async with task_dict_lock:
+                task_dict[listener.mid].queued = False
+        def has_manifest(row):
+            return bool(row.get("bittorrent", {}).get("info") and not is_metadata(row)
+                        and row.get("files") and all(f.get("path") for f in row["files"]))
+        if not has_manifest(download):
+            if await aiopath.exists(listener.link):
+                raise ValueError("aria2 did not expose a paused torrent file list.")
+            await api.unpause(current)
+            deadline = monotonic() + max(120, int(Config.TORRENT_TIMEOUT or 600))
+            while monotonic() < deadline and not listener.is_cancelled:
+                download = await api.tellStatus(current)
+                if new := download.get("followedBy", []):
+                    current = new[0]
+                    download = await api.tellStatus(current)
+                if download.get("status") in ("error", "removed"):
+                    raise ValueError(download.get("errorMessage") or "Torrent metadata failed.")
+                if has_manifest(download) and download.get("status") == "paused":
+                    break
+                if "bittorrent" in download and not is_metadata(download) and download.get("status") == "active":
+                    await api.forcePause(current)
+                    raise ValueError("aria2 did not honor pause-metadata; torrent stopped.")
+                await sleep(0.5)
+            else:
+                if listener.is_cancelled:
+                    return
+                raise ValueError("Torrent metadata timed out.")
+        if listener.is_cancelled:
+            return
+        if download.get("status") != "paused":
+            await api.forcePause(current)
+            raise ValueError("aria2 torrent was not paused before file selection.")
+        listener.is_torrent = True
+        listener.name = listener.name or aria2_name(download)
+        await filter_aria(api, current, listener, download.get("dir", dpath))
+        if listener.is_cancelled:
+            return
+        blocked, _ = await check_blacklisted_keywords(listener, aria2_name(download))
+        if blocked:
+            raise ValueError("Torrent name contains a blacklisted keyword.")
+        msg, button = await stop_duplicate_check(listener)
+        if msg:
+            await listener.on_download_error(msg, button)
+            return
+        if not (Config.BASE_URL and listener.select):
+            if error := await limit_checker(listener):
+                await listener.on_download_error(error, is_limit=True)
+                return
+        # The status adapter otherwise follows the metadata GID itself.
+        async with task_dict_lock:
+            task = task_dict.get(listener.mid)
+            if task is None:
+                return
+            task._gid = current
+        listener.filter_preparing = False
+        if Config.BASE_URL and listener.select:
+            await send_message(listener.message,
+                "Excluded files have been deselected. Choose any additional files, then press Done Selecting.",
+                bt_selection_buttons(current))
+        else:
+            await api.unpause(current)
+        started = True
+    except Exception as exc:
+        if not listener.is_cancelled:
+            await listener.on_download_error(str(exc))
+    finally:
+        listener.filter_preparing = False
+        if not started and current:
+            with suppress(Exception):
+                await TorrentManager.aria2_remove(await api.tellStatus(current))
+        if await aiopath.exists(listener.link):
+            await remove(listener.link)

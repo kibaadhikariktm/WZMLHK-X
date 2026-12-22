@@ -7,8 +7,9 @@ LOGGER = getLogger(__name__)
 
 
 class GoogleDriveCount(GoogleDriveHelper):
-    def __init__(self):
+    def __init__(self, file_filter=None):
         super().__init__()
+        self._file_filter = file_filter
 
     def count(self, link, user_id):
         try:
@@ -52,19 +53,21 @@ class GoogleDriveCount(GoogleDriveHelper):
         else:
             if mime_type is None:
                 mime_type = "File"
-            self.total_files += 1
-            self._gdrive_file(meta)
+            if not self._file_filter or not self._file_filter.match(name):
+                self.total_files += 1
+                self._gdrive_file(meta)
         return name, mime_type, self.proc_bytes, self.total_files, self.total_folders
 
     def _gdrive_file(self, filee):
         size = int(filee.get("size", 0))
         self.proc_bytes += size
 
-    def _gdrive_directory(self, drive_folder):
+    def _gdrive_directory(self, drive_folder, prefix=""):
         files = self.get_files_by_folder_id(drive_folder["id"])
         if len(files) == 0:
             return
         for filee in files:
+            display_name = filee["name"]
             shortcut_details = filee.get("shortcutDetails")
             if shortcut_details is not None:
                 mime_type = shortcut_details["targetMimeType"]
@@ -74,7 +77,7 @@ class GoogleDriveCount(GoogleDriveHelper):
                 mime_type = filee.get("mimeType")
             if mime_type == self.G_DRIVE_DIR_MIME_TYPE:
                 self.total_folders += 1
-                self._gdrive_directory(filee)
-            else:
+                self._gdrive_directory(filee, f"{prefix}/{display_name}".lstrip("/"))
+            elif not self._file_filter or not self._file_filter.match(f"{prefix}/{display_name}".lstrip("/")):
                 self.total_files += 1
                 self._gdrive_file(filee)

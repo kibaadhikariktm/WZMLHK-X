@@ -1,3 +1,4 @@
+from ...ext_utils.file_filters import for_listener, NO_ELIGIBLE
 from asyncio import sleep
 from secrets import token_hex
 from aiofiles.os import remove as aioremove, path as aiopath
@@ -19,9 +20,10 @@ from ...mirror_leech_utils.status_utils.seedr_status import SeedrStatus
 from ...telegram_helper.message_utils import send_status_message
 
 
-async def _build_contents(seedr_client, torrent_download_dir):
+async def _build_contents(seedr_client, torrent_download_dir, listener=None):
     contents = []
     total_size = 0
+    filt = for_listener(listener) if listener is not None else None
 
     async def walk(folder_id, prefix=""):
         nonlocal total_size
@@ -29,6 +31,8 @@ async def _build_contents(seedr_client, torrent_download_dir):
         for folder in result.get("folders", []):
             await walk(folder["id"], f"{prefix}/{folder['name']}")
         for file_ in result.get("files", []):
+            if filt and filt.match(f"{prefix}/{file_['name']}".lstrip("/"), early=True):
+                continue
             url = await seedr_client.fetch_file(file_["folder_file_id"])
             file_size = int(file_.get("size", 0) or 0)
             total_size += file_size
@@ -195,9 +199,9 @@ async def add_seedr_download(listener, path):
             await _delete_seedr_folder(seedr_client, torrent_download_dir)
             return
 
-        contents, total_size = await _build_contents(seedr_client, torrent_download_dir)
+        contents, total_size = await _build_contents(seedr_client, torrent_download_dir, listener)
         if not contents:
-            raise ValueError("Seedr torrent has no files to download!")
+            raise ValueError(NO_ELIGIBLE)
 
         for item in contents:
             file_path = f"{item['path']}/{item['filename']}".strip("/")

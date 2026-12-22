@@ -15,6 +15,9 @@ from ..helper.ext_utils.bot_utils import (
     new_task,
 )
 from ..helper.ext_utils.status_utils import get_task_by_gid, MirrorStatus
+from ..helper.ext_utils.file_filters import for_listener
+from ..helper.ext_utils.torrent_filters import filter_qbit, filter_aria
+from ..helper.ext_utils.task_manager import limit_checker
 from ..helper.telegram_helper.message_utils import (
     send_message,
     send_status_message,
@@ -69,26 +72,23 @@ async def select(_, message):
             "Task should be in download or pause (incase message deleted by wrong) or queued status (incase you have used torrent or nzb file)!",
         )
         return
+    if getattr(task.listener, "filter_preparing", False):
+        await send_message(message, "Wait for metadata and automatic file filtering to finish.")
+        return
     if task.name().startswith("[METADATA]") or task.name().startswith("Trying"):
         await send_message(message, "Try after downloading metadata finished!")
         return
 
     try:
+        await task.update()
+        id_ = task.hash() if task.listener.is_qbit else task.gid()
         if not task.queued:
-            await task.update()
-            id_ = task.gid()
             if task.listener.is_nzb:
                 await sabnzbd_client.pause_job(id_)
             elif task.listener.is_qbit:
-                id_ = task.hash()
                 await TorrentManager.qbittorrent.torrents.stop([id_])
             else:
-                try:
-                    await TorrentManager.aria2.forcePause(id_)
-                except Exception as e:
-                    LOGGER.error(
-                        f"{e} Error in pause, this mostly happens after abuse aria2"
-                    )
+                await TorrentManager.aria2.forcePause(id_)
         task.listener.select = True
     except Exception:
         await send_message(message, "This is not a bittorrent or sabnzbd task!")
@@ -116,15 +116,32 @@ async def confirm_selection(_, query):
     elif data[1] == "done":
         await query.answer()
         id_ = data[3]
+        if getattr(task.listener, "filter_preparing", False):
+            await send_message(message, "Automatic file filtering is still in progress.")
+            return
+        if for_listener(task.listener).active and hasattr(task, "seeding") and not task.queued:
+            if await task.status() != MirrorStatus.STATUS_PAUSED:
+                await send_message(message, "Torrent is no longer paused.")
+                return
         if hasattr(task, "seeding"):
             if task.listener.is_qbit:
                 tor_info = (
                     await TorrentManager.qbittorrent.torrents.info(hashes=[id_])
                 )[0]
                 path = tor_info.content_path.rsplit("/", 1)[0]
-                res = await TorrentManager.qbittorrent.torrents.files(id_)
+                try:
+                    res = await filter_qbit(TorrentManager.qbittorrent.torrents, id_, task.listener)
+                except ValueError as exc:
+                    await send_message(message, str(exc))
+                    return
+                if task.listener.is_cancelled:
+                    return
+                if for_listener(task.listener).active:
+                    if error := await limit_checker(task.listener):
+                        await send_message(message, error)
+                        return
                 for f in res:
-                    if f.priority == 0:
+                    if f.priority == 0 and not (task.listener.seed and for_listener(task.listener).active):
                         f_paths = [f"{path}/{f.name}", f"{path}/{f.name}.!qB"]
                         for f_path in f_paths:
                             if await aiopath.exists(f_path):
@@ -135,9 +152,20 @@ async def confirm_selection(_, query):
                 if not task.queued:
                     await TorrentManager.qbittorrent.torrents.start([id_])
             else:
-                res = await TorrentManager.aria2.getFiles(id_)
+                try:
+                    res = await filter_aria(TorrentManager.aria2, id_, task.listener, task.listener.dir)
+                except ValueError as exc:
+                    await send_message(message, str(exc))
+                    return
+                if task.listener.is_cancelled:
+                    return
+                if for_listener(task.listener).active:
+                    if error := await limit_checker(task.listener):
+                        await send_message(message, error)
+                        return
                 for f in res:
-                    if f["selected"] == "false" and await aiopath.exists(f["path"]):
+                    if (f["selected"] == "false" and not (task.listener.seed and for_listener(task.listener).active)
+                            and await aiopath.exists(f["path"])):
                         try:
                             await remove(f["path"])
                         except Exception:

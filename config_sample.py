@@ -18,6 +18,12 @@ STATUS_UPDATE_INTERVAL = 15
 FILELION_API = ""
 STREAMWISH_API = ""
 EXCLUDED_EXTENSIONS = ""
+# Optional early file filtering. Legacy task blacklist below still blocks tasks.
+EXCLUDE_BEFORE_DOWNLOAD = False
+# Space/comma-separated literal filename keywords (case-insensitive).
+FILE_BLACKLIST_KEYWORDS = ""
+# One regex per line, applied to filename and relative path; case-insensitive.
+FILE_BLACKLIST_REGEX = ""
 BLACKLISTED_KEYWORDS = (
     "hdcam camrip hdtc hdts predvd hc-hd 2160phd 1080phd 720phd hd-cam cam-rip telesync"
 )

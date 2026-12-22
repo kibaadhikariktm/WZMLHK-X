@@ -1,3 +1,4 @@
+from ...ext_utils.file_filters import for_listener, NO_ELIGIBLE
 from secrets import token_hex
 
 from .... import task_dict, task_dict_lock, LOGGER
@@ -15,14 +16,18 @@ from ...telegram_helper.message_utils import send_status_message
 
 
 async def add_gd_download(listener, path):
-    drive = GoogleDriveCount()
-    name, mime_type, listener.size, _, _ = await sync_to_async(
+    filt = for_listener(listener)
+    drive = GoogleDriveCount(filt if filt.active else None)
+    name, mime_type, listener.size, file_count, _ = await sync_to_async(
         drive.count, listener.link, listener.user_id
     )
     if mime_type is None:
         await listener.on_download_error(name)
         return
 
+    if filt.active and (not file_count or (mime_type != "Folder" and filt.match(listener.name or name, early=True))):
+        await listener.on_download_error(NO_ELIGIBLE)
+        return
     listener.name = listener.name or name
     gid = token_hex(5)
 

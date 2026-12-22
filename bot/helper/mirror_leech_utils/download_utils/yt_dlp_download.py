@@ -1,3 +1,4 @@
+from ...ext_utils.file_filters import for_listener, NO_ELIGIBLE
 from logging import getLogger
 from os import path as ospath, listdir
 from re import search as re_search
@@ -303,6 +304,22 @@ class YoutubeDLHelper:
 
         if qual.startswith("ba/b"):
             self._listener.name = f"{base_name}{self._ext}"
+
+        filt = for_listener(self._listener)
+        if filt.active and not self.is_playlist and not self.opts.get("download_ranges"):
+            # Filename rules are evaluated only against the intended final
+            # output, never against the separately downloaded audio/video streams.
+            name = self._listener.name
+            merge = self.opts.get("merge_output_format")
+            if isinstance(merge, str) and merge.isalnum():
+                name = ospath.splitext(name)[0] + "." + merge
+            try:
+                if filt.match(name, early=True):
+                    await self._listener.on_download_error(NO_ELIGIBLE)
+                    return
+            except ValueError as exc:
+                await self._listener.on_download_error(str(exc))
+                return
 
         if self.opts["writethumbnail"]:
             self.opts["postprocessors"].append(

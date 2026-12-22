@@ -1,3 +1,5 @@
+from contextlib import suppress
+from ...ext_utils.file_filters import for_listener, NO_ELIGIBLE
 from aiofiles.os import remove, path as aiopath
 from asyncio import gather, sleep
 from sabnzbdapi.exception import NotLoggedIn, LoginFailed
@@ -10,7 +12,7 @@ from .... import (
 )
 from ....core.config_manager import Config
 from ...ext_utils.task_manager import check_running_tasks, stop_duplicate_check
-from ...listeners.nzb_listener import on_download_start
+from ...listeners.nzb_listener import on_download_start, _remove_job
 from ...ext_utils.db_handler import database
 from ...ext_utils.bot_utils import bt_selection_buttons
 from ...mirror_leech_utils.status_utils.nzb_status import SabnzbdStatus
@@ -79,13 +81,14 @@ async def add_nzb(listener, path):
             url = None
             nzbpath = listener.link
         add_to_queue, event = await check_running_tasks(listener)
+        filt = for_listener(listener)
         res = await sabnzbd_client.add_uri(
             url,
             nzbpath,
             listener.name,
             listener.extract if isinstance(listener.extract, str) else "",
             f"{listener.mid}",
-            priority=-2 if add_to_queue else 0,
+            priority=-2 if add_to_queue or filt.active else 0,
             pp=3 if listener.extract else 1,
         )
         if not res["status"]:
@@ -137,6 +140,48 @@ async def add_nzb(listener, path):
 
         await listener.on_download_start()
 
+        if filt.active:
+            if add_to_queue:
+                await event.wait()
+                if listener.is_cancelled:
+                    return
+                async with task_dict_lock:
+                    task_dict[listener.mid].queued = False
+            # Some NZB URLs expose their file list only after the index is fetched.
+            rows = []
+            for _ in range(20):
+                if listener.is_cancelled:
+                    return
+                try:
+                    rows = (await sabnzbd_client.get_files(job_id)).get("files", [])
+                except Exception:
+                    rows = []
+                if rows:
+                    break
+                await sleep(0.5)
+            if rows:
+                rejected = [f["nzf_id"] for f in rows if f.get("filename")
+                    and not f["filename"].lower().endswith((".par", ".par2"))
+                    and filt.match(f["filename"], early=True, preserve=True)]
+                if len(rejected) == len(rows):
+                    await _remove_job(job_id, listener.mid)
+                    await listener.on_download_error(NO_ELIGIBLE)
+                    return
+                if rejected:
+                    await sabnzbd_client.remove_file(job_id, rejected)
+                    remaining = (await sabnzbd_client.get_files(job_id)).get("files", [])
+                    if {f["nzf_id"] for f in remaining} != {f["nzf_id"] for f in rows} - set(rejected):
+                        raise ValueError("Could not verify NZB file exclusions; job left paused.")
+            if Config.BASE_URL and listener.select:
+                await send_message(listener.message,
+                    "Excluded files have been deselected. Choose additional files, then press Done Selecting.",
+                    bt_selection_buttons(job_id))
+            else:
+                await sabnzbd_client.resume_job(job_id)
+                if listener.multi <= 1:
+                    await send_status_message(listener.message)
+            return
+
         if Config.BASE_URL and listener.select:
             if url and name.startswith("Trying"):
                 metamsg = "Fetching URL, wait then you can select files. Use nzb file to avoid this wait."
@@ -173,6 +218,9 @@ async def add_nzb(listener, path):
                 f"Start Queued Download from Sabnzbd: {name} - Job_id: {job_id}"
             )
     except Exception as e:
+        if "job_id" in locals() and for_listener(listener).active:
+            with suppress(Exception):
+                await _remove_job(job_id, listener.mid)
         await listener.on_download_error(f"{e}")
     finally:
         if nzbpath and await aiopath.exists(listener.link):

@@ -41,3 +41,4 @@ uvloop
 xattr
 yt-dlp[default,curl-cffi]
 rapidfuzz
+regex

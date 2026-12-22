@@ -235,13 +235,31 @@ def get_size_bytes(size):
     return size
 
 
-async def get_content_type(url):
+async def get_content_type(url, include_filename=False):
+    from email.message import Message
+    from mimetypes import guess_type
+    from urllib.parse import unquote, urlsplit
+
     try:
-        async with AsyncClient() as client:
-            response = await client.get(url, allow_redirects=True, verify=False)
-            return response.headers.get("Content-Type")
+        async with AsyncClient(follow_redirects=True, timeout=10) as client:
+            async with client.stream("GET", url) as response:
+                content_type = response.headers.get("Content-Type")
+                if not include_filename:
+                    return content_type
+                filename = None
+                if response.is_success:
+                    header = response.headers.get("Content-Disposition")
+                    if header:
+                        message = Message()
+                        message["Content-Disposition"] = header
+                        filename = message.get_filename()
+                    elif content_type:
+                        name = unquote(urlsplit(str(response.url)).path.rsplit("/", 1)[-1])
+                        if guess_type(name)[0] == content_type.split(";", 1)[0].strip().lower():
+                            filename = name
+                return content_type, filename
     except Exception:
-        return None
+        return (None, None) if include_filename else None
 
 
 def update_user_ldata(id_, key, value):

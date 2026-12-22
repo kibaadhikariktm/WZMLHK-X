@@ -199,13 +199,16 @@ def get_base_name(orig_path):
         raise NotSupportedExtractionArchive("File format not supported for extraction")
 
 
-async def create_recursive_symlink(source, destination):
+async def create_recursive_symlink(source, destination, excluded=None, root=None):
+    root = source if root is None else root
+    if excluded and ospath.relpath(source, root).replace(ospath.sep, "/") in excluded:
+        return
     if ospath.isdir(source):
         await aiomakedirs(destination, exist_ok=True)
         for item in await listdir(source):
             item_source = ospath.join(source, item)
             item_dest = ospath.join(destination, item)
-            await create_recursive_symlink(item_source, item_dest)
+            await create_recursive_symlink(item_source, item_dest, excluded, root)
     elif ospath.isfile(source):
         try:
             await symlink(source, destination)
@@ -224,13 +227,22 @@ def get_mime_type(file_path):
     return mime_type
 
 
-async def remove_excluded_files(fpath, ee):
+async def remove_excluded_files(fpath, ee, preserve=False):
+    from .file_filters import FileFilter
+
+    filt = ee if isinstance(ee, FileFilter) else FileFilter(ee)
+    kept = 0
     for root, _, files in await sync_to_async(walk, fpath):
         if root.strip().endswith("/yt-dlp-thumb"):
             continue
         for f in files:
-            if f.strip().lower().endswith(tuple(ee)):
-                await remove(ospath.join(root, f))
+            full_path = ospath.join(root, f)
+            name = ospath.relpath(full_path, fpath)
+            if filt.match(name, preserve=preserve):
+                await remove(full_path)
+            else:
+                kept += 1
+    return kept
 
 
 async def move_and_merge(source, destination, mid):

@@ -1,3 +1,4 @@
+from ...ext_utils.file_filters import for_listener, NO_ELIGIBLE
 from asyncio import Lock, sleep
 from time import time
 from secrets import token_hex
@@ -167,6 +168,16 @@ class TelegramDownloadHelper:
                         self._listener.name = "None"
                 else:
                     path = path + self._listener.name
+                filt = for_listener(self._listener)
+                try:
+                    blocked = (filt.match(getattr(media, "file_name", None), early=True)
+                               or filt.match(self._listener.name, early=True))
+                except ValueError as exc:
+                    await self._listener.on_download_error(str(exc))
+                    return
+                if blocked:
+                    await self._listener.on_download_error(NO_ELIGIBLE)
+                    return
                 self._listener.size = media.file_size
                 gid = token_hex(5)
 

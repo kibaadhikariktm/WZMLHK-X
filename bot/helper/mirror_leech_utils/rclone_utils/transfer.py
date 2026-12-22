@@ -478,7 +478,9 @@ class RcloneTransferHelper:
             "1",
             "-M",
         ]
-        if self._rclone_select:
+        if self._is_download and getattr(self._listener, "rclone_filter_manifest", None):
+            cmd.extend(("--files-from-raw", self._listener.rclone_filter_manifest))
+        elif self._rclone_select:
             cmd.extend(("--files-from", self._listener.link))
         else:
             cmd.extend(("--exclude", ext))

@@ -31,6 +31,7 @@ from ..helper.ext_utils.bot_utils import (
     update_user_ldata,
 )
 from ..helper.ext_utils.db_handler import database
+from ..helper.ext_utils.file_filters import FileFilter, words
 from ..helper.ext_utils.media_utils import create_thumb
 from ..helper.telegram_helper.button_build import ButtonMaker
 from ..helper.telegram_helper.message_utils import (
@@ -75,6 +76,9 @@ ffset_options = [
 ]
 advanced_options = [
     "EXCLUDED_EXTENSIONS",
+    "BLACKLISTED_KEYWORDS",
+    "FILE_BLACKLIST_KEYWORDS",
+    "FILE_BLACKLIST_REGEX",
     "NAME_SWAP",
     "YT_DLP_OPTIONS",
     "UPLOAD_PATHS",
@@ -170,6 +174,8 @@ user_settings_text = {
         "",
         "Send blacklisted keywords separated by space (e.g. hdcam camrip hdtc). </i> \n┖ <b>Time Left :</b> <code>60 sec</code>",
     ),
+    "FILE_BLACKLIST_KEYWORDS": ("", "", "Send literal filename keywords separated by spaces or commas. Matching files are skipped, not the whole task."),
+    "FILE_BLACKLIST_REGEX": ("", "", "Send one case-insensitive filename regex per line. Global rules still apply."),
     "NAME_SWAP": (
         "",
         "",
@@ -1128,6 +1134,8 @@ async def get_user_settings(from_user, stype="main"):
         buttons.data_button(
             "Blacklisted Keywords", f"userset {user_id} menu BLACKLISTED_KEYWORDS"
         )
+        buttons.data_button("File Blacklist", f"userset {user_id} menu FILE_BLACKLIST_KEYWORDS")
+        buttons.data_button("File Blacklist Regex", f"userset {user_id} menu FILE_BLACKLIST_REGEX")
         global_ex = ", ".join(
             ext for ext in excluded_extensions
             if ext.lower() not in ("aria2", "!qb")
@@ -1362,6 +1370,14 @@ async def set_option(_, message, option, rfunc):
             x = x.strip().lstrip(".").lower()
             if x and x not in value:
                 value.append(x)
+    elif option == "FILE_BLACKLIST_KEYWORDS":
+        value = words(value, commas=True)
+    elif option == "FILE_BLACKLIST_REGEX":
+        try:
+            FileFilter(regexes=value)
+        except ValueError as exc:
+            await send_message(message, escape(str(exc)))
+            return
     elif option == "BLACKLISTED_KEYWORDS":
         kw_list = value.split()
         value = []
@@ -1504,6 +1520,8 @@ async def get_menu(option, message, user_id):
         "Close", f"userset {user_id} close", "footer", style=ButtonStyle.DANGER
     )
     val = user_dict.get(option)
+    if option in ("FILE_BLACKLIST_KEYWORDS", "FILE_BLACKLIST_REGEX", "BLACKLISTED_KEYWORDS") and val:
+        val = escape(str(val))
     if option in file_dict and await aiopath.exists(file_dict[option]):
         val = "<b>Exists</b>"
     elif option == "LEECH_SPLIT_SIZE":

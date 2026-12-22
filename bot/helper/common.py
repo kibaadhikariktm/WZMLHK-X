@@ -33,6 +33,7 @@ from .ext_utils.files_utils import (
     is_first_archive_split,
     split_file,
 )
+from .ext_utils.file_filters import FileFilter, extensions, words, patterns
 from .ext_utils.links_utils import (
     is_gdrive_id,
     is_gdrive_link,
@@ -228,14 +229,22 @@ class TaskConfig:
         )
         if self.name_swap:
             self.name_swap = [x.split(":") for x in self.name_swap.split("|")]
-        user_excluded = self.user_dict.get("EXCLUDED_EXTENSIONS") or []
-
-        self.excluded_extensions = list(
-            dict.fromkeys(excluded_extensions + user_excluded)
-        )
-        self.blacklisted_keywords = self.user_dict.get("BLACKLISTED_KEYWORDS") or (
-            blacklisted_keywords if "BLACKLISTED_KEYWORDS" not in self.user_dict else []
-        )
+        user_excluded = extensions(self.user_dict.get("EXCLUDED_EXTENSIONS"))
+        self.excluded_extensions = extensions(list(excluded_extensions) + user_excluded)
+        self.file_blacklist_keywords = list(dict.fromkeys(
+            words(getattr(Config, "FILE_BLACKLIST_KEYWORDS", ""), commas=True)
+            + words(self.user_dict.get("FILE_BLACKLIST_KEYWORDS"), commas=True)
+        ))
+        self.file_blacklist_regex = list(dict.fromkeys(
+            patterns(getattr(Config, "FILE_BLACKLIST_REGEX", ""))
+            + patterns(self.user_dict.get("FILE_BLACKLIST_REGEX"))
+        ))
+        self.exclude_before_download = getattr(Config, "EXCLUDE_BEFORE_DOWNLOAD", False)
+        self.file_filter = FileFilter(self.excluded_extensions, self.file_blacklist_keywords,
+            self.file_blacklist_regex, self.exclude_before_download, self.extract or self.join)
+        self.blacklisted_keywords = words(self.user_dict.get(
+            "BLACKLISTED_KEYWORDS", blacklisted_keywords
+        ))
         if not self.rc_flags:
             if self.user_dict.get("RCLONE_FLAGS"):
                 self.rc_flags = self.user_dict["RCLONE_FLAGS"]

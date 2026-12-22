@@ -1,3 +1,5 @@
+from tempfile import NamedTemporaryFile
+from ...ext_utils.file_filters import for_listener, NO_ELIGIBLE
 from asyncio import gather
 from json import loads
 from secrets import token_hex
@@ -92,6 +94,52 @@ async def add_rclone_download(listener, path):
         else:
             listener.name = listener.link.rsplit("/", 1)[-1]
     listener.size = rsize["bytes"]
+    filt = for_listener(listener)
+    allowed_paths = None
+    if filt.active:
+        try:
+            if not rclone_select and not rstat["IsDir"]:
+                if filt.match(rstat.get("Name") or listener.name, early=True):
+                    await listener.on_download_error(NO_ELIGIBLE)
+                    return
+            else:
+                # List metadata only; use an exact allowlist so regex semantics
+                # (including Python-only features) stay consistent across engines.
+                # Do not override custom rclone selection/filter flags.
+                custom = listener.rc_flags or ""
+                if any(flag in custom for flag in ("--filter", "--include", "--exclude", "--files-from")):
+                    LOGGER.info("Custom rclone filters present; retaining post-download filename filtering.")
+                else:
+                    cmd = [BinConfig.RCLONE_NAME, "lsjson", "--recursive", "--files-only",
+                           "--fast-list", "-L", "--no-mimetype", "--no-modtime", "--config",
+                           config_path, f"{remote}:{rpath}"]
+                    if rclone_select:
+                        cmd.extend(("--files-from", listener.link))
+                    out, err, code = await cmd_exec(cmd)
+                    if code:
+                        raise ValueError(f"Could not list rclone files for filtering: {err[:500]}")
+                    rows = loads(out)
+                    allowed_paths = []
+                    size = 0
+                    known_sizes = True
+                    for row in rows:
+                        name = row["Path"]
+                        if not name or "\n" in name or "\r" in name:
+                            raise ValueError("Cannot safely represent this rclone filename in a filter list.")
+                        if not filt.match(name, early=True):
+                            allowed_paths.append(name)
+                            n = int(row.get("Size", -1))
+                            known_sizes &= n >= 0
+                            size += max(0, n)
+                    if not allowed_paths:
+                        await listener.on_download_error(NO_ELIGIBLE)
+                        return
+                    if known_sizes:
+                        listener.size = size
+                    del rows, out
+        except Exception as exc:
+            await listener.on_download_error(str(exc))
+            return
     gid = token_hex(5)
 
     if not rclone_select:
@@ -127,6 +175,19 @@ async def add_rclone_download(listener, path):
             await send_status_message(listener.message)
         LOGGER.info(f"Download with rclone: {listener.link}")
 
-    await RCTransfer.download(remote, config_path, path)
-    if rclone_select:
-        await remove(listener.link)
+    try:
+        if allowed_paths is None:
+            await RCTransfer.download(remote, config_path, path)
+        else:
+            with NamedTemporaryFile(mode="w", encoding="utf-8", prefix="rclone-filter-") as manifest:
+                manifest.write("\n".join(allowed_paths) + "\n")
+                manifest.flush()
+                listener.rclone_filter_manifest = manifest.name
+                del allowed_paths
+                try:
+                    await RCTransfer.download(remote, config_path, path)
+                finally:
+                    listener.rclone_filter_manifest = None
+    finally:
+        if rclone_select:
+            await remove(listener.link)

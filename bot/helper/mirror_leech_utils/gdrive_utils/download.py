@@ -1,3 +1,4 @@
+from ...ext_utils.file_filters import FileFilter, for_listener, NO_ELIGIBLE
 from googleapiclient.errors import HttpError
 from googleapiclient.http import MediaIoBaseDownload
 from io import FileIO
@@ -21,6 +22,11 @@ LOGGER = getLogger(__name__)
 class GoogleDriveDownload(GoogleDriveHelper):
     def __init__(self, listener, path):
         self.listener = listener
+        self._filter = for_listener(listener)
+        # Preserve the existing Drive folder extension filtering when the new
+        # option is disabled; new filename rules then apply during cleanup.
+        self._folder_filter = self._filter if self._filter.active else FileFilter(
+            self._filter.extensions, preserve=self._filter.preserve)
         self._updater = None
         self._path = path
         super().__init__()
@@ -35,6 +41,9 @@ class GoogleDriveDownload(GoogleDriveHelper):
             if meta.get("mimeType") == self.G_DRIVE_DIR_MIME_TYPE:
                 self._download_folder(file_id, self._path, self.listener.name)
             else:
+                if (self._filter.match(meta.get("name"), early=True)
+                        or self._filter.match(self.listener.name, early=True)):
+                    raise ValueError(NO_ELIGIBLE)
                 makedirs(self._path, exist_ok=True)
                 self._download_file(
                     file_id, self._path, self.listener.name, meta.get("mimeType")
@@ -63,11 +72,12 @@ class GoogleDriveDownload(GoogleDriveHelper):
             async_to_sync(self.listener.on_download_complete)
             return
 
-    def _download_folder(self, folder_id, path, folder_name):
+    def _download_folder(self, folder_id, path, folder_name, prefix=None):
         folder_name = folder_name.replace("/", "")
         if not ospath.exists(f"{path}/{folder_name}"):
             makedirs(f"{path}/{folder_name}")
         path += f"/{folder_name}"
+        prefix = "" if prefix is None else f"{prefix}/{folder_name}".lstrip("/")
         result = self.get_files_by_folder_id(folder_id)
         if len(result) == 0:
             return
@@ -82,11 +92,9 @@ class GoogleDriveDownload(GoogleDriveHelper):
             else:
                 mime_type = item.get("mimeType")
             if mime_type == self.G_DRIVE_DIR_MIME_TYPE:
-                self._download_folder(file_id, path, filename)
-            elif not ospath.isfile(
-                f"{path}{filename}"
-            ) and not filename.strip().lower().endswith(
-                tuple(self.listener.excluded_extensions)
+                self._download_folder(file_id, path, filename, prefix)
+            elif not ospath.isfile(ospath.join(path, filename.replace("/", ""))) and not self._folder_filter.match(
+                f"{prefix}/{filename}"
             ):
                 self._download_file(file_id, path, filename, mime_type)
             if self.listener.is_cancelled:

@@ -170,6 +170,8 @@ async def start_cycle(listener, args):
             "sudo": bool(await CustomFilters.sudo("", msg)),
             "blacklist": list(listener.blacklisted_keywords or []),
             "excluded": list(listener.excluded_extensions or []),
+            "file_blacklist_keywords": list(getattr(listener, "file_blacklist_keywords", ()) or ()),
+            "file_blacklist_regex": list(getattr(listener, "file_blacklist_regex", ()) or ()),
         }
         if data:
             job["torrent"] = data
@@ -437,17 +439,19 @@ async def metadata(qb, status, batch_dir):
                         if key and (cap := float(getattr(Config, key, 0) or 0)) and total >= cap * GIB:
                             raise PermanentError(f"{key} exceeded by total torrent size.")
                 if not job.get("manifest"):
+                    from ..ext_utils.file_filters import FileFilter
+                    filt = FileFilter(job.get("excluded", ()), job.get("file_blacklist_keywords", ()),
+                                      job.get("file_blacklist_regex", ()))
                     skipped = []
                     blacklist = SimpleNamespace(blacklisted_keywords=job["blacklist"])
                     for f in files:
                         blocked, _ = await check_blacklisted_keywords(blacklist, f["name"])
                         if blocked:
                             raise PermanentError("Torrent contains a blocked filename.")
-                        if any(f["name"].lower().endswith("." + str(ext).lower().lstrip("."))
-                               for ext in job["excluded"] if ext):
+                        if filt.match(f["name"]):
                             skipped.append(f["index"])
                     if len(skipped) == len(files):
-                        raise PermanentError("No eligible files after extension filters.")
+                        raise PermanentError("No eligible files after extension and filename filters.")
                     if job["kind"] == "telegram" and any(
                         not f["size"] for f in files if f["index"] not in skipped
                     ):

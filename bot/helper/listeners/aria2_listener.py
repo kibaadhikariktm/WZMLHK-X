@@ -8,6 +8,8 @@ from ... import task_dict_lock, task_dict, LOGGER, intervals
 from ...core.config_manager import Config
 from ...core.torrent_manager import TorrentManager, is_metadata, aria2_name
 from ..ext_utils.bot_utils import bt_selection_buttons
+from ..ext_utils.file_filters import for_listener, NO_ELIGIBLE
+from ..ext_utils.torrent_filters import filter_aria, relative_name
 from ..ext_utils.files_utils import clean_unwanted
 from ..ext_utils.status_utils import get_task_by_gid
 from ..ext_utils.task_manager import (
@@ -34,6 +36,8 @@ async def _on_download_started(api, data):
         await sleep(1)
         if task := await get_task_by_gid(gid):
             task.listener.is_torrent = True
+            if getattr(task.listener, "filter_metadata_managed", False):
+                return
             if task.listener.select:
                 metamsg = "Downloading Metadata, wait then you can select files. Use torrent file to avoid this wait."
                 meta = await send_message(task.listener.message, metamsg)
@@ -52,9 +56,20 @@ async def _on_download_started(api, data):
 
     await sleep(2)
     if task := await get_task_by_gid(gid):
+        if getattr(task.listener, "filter_preparing", False) or getattr(task.listener, "filter_metadata_managed", False):
+            return
         download = await api.tellStatus(gid)
+        if "bittorrent" not in download and for_listener(task.listener).active:
+            rows = download.get("files", [])
+            if len(rows) == 1 and rows[0].get("path") and for_listener(task.listener).match(
+                    relative_name(rows[0]["path"], download.get("dir", "")), early=True):
+                await TorrentManager.aria2_remove(download)
+                await task.listener.on_download_error(NO_ELIGIBLE)
+                return
         if "bittorrent" in download:
             task.listener.is_torrent = True
+            if for_listener(task.listener).active and download.get("status") == "paused":
+                return
 
         task.listener.name = aria2_name(download)
         is_bl, bl_kw = await check_blacklisted_keywords(
@@ -94,6 +109,26 @@ async def _on_download_complete(api, data):
         LOGGER.info(f"Gid changed from {gid} to {new_gid}")
         if task := await get_task_by_gid(new_gid):
             task.listener.is_torrent = True
+            if getattr(task.listener, "filter_metadata_managed", False):
+                return
+            if for_listener(task.listener).active:
+                try:
+                    child = await api.tellStatus(new_gid)
+                    if child.get("status") != "paused":
+                        await api.forcePause(new_gid)
+                    await filter_aria(api, new_gid, task.listener, child.get("dir", ""))
+                    if task.listener.is_cancelled:
+                        return
+                    if error := await limit_checker(task.listener):
+                        await TorrentManager.aria2_remove(await api.tellStatus(new_gid))
+                        await task.listener.on_download_error(error, is_limit=True)
+                        return
+                except Exception as exc:
+                    await TorrentManager.aria2_remove(await api.tellStatus(new_gid))
+                    await task.listener.on_download_error(str(exc))
+                    return
+                if not task.queued and not (Config.BASE_URL and task.listener.select):
+                    await api.unpause(new_gid)
             if Config.BASE_URL and task.listener.select:
                 if not task.queued:
                     await api.forcePause(new_gid)
@@ -127,7 +162,7 @@ async def _on_bt_download_complete(api, data):
     LOGGER.info(f"onBtDownloadComplete: {aria2_name(download)} - Gid: {gid}")
     if task := await get_task_by_gid(gid):
         task.listener.is_torrent = True
-        if task.listener.select:
+        if (task.listener.select or getattr(task.listener, "auto_filtered", False)) and not task.listener.seed:
             res = download.get("files", [])
             for file_o in res:
                 f_path = file_o.get("path", "")

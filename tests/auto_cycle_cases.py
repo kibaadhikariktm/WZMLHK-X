@@ -215,7 +215,7 @@ load_functions("bot/core/config_manager.py", {"parse_links_log_id","auto_cycle_d
 stub("pymongo", __path__=[],ReturnDocument=types.SimpleNamespace(AFTER=True))
 stub("pymongo.errors", DuplicateKeyError=type("DuplicateKeyError",(Exception,),{}))
 stub("pymongo.write_concern", WriteConcern=lambda **kw:kw)
-stub("bot.helper.ext_utils", __path__=[])
+stub("bot.helper.ext_utils", __path__=[str(ROOT / "bot/helper/ext_utils")])
 stub("bot.helper.ext_utils.db_handler", database=types.SimpleNamespace())
 stub("bot.helper.ext_utils.links_utils", is_gdrive_id=lambda _:False,is_rclone_path=lambda _:False)
 manager=stub("bot.helper.ext_utils.task_manager", check_blacklisted_keywords=AsyncMock(return_value=(False,None)),
@@ -1711,6 +1711,35 @@ class CyclePhotoAlbumTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(jobs.job["done"],list(range(13)))
             self.assertEqual(jobs.job["completed_bytes"],job["total_bytes"])
             self.assertFalse(payload.exists())
+
+
+class CycleFilenameFilterTests(unittest.IsolatedAsyncioTestCase):
+    async def test_metadata_excludes_only_matching_files_and_persists_manifest(self):
+        job = {"_id": "f"*32, "sudo": True, "kind": "telegram", "excluded": ["txt"],
+               "file_blacklist_keywords": ["sample.mp4"], "file_blacklist_regex": [r"^trailer.*\.mp4$"],
+               "blacklist": [], "torrent": b"test"}
+        status = types.SimpleNamespace(job=job)
+        files = [{"index": 0, "name": "folder/sample.mp4", "size": 11},
+                 {"index": 1, "name": "folder/trailer01.mp4", "size": 12},
+                 {"index": 2, "name": "folder/info.txt", "size": 13},
+                 {"index": 3, "name": "folder/movie.mp4", "size": 99}]
+        qb = types.SimpleNamespace(add=AsyncMock(), owned=AsyncMock(return_value={
+            "state": "stoppedDL", "hash": "h", "name": "pack"}), files=AsyncMock(return_value=files),
+            get=AsyncMock(return_value={"piece_size": 16384}))
+        async def save(st, **fields):
+            st.job.update(fields)
+        with tempfile.TemporaryDirectory() as d, patch.object(controller, "check_cancel", AsyncMock()), \
+                patch.object(controller, "save", save), patch.object(controller, "check_blacklisted_keywords",
+                AsyncMock(return_value=(False, None))):
+            await controller.metadata(qb, status, Path(d))
+            self.assertEqual(job["skipped"], [0, 1, 2])
+            self.assertEqual(job["total_files"], 1)
+            self.assertEqual(job["total_bytes"], 99)
+            self.assertTrue(job["manifest"])
+            # A restart must retain the original manifest and skip list.
+            job["file_blacklist_keywords"] = ["movie.mp4"]
+            await controller.metadata(qb, status, Path(d))
+            self.assertEqual(job["skipped"], [0, 1, 2])
 
 
 if __name__=="__main__":

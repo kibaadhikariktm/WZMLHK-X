@@ -1635,6 +1635,42 @@ class PhotoAlbumTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(Path(seen[0]).exists())
         self.assertEqual(path.read_bytes(), original)
 
+    async def test_large_portrait_and_landscape_native_jpeg_downsampling(self):
+        from PIL import Image
+        from pyrogram.errors import BadRequest
+        # The old square draft target did not reduce these JPEGs, causing
+        # the 16 MP safety limit to reject them. Exercise preflight AND the
+        # Telegram-rejected-but-formally-valid path.
+        for name, size, reject_first in (
+            ("portrait.jpg", (4000, 6000), True),
+            ("landscape.jpg", (6001, 4001), False),
+            ("progressive.jpg", (3500, 5000), True),
+        ):
+            with self.subTest(size=size):
+                path = Path(self.folder, name)
+                with Image.new("RGB", size, "blue") as img:
+                    img.save(path, "JPEG", progressive=name.startswith("progressive"))
+                original = path.read_bytes()
+                self.assertTrue(self.helpers.eligible_photo(str(path), len(original)))
+                attempts = []
+                async def sender(candidate, callback):
+                    attempts.append(candidate)
+                    if reject_first and len(attempts) == 1:
+                        self.assertEqual(candidate, str(path))
+                        raise BadRequest("PHOTO_INVALID_DIMENSIONS")
+                    self.assertNotEqual(candidate, str(path))
+                    with Image.open(candidate) as img:
+                        w, h = img.size
+                        self.assertLessEqual(max(w, h), 2048)
+                        self.assertAlmostEqual(w / h, size[0] / size[1], delta=0.003)
+                        self.assertEqual(img.format, "JPEG")
+                    return "photo-id"
+                self.assertEqual(await self.helpers.send_photo_with_repair(
+                    str(path), sender, None, lambda: None), "photo-id")
+                self.assertEqual(len(attempts), 2 if reject_first else 1)
+                self.assertEqual(path.read_bytes(), original)
+                self.assertFalse(Path(attempts[-1]).exists())
+
     async def test_repair_after_explicit_photo_dimension_rejection(self):
         from pyrogram.errors import BadRequest
         path = self.photo("photo.jpg")

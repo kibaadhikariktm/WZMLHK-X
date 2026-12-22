@@ -70,10 +70,29 @@ def _repair_photo(source, dest):
         raise PhotoRepairError("Photo is unsupported or exceeds the safe image decode budget")
     try:
         with Image.open(source) as img:
+            source_width, source_height = img.size
             if img.format == "JPEG":
-                img.draft("RGB", (_MAX_EDGE, _MAX_EDGE))
+                # JPEG draft chooses its reduction from the SMALLER of the
+                # width and height ratios. A square 2048x2048 request may
+                # leave a 4000x6000 JPEG at full resolution (24 MP).
+                # Request proportional dimensions using a native 1/2, 1/4
+                # or 1/8 decode scale, before any pixels are loaded.
+                factor = 1
+                while factor < 8 and max(source_width, source_height) >= 2 * factor * _MAX_EDGE:
+                    factor *= 2
+                while factor < 8 and (
+                    ((source_width + factor - 1) // factor)
+                    * ((source_height + factor - 1) // factor) > _MAX_PIXELS
+                ):
+                    factor *= 2
+                img.draft("RGB", (max(1, source_width // factor),
+                                  max(1, source_height // factor)))
             if img.width * img.height > _MAX_PIXELS:
-                raise PhotoRepairError("Photo exceeds the safe image decode budget")
+                raise PhotoRepairError(
+                    f"Photo exceeds the safe image decode budget: "
+                    f"{source_width}x{source_height} -> {img.width}x{img.height} "
+                    f"(limit {_MAX_PIXELS:,} pixels)"
+                )
             img.thumbnail((_MAX_EDGE, _MAX_EDGE), Image.Resampling.LANCZOS, reducing_gap=2.0)
             oriented = ImageOps.exif_transpose(img)
             # Convert after downscaling. Preserve visible content and avoid

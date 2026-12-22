@@ -1,4 +1,4 @@
-"""One file at a time; no media processing or in-memory payload buffering."""
+"""Stream files individually, including the staging phase of photo albums."""
 import asyncio
 import hashlib
 import json
@@ -49,6 +49,83 @@ class Uploads:
         else:
             await self.gdrive(entry, source)
 
+    async def telegram_receipt(self, key):
+        receipt = await self.receipts.find_one({"_id": key})
+        # Resolve partial DB writes after a confirmed album. A single durable
+        # journal contains every message ID before any file can be marked done.
+        if receipt and receipt.get("state") == "album_pending":
+            journal = await self.receipts.find_one({"_id": receipt["album_key"]})
+            if journal and journal.get("state") == "album_confirmed":
+                data = next((r for r in journal["items"] if r["key"] == key), None)
+                if data:
+                    fields = {k: v for k, v in data.items() if k != "key"}
+                    await self.record(key, **fields)
+                    return fields
+            if journal and journal.get("state") == "album_sending":
+                raise ValueError("Album delivery was interrupted before confirmation. Check the dump before retrying; source retained.")
+        return receipt
+
+    async def telegram_album(self, items):
+        from pyrogram.errors import BadRequest
+        from .telegram import send_album
+        from ..mirror_leech_utils.upload_utils.photo_albums import confirmed_group
+
+        pending = []
+        for entry, source in items:
+            key = self.key(f"tg:{entry['index']}:0:0")
+            receipt = await self.telegram_receipt(key)
+            if not receipt or receipt.get("state") != "confirmed":
+                pending.append((entry, source))
+        if not pending:
+            return
+        if len(pending) == 1:
+            if self.status:
+                self.status.source_size = self.status.payload_size = pending[0][0]["size"]
+                self.status.part_offset = 0
+                self.status.reset_upload()
+            await self.telegram(*pending[0])
+            return
+        digest = hashlib.sha256(",".join(str(e["index"]) for e, _ in pending).encode()).hexdigest()
+        album_key = self.key("photo_album:" + digest)
+        for entry, _ in pending:
+            await self.record(self.key(f"tg:{entry['index']}:0:0"),
+                              state="album_pending", album_key=album_key)
+        self.temp_dir.mkdir(parents=True, exist_ok=True)
+        if self.status:
+            self.status.validate_dump()
+            self.status.source_size = self.status.payload_size = sum(e["size"] for e, _ in pending)
+            self.status.part_offset = 0
+            self.status.reset_upload()
+        dest = self.job["destinations"][0]
+        async def before_publish():
+            await self.record(album_key, state="album_sending")
+
+        try:
+            sent = await send_album(self.job, pending, dest, self.temp_dir, self.status,
+                                    before_publish=before_publish)
+        except BadRequest:
+            await self.record(album_key, state="album_rejected")
+            # Explicit rejection, so normal per-file fallback is safe.
+            for entry, source in pending:
+                if self.status:
+                    self.status.source_size = self.status.payload_size = entry["size"]
+                    self.status.part_offset = 0
+                    self.status.reset_upload()
+                await self.telegram(entry, source)
+            return
+        confirmed_group(sent, len(pending))
+        records = [
+            dict(key=self.key(f"tg:{entry['index']}:0:0"), state="confirmed",
+                 chat=dest["chat"], message_id=message.id, name=source.name,
+                 link=getattr(message, "link", None), file_index=entry["index"], part=0)
+            for (entry, source), message in zip(pending, sent)
+        ]
+        # Atomically checkpoint all IDs, then materialize ordinary file receipts.
+        # Journal state differs from "confirmed" so completion lists count only files.
+        await self.record(album_key, state="album_confirmed", items=records)
+        for data in records:
+            await self.record(data["key"], **{k: v for k, v in data.items() if k != "key"})
+
     async def telegram(self, entry, source):
         size, index = entry["size"], entry["index"]
         split = self.job["split_size"]
@@ -87,7 +164,7 @@ class Uploads:
                     if asyncio.current_task().cancelling() or (self.status and self.status.listener.is_cancelled):
                         raise asyncio.CancelledError()
                     key = self.key(f"tg:{index}:{part}:{n}")
-                    receipt = await self.receipts.find_one({"_id": key})
+                    receipt = await self.telegram_receipt(key)
                     if receipt and receipt.get("state") == "confirmed":
                         if n == 0:
                             primary = receipt

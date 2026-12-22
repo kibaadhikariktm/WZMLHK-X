@@ -125,6 +125,7 @@ class Config:
     LEECH_FONT = ""
     LEECH_SPLIT_SIZE = 2097152000
     MEDIA_GROUP = False
+    PHOTO_ALBUM_SIZE = 0  # 0 = off; 2-10 = photos per album (independent of MEDIA_GROUP)
     HYBRID_LEECH = True
     HYPER_THREADS = 0
     HYDRA_IP = ""

@@ -124,7 +124,7 @@ class FakeReceipts:
 
 
 stub("pyrogram", __path__=[])
-stub("pyrogram.errors", FloodWait=FloodWait)
+stub("pyrogram.errors", FloodWait=FloodWait, BadRequest=type("BadRequest",(Exception,),{}))
 stub("googleapiclient", __path__=[])
 stub("googleapiclient.errors", HttpError=HttpError)
 stub("googleapiclient.http", MediaFileUpload=object)
@@ -536,16 +536,24 @@ def install_uploader():
     config.Config.THUMBNAIL_LAYOUT=""
     config.Config.LEECH_FONT=""
     bot_module.user_data={}
+    stub("bot.helper.mirror_leech_utils.upload_utils",__path__=[str(source.parent)])
+    from bot.helper.mirror_leech_utils.upload_utils import photo_albums
+    from pyrogram.errors import BadRequest
     env=dict(Config=config.Config,time=time,ospath=os.path,LOGGER=bot_module.LOGGER,
+        album_size=photo_albums.album_size, eligible_photo=photo_albums.eligible_photo,
+        stage_photo=photo_albums.stage_photo, publish_photos=photo_albums.publish_photos,
+        confirmed_group=photo_albums.confirmed_group, check_cancelled=photo_albums.check_cancelled,
+        CancelledError=asyncio.CancelledError, RetryError=type("RetryError",(Exception,),{}),
+        html_unescape=__import__("html").unescape,
         re_match=re.match,re_sub=re.sub,rename=AsyncMock(side_effect=os.rename),
         aiopath=types.SimpleNamespace(exists=AsyncMock(return_value=False),isfile=AsyncMock(return_value=False)),
         enums=types.SimpleNamespace(ParseMode=types.SimpleNamespace(HTML="html",DISABLED="off")),
         get_document_type=AsyncMock(return_value=(False,False,False)),is_video_split=lambda _:False,
         get_video_thumbnail=AsyncMock(return_value=None),get_audio_thumbnail=AsyncMock(return_value=None),
         get_poster_thumb=AsyncMock(return_value=None),get_media_info=AsyncMock(return_value=(5,"artist","title")),
-        BadRequest=type("BadRequest",(Exception,),{}),RPCError=Exception,FloodWait=FloodWait,FloodPremiumWait=FloodWait)
+        BadRequest=BadRequest,RPCError=Exception,FloodWait=FloodWait,FloodPremiumWait=FloodWait)
     exec(compile(ast.Module(body=[cls],type_ignores=[]),str(source),"exec"),env)
-    stub("bot.helper.mirror_leech_utils.upload_utils",__path__=[])
+    stub("bot.helper.mirror_leech_utils.upload_utils",__path__=[str(source.parent)])
     stub("bot.helper.mirror_leech_utils.upload_utils.telegram_uploader",TelegramUploader=env["TelegramUploader"])
     return env
 
@@ -1366,6 +1374,343 @@ class StatusAndNetworkTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(config.Config,"CMD_SUFFIX","3",create=True):
             mod=self.module("bot.helper.telegram_helper.bot_commands","bot/helper/telegram_helper/bot_commands.py")
             self.assertEqual(mod.BotCommands.SpeedTestCommand,["speedtest3","stest3"])
+
+
+class PhotoAlbumTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        from bot.helper.mirror_leech_utils.upload_utils import photo_albums
+        self.helpers = photo_albums
+        self.ns = types.SimpleNamespace
+        self.seq = 100
+        self.folder = self.enterContext(tempfile.TemporaryDirectory())
+        self.chat = self.ns(id=-100123, type=self.ns(name="SUPERGROUP"))
+        self.client = self.ns()
+        self.listener = self.ns(user_id=1, user_dict={}, thumb=None, client=self.client,
+            up_dest=self.chat.id, chat_thread_id=42, user_transmission=False, hybrid_leech=False,
+            is_cancelled=False, is_super_chat=True, as_doc=False, leech_dest=None,
+            message=self.ns(chat=self.chat, message_thread_id=12), pm_msg=None,
+            on_upload_error=AsyncMock(), on_upload_complete=AsyncMock(), name="photos")
+        self.u = uploader_env["TelegramUploader"](self.listener, self.folder)
+        self.u._sent_msg = self.message()
+        self.u._private_output = False
+        self.u._photo_album_size = 10
+        self.u._user_settings = AsyncMock()
+        self.u._msg_to_reply = AsyncMock(return_value=True)
+        self.u._prepare_file = AsyncMock(side_effect=lambda name, _: "<b>" + name + "</b>")
+        self.sizes = []
+        self.staged = []
+        self.singles = []
+
+        async def stage(client, chat, path, progress, retry, cancelled):
+            cancelled()
+            self.assertTrue(Path(path).exists())
+            size = Path(path).stat().st_size
+            await progress(size, size)
+            self.staged.append(Path(path).name)
+            return "id-" + Path(path).name
+
+        async def publish(client, chat, topic, staged, retry, plain_caption):
+            self.assertEqual(topic, 42)
+            self.assertEqual(chat, self.chat.id)
+            self.sizes.append(len(staged))
+            return [self.message() for _ in staged]
+
+        async def individual(caption, name, original):
+            self.singles.append(name)
+            self.u._sent_msg = self.message()
+            return True
+
+        async def sync(fn, *args):
+            return fn(*args)
+
+        self.u._upload_file = AsyncMock(side_effect=individual)
+        self.stage = AsyncMock(side_effect=stage)
+        self.publish = AsyncMock(side_effect=publish)
+        self.enterContext(patch.dict(uploader_env, Config=self.ns(LEECH_DUMP_CHAT="-100123|42",
+                CLEAN_LOG_MSG=False, BOT_PM=False), TgClient=self.ns(bot=self.client),
+            natsorted=sorted, sync_to_async=sync, walk=os.walk, sleep=AsyncMock(),
+            aiopath=self.ns(exists=AsyncMock(side_effect=os.path.exists),
+                            getsize=AsyncMock(side_effect=os.path.getsize)),
+            remove=AsyncMock(side_effect=os.remove),
+            stage_photo=self.stage, publish_photos=self.publish,
+            delete_message=AsyncMock(), InputMediaPhoto=lambda media, caption="", **kw: self.ns(media=media, caption=caption, **kw),
+            InputMediaDocument=lambda **kw: self.ns(**kw), InputMediaVideo=lambda **kw: self.ns(**kw)))
+
+    def message(self, **kwargs):
+        self.seq += 1
+        return self.ns(id=self.seq, chat=self.chat, link=f"https://t.me/c/123/42/{self.seq}", **kwargs)
+
+    def photo(self, name):
+        from PIL import Image
+        path = Path(self.folder, name)
+        path.parent.mkdir(parents=True,exist_ok=True)
+        Image.new("RGB", (120, 120)).save(path)
+        return path
+
+    async def test_100_photos_ten_albums_and_100_links(self):
+        files = [self.photo(f"{i:03}.jpg") for i in range(100)]
+        size = sum(p.stat().st_size for p in files)
+        await self.u.upload()
+        self.assertEqual(self.sizes, [10]*10)
+        self.assertEqual(self.singles, [])
+        self.assertEqual(len(self.u._msgs_dict), 100)
+        self.assertEqual(self.u.processed_bytes, size)
+        self.assertFalse(list(Path(self.folder).iterdir()))
+        self.listener.on_upload_complete.assert_awaited_once()
+        self.assertEqual(self.listener.on_upload_complete.await_args.args[2:], (100,0))
+
+    async def test_mixed_files_and_singleton_across_directories(self):
+        for i in range(11):
+            self.photo(f"one/{i:02}.jpg")
+        Path(self.folder, "one/11.mp4").write_bytes(b"video")
+        for i in range(5):
+            self.photo(f"two/{i:02}.png")
+        for i in range(5):
+            self.photo(f"three/{i:02}.jpeg")
+        await self.u.upload()
+        self.assertEqual(self.sizes, [10,10])
+        self.assertEqual(self.singles, ["10.jpg","11.mp4"])
+        self.assertEqual(len(self.u._msgs_dict),22)
+
+    async def test_disabled_and_force_document(self):
+        for disabled in (True, False):
+            self.u._photo_album_size = 0 if disabled else 10
+            self.listener.as_doc = not disabled
+            for i in range(3):
+                self.photo(f"{i}.jpg")
+            await self.u.upload()
+        self.stage.assert_not_awaited()
+        self.assertEqual(len(self.singles),6)
+
+    async def test_rejected_album_retries_only_as_singles(self):
+        from pyrogram.errors import BadRequest
+        for i in range(3):
+            self.photo(f"{i}.jpg")
+        self.publish.side_effect = BadRequest("PHOTO_INVALID")
+        await self.u.upload()
+        self.assertEqual(self.singles,["0.jpg","1.jpg","2.jpg"])
+        self.assertEqual(self.u.processed_bytes,0)
+        self.assertEqual(len(self.u._msgs_dict),3)
+        self.assertEqual(self.u._corrupted,0)
+
+    async def test_uncertain_album_does_not_resend(self):
+        for i in range(3):
+            self.photo(f"{i}.jpg")
+        self.publish.side_effect = TimeoutError("uncertain delivery")
+        await self.u.upload()
+        self.assertEqual(self.singles,[])
+        self.assertEqual(self.u._corrupted,3)
+        self.assertEqual(len(list(Path(self.folder).iterdir())),3)
+        self.listener.on_upload_error.assert_awaited_once()
+
+    async def test_cancel_before_album_publish(self):
+        for i in range(3):
+            self.photo(f"{i}.jpg")
+        async def stage(*args):
+            self.listener.is_cancelled = True
+            return "id"
+        self.stage.side_effect = stage
+        await self.u.upload()
+        self.publish.assert_not_awaited()
+        self.assertFalse(self.singles)
+        self.listener.on_upload_complete.assert_not_awaited()
+
+    async def test_pm_and_custom_album_copy(self):
+        self.u._bot_pm = True
+        self.client.copy_media_group = AsyncMock(side_effect=lambda **_: [self.message() for i in range(3)])
+        for i in range(3):
+            self.photo(f"{i}.jpg")
+        await self.u.upload()
+        self.assertEqual(len(self.u._pm_msgs_dict),3)
+        self.assertEqual(self.client.copy_media_group.await_count,1)
+        self.assertEqual(len(self.u._msgs_dict),3)
+        self.u._custom_chat_id = -10077
+        self.u._custom_thread_id = 8
+        self.listener.leech_dest = "-10077|8"
+        for i in range(3):
+            self.photo(f"custom{i}.jpg")
+        await self.u.upload()
+        self.assertEqual(len(self.u._custom_msgs_dict),3)
+        self.assertEqual(self.client.copy_media_group.await_args.kwargs["message_thread_id"],8)
+
+    async def test_split_regroup_keeps_names_and_originals_on_partial_reply(self):
+        self.u._media_group = True
+        old = [self.message(document=self.ns(file_id="file"+str(i)),
+                caption="original", caption_entities=[], reply_to_message=None) for i in range(2)]
+        self.u._msgs_dict = {old[0].link:"part1", old[1].link:"part2"}
+        refs = [(m.chat.id,m.id) for m in old]
+        self.client.get_messages = AsyncMock(side_effect=old+old)
+        self.client.send_media_group = AsyncMock(return_value=[self.message()])
+        self.u._media_dict["documents"]["split"] = refs
+        await self.u._flush_split_groups()
+        uploader_env["delete_message"].assert_not_awaited()
+        self.assertEqual(self.u._msgs_dict, {old[0].link:"part1", old[1].link:"part2"})
+        new = [self.message(),self.message()]
+        self.client.send_media_group.return_value = new
+        self.u._media_dict["documents"]["split"] = refs
+        await self.u._flush_split_groups()
+        self.assertEqual(self.u._msgs_dict, {new[0].link:"part1", new[1].link:"part2"})
+        self.assertEqual(uploader_env["delete_message"].await_count,2)
+        self.assertEqual(self.client.send_media_group.await_args.kwargs["message_thread_id"],42)
+
+    async def test_single_screenshot_remainder(self):
+        first = self.u._sent_msg
+        group = [self.message() for _ in range(10)]
+        last = self.message()
+        first.reply_media_group = AsyncMock(return_value=group)
+        group[-1].reply_photo = AsyncMock(return_value=last)
+        await self.u._send_screenshots(self.folder, [f"{i}.jpg" for i in range(11)])
+        first.reply_media_group.assert_awaited_once()
+        group[-1].reply_photo.assert_awaited_once()
+        self.assertIs(self.u._sent_msg,last)
+
+    async def test_stage_and_publish_use_file_ids_and_caption_fallback(self):
+        from pyrogram.errors import BadRequest
+        import pyrogram
+        ns = self.ns
+        raw = ns(functions=ns(messages=ns(UploadMedia=lambda **kw: ns(**kw))),
+                 types=ns(InputMediaUploadedPhoto=lambda **kw: ns(**kw)))
+        types_stub = ns(Photo=ns(_parse=lambda client, photo: ns(sizes=[ns(file_id="telegram-photo-id")])))
+        media_cls = lambda **kw: ns(**kw)
+        types_mod = ns(InputMediaPhoto=media_cls)
+        enums = uploader_env["enums"]
+        progress = AsyncMock()
+        client = ns(save_file=AsyncMock(return_value="input-file"),
+                    resolve_peer=AsyncMock(return_value="peer"),
+                    invoke=AsyncMock(return_value=ns(photo="raw-photo")),
+                    send_media_group=AsyncMock(side_effect=[
+                        BadRequest("ENTITY_BOUNDS_INVALID"),[self.message(),self.message()]]))
+        async def retry(fn,*args,**kwargs):
+            return await fn(*args,**kwargs)
+        with patch.object(pyrogram,"raw",raw,create=True), \
+             patch.object(pyrogram,"types",types_stub,create=True), \
+             patch.object(pyrogram,"enums",enums,create=True), \
+             patch.dict(sys.modules,{"pyrogram.types":types_mod}):
+            file_id = await self.helpers.stage_photo(client,123,"file.jpg",progress,retry,lambda:None)
+            self.assertEqual(file_id,"telegram-photo-id")
+            client.save_file.assert_awaited_once_with("file.jpg",progress=progress)
+            self.assertEqual(client.invoke.await_args.args[0].media.file,"input-file")
+            await self.helpers.publish_photos(client,123,42,[(file_id,"<b>A</b>"),(file_id,"B")],
+                                            retry,self.u._plain_caption)
+            first,second = client.send_media_group.await_args_list
+            self.assertEqual(first.kwargs["media"][0].media,"telegram-photo-id")
+            self.assertEqual(first.kwargs["media"][0].parse_mode,"html")
+            self.assertEqual(second.kwargs["media"][0].caption,"A")
+            self.assertEqual(second.kwargs["media"][0].parse_mode,"off")
+            self.assertEqual(second.kwargs["message_thread_id"],42)
+
+    async def test_user_can_disable_legacy_media_group_independently(self):
+        self.listener.user_dict = {"MEDIA_GROUP":False,"PHOTO_ALBUM_SIZE":10}
+        with patch.dict(uploader_env, Config=self.ns(MEDIA_GROUP=True, PHOTO_ALBUM_SIZE=0)):
+            await uploader_env["TelegramUploader"]._user_settings(self.u)
+        self.assertFalse(self.u._media_group)
+        self.assertEqual(self.u._photo_album_size,10)
+
+    def test_photo_header_limit_and_animation(self):
+        from PIL import Image
+        self.assertEqual([self.helpers.album_size(v) for v in (0,1,2,10,15,"bad")],[0,0,2,10,10,0])
+        photo = self.photo("ok.png")
+        self.assertTrue(self.helpers.eligible_photo(str(photo),photo.stat().st_size))
+        self.assertFalse(self.helpers.eligible_photo(str(photo),11*1024**2))
+        fake = Path(self.folder,"fake.jpg")
+        fake.write_bytes(b"not a photo")
+        self.assertFalse(self.helpers.eligible_photo(str(fake),fake.stat().st_size))
+        gif = Path(self.folder,"animated.webp")
+        Image.new("RGB",(120,120),"red").save(gif,save_all=True,append_images=[Image.new("RGB",(120,120),"blue")],duration=50)
+        self.assertFalse(self.helpers.eligible_photo(str(gif),gif.stat().st_size))
+
+
+class CyclePhotoAlbumTests(unittest.IsolatedAsyncioTestCase):
+    async def test_resume_from_album_journal_without_resending(self):
+        from bot.helper.auto_cycle import telegram
+        ns = types.SimpleNamespace
+        job = dict(_id="a"*32, kind="telegram", split_size=100,
+                   destinations=[dict(chat=123,topic=42)], user_id=1)
+        receipts = FakeReceipts()
+        with tempfile.TemporaryDirectory() as folder:
+            items = []
+            for i in range(3):
+                path = Path(folder,f"{i}.jpg")
+                path.write_bytes(b"image")
+                items.append((dict(index=i,name=path.name,size=5),path))
+            uploader = Uploads(job,receipts,Path(folder,"scratch"))
+            async def send_album(job, items, dest, scratch, status, before_publish=None):
+                self.assertEqual(dest["topic"],42)
+                await before_publish()
+                return [ns(id=10+entry["index"],link=f"https://t.me/c/123/42/{10+entry['index']}") for entry,_ in items]
+            sender = AsyncMock(side_effect=send_album)
+            real_record = uploader.record
+            async def record(key, **fields):
+                if key.endswith("tg:1:0:0") and fields["state"]=="confirmed":
+                    raise RuntimeError("restart between journal and file receipt")
+                await real_record(key,**fields)
+            with patch.object(telegram,"send_album",sender),patch.object(uploader,"record",record):
+                with self.assertRaises(RuntimeError):
+                    await uploader.telegram_album(items)
+            resumed = Uploads(job,receipts,Path(folder,"scratch"))
+            with patch.object(telegram,"send_album",sender):
+                await resumed.telegram_album(items[1:])
+                # Same receipt lookup also protects a singleton after restart.
+                await resumed.telegram(*items[2])
+            sender.assert_awaited_once()
+            self.assertEqual([receipts.rows[resumed.key(f"tg:{i}:0:0")]["message_id"] for i in range(3)],[10,11,12])
+            self.assertTrue(all(path.exists() for _,path in items))
+
+    async def test_interrupted_publish_not_blindly_replayed(self):
+        from bot.helper.auto_cycle import telegram
+        job = dict(_id="b"*32, kind="telegram", split_size=100,
+                   destinations=[dict(chat=123,topic=42)], user_id=1)
+        receipts = FakeReceipts()
+        with tempfile.TemporaryDirectory() as folder:
+            items = [(dict(index=i,name=f"{i}.jpg",size=5),Path(folder,f"{i}.jpg")) for i in range(2)]
+            uploader = Uploads(job,receipts,Path(folder,"scratch"))
+            async def send_album(*args, before_publish=None):
+                await before_publish()
+                raise TimeoutError("unknown outcome")
+            sender = AsyncMock(side_effect=send_album)
+            with patch.object(telegram,"send_album",sender):
+                with self.assertRaises(TimeoutError):
+                    await uploader.telegram_album(items)
+                with self.assertRaisesRegex(ValueError,"interrupted before confirmation"):
+                    await uploader.telegram_album(items)
+            sender.assert_awaited_once()
+
+    async def test_cycle_groups_only_existing_batch_and_commits_each_item(self):
+        from PIL import Image
+        from bot.helper.auto_cycle import telegram
+        ns = types.SimpleNamespace
+        with tempfile.TemporaryDirectory() as folder:
+            job_id="c"*32
+            payload=Path(folder,job_id,"payload")
+            payload.mkdir(parents=True)
+            entries=[]
+            for i in range(13):
+                path=payload/f"{i:02}.jpg"
+                Image.new("RGB",(120,120)).save(path)
+                entries.append(dict(index=i,name=path.name,size=path.stat().st_size))
+            job = dict(_id=job_id,status="running",created=0,user_id=1,chat=1,message_id=2,
+                       is_leech=True,kind="telegram",name="photos",manifest="digest",
+                       done=[],skipped=[],batch=deepcopy(entries),completed_bytes=0,
+                       total_bytes=sum(e["size"] for e in entries),total_files=13,
+                       cap=None,max_files=64,split_size=1024**2,photo_album_size=10,
+                       destinations=[config.auto_cycle_dump()])
+            jobs=FakeJobs(job)
+            receipts=FakeReceipts()
+            qb=ns(detach=AsyncMock())
+            lengths=[]
+            async def send_album(job, items, dest, scratch, status, before_publish=None):
+                self.assertEqual(len(items),10 if not lengths else 3)
+                lengths.append(len(items))
+                await before_publish()
+                return [ns(id=100+entry["index"],link=f"link-{entry['index']}") for entry,_ in items]
+            @asynccontextmanager
+            async def slot(*args): yield
+            with patch.object(controller,"ROOT",Path(folder)),                  patch.object(controller,"metadata",AsyncMock(return_value=({"hash":"h"},entries,1024))),                  patch.object(controller,"download",AsyncMock()),patch.object(controller,"slot",slot),                  patch.object(controller,"publish_progress",AsyncMock()),                  patch.object(telegram,"send_album",AsyncMock(side_effect=send_album)):
+                self.assertTrue(await controller.run_cycle(qb,controller.CycleStatus(job,jobs),receipts))
+            self.assertEqual(lengths,[10,3])
+            self.assertEqual(jobs.job["done"],list(range(13)))
+            self.assertEqual(jobs.job["completed_bytes"],job["total_bytes"])
+            self.assertFalse(payload.exists())
 
 
 if __name__=="__main__":

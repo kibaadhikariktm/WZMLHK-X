@@ -1,4 +1,4 @@
-from asyncio import sleep
+from asyncio import CancelledError, sleep
 from logging import getLogger
 from os import path as ospath, walk
 from re import match as re_match, sub as re_sub
@@ -51,6 +51,8 @@ from ...ext_utils.media_utils import (
 from ...ext_utils.tmdb_utils import get_poster_thumb
 from ...telegram_helper.message_utils import delete_message
 
+from .photo_albums import album_size, eligible_photo, stage_photo, publish_photos, confirmed_group, check_cancelled
+
 LOGGER = getLogger(__name__)
 
 
@@ -82,7 +84,6 @@ class TelegramUploader:
         self._corrupted = 0
         self._is_corrupted = False
         self._media_dict = {"videos": {}, "documents": {}}
-        self._last_msg_in_group = False
         self._up_path = ""
         self._lprefix = ""
         self._lsuffix = ""
@@ -90,6 +91,7 @@ class TelegramUploader:
         self._lfont = ""
         self._bot_pm = False
         self._media_group = False
+        self._photo_album_size = 0
         self._is_private = False
         self._sent_msg = None
         self._log_msg = None
@@ -110,7 +112,7 @@ class TelegramUploader:
     async def _send_with_caption_fallback(self, sender, **kwargs):
         try:
             kwargs["parse_mode"] = enums.ParseMode.HTML
-            return await sender(**kwargs)
+            return await self._flood_retry(sender, **kwargs)
         except BadRequest as err:
             if not self._is_entity_bounds_error(err):
                 raise
@@ -123,7 +125,7 @@ class TelegramUploader:
             kwargs["caption"] = self._plain_caption(kwargs.get("caption", ""))
             kwargs["parse_mode"] = enums.ParseMode.DISABLED
 
-            return await sender(**kwargs)
+            return await self._flood_retry(sender, **kwargs)
 
     async def _upload_progress(self, current, _):
         if self._listener.is_cancelled:
@@ -153,8 +155,13 @@ class TelegramUploader:
             setattr(
                 self,
                 attr,
-                self._listener.user_dict.get(key) or getattr(Config, key, default),
+                (self._listener.user_dict.get(key, getattr(Config, key, default))
+                 if key == "MEDIA_GROUP" else
+                 self._listener.user_dict.get(key) or getattr(Config, key, default)),
             )
+
+        self._photo_album_size = album_size(self._listener.user_dict.get(
+            "PHOTO_ALBUM_SIZE", getattr(Config, "PHOTO_ALBUM_SIZE", 0)))
 
         if self._thumb != "none" and not await aiopath.exists(self._thumb):
             self._thumb = None
@@ -441,38 +448,43 @@ class TelegramUploader:
 
         return cap_mono
 
-    def _get_input_media(self, subkey, key):
-        rlist = []
-        for msg in self._media_dict[key][subkey]:
-            if key == "videos":
-                input_media = InputMediaVideo(
-                    media=msg.video.file_id, caption=msg.caption
-                )
-            else:
-                input_media = InputMediaDocument(
-                    media=msg.document.file_id, caption=msg.caption
-                )
-            rlist.append(input_media)
-        return rlist
+    def _album_topic(self):
+        if self._listener.up_dest:
+            return self._listener.chat_thread_id
+        msg = self._listener.message
+        return (getattr(msg, "_batch_topic", None)
+                or getattr(msg, "message_thread_id", None)
+                or getattr(msg, "reply_to_top_message_id", None))
+
+    def _album_client(self):
+        return TgClient.user if self._user_session else self._listener.client
 
     async def _send_screenshots(self, dirpath, outputs):
-        inputs = [
-            InputMediaPhoto(ospath.join(dirpath, p), p.rsplit("/", 1)[-1])
-            for p in outputs
-        ]
-        for i in range(0, len(inputs), 10):
-            batch = inputs[i : i + 10]
-            if Config.BOT_PM and not self._listener.leech_dest:
-                await TgClient.bot.send_media_group(
-                    chat_id=self._listener.user_id,
-                    media=batch,
-                    disable_notification=True,
-                )
-            screenshot_msgs = await self._sent_msg.reply_media_group(
-                media=batch,
-                quote=True,
-                disable_notification=True,
-            )
+        for i in range(0, len(outputs), 10):
+            if self._listener.is_cancelled:
+                return
+            batch = outputs[i:i + 10]
+            inputs = [
+                InputMediaPhoto(ospath.join(dirpath, p), p.rsplit("/", 1)[-1])
+                for p in batch
+            ]
+            if len(batch) == 1:
+                async def send_single(sender, **kwargs):
+                    return [await self._flood_retry(
+                        sender, photo=inputs[0].media, caption=inputs[0].caption,
+                        disable_notification=True, **kwargs)]
+                if Config.BOT_PM and not self._listener.leech_dest:
+                    await send_single(TgClient.bot.send_photo, chat_id=self._listener.user_id)
+                screenshot_msgs = await send_single(self._sent_msg.reply_photo, quote=True)
+            else:
+                if Config.BOT_PM and not self._listener.leech_dest:
+                    await self._flood_retry(TgClient.bot.send_media_group,
+                        chat_id=self._listener.user_id, media=inputs, disable_notification=True)
+                screenshot_msgs = await self._flood_retry(self._sent_msg.reply_media_group,
+                    media=inputs, quote=True, disable_notification=True)
+            if self._listener.is_cancelled:
+                return
+            screenshot_msgs = confirmed_group(screenshot_msgs, len(batch))
             self._sent_msg = screenshot_msgs[-1]
             if self._listener.leech_dest and self._custom_chat_id is not None:
                 for screenshot_msg in screenshot_msgs:
@@ -487,34 +499,225 @@ class TelegramUploader:
                         if not self._listener.is_cancelled:
                             LOGGER.error(f"Failed to copy screenshot to {self._listener.leech_dest}: {e}")
 
-    async def _send_media_group(self, subkey, key, msgs):
-        for index, msg in enumerate(msgs):
-            if self._listener.hybrid_leech or not self._user_session:
-                msgs[index] = await self._listener.client.get_messages(
-                    chat_id=msg[0], message_ids=msg[1]
-                )
+    async def _send_media_group(self, subkey, key, refs):
+        # Never depend on the old reply anchor (CLEAN_LOG_MSG can delete it).
+        # Keep original messages and link mappings unless the full group exists.
+        self._media_dict[key].pop(subkey, None)
+        client = self._listener.client if self._listener.hybrid_leech else self._album_client()
+        messages = []
+        for chat_id, msg_id in refs:
+            message = await self._flood_retry(client.get_messages,
+                chat_id=chat_id, message_ids=msg_id)
+            if not message or not getattr(message, "id", None):
+                return
+            messages.append(message)
+        cls = InputMediaVideo if key == "videos" else InputMediaDocument
+        field = "video" if key == "videos" else "document"
+        media = [cls(media=getattr(m, field).file_id, caption=m.caption or "",
+                     caption_entities=m.caption_entities, parse_mode=enums.ParseMode.DISABLED)
+                 for m in messages]
+        sent = await self._flood_retry(client.send_media_group,
+            chat_id=messages[0].chat.id, message_thread_id=self._album_topic(),
+            media=media, disable_notification=True)
+        if self._listener.is_cancelled:
+            return
+        sent = confirmed_group(sent, len(messages))
+        for old, new in zip(messages, sent):
+            if old.link in self._msgs_dict:
+                self._msgs_dict[new.link] = self._msgs_dict.pop(old.link)
+        self._sent_msg = sent[-1]
+        for old in messages:
+            try:
+                await delete_message(old)
+            except Exception as exc:
+                LOGGER.warning("Could not delete original split message: %s", exc)
+
+    async def _flush_split_groups(self, next_path=None):
+        match = re_match(r".+(?=\.0*\d+$)|.+(?=\.part\d+\..+$)", next_path or "")
+        for key, value in self._media_dict.items():
+            for stem, refs in list(value.items()):
+                if match and match.group(0) == stem and len(refs) < 10:
+                    continue
+                value.pop(stem, None)
+                if len(refs) >= 2:
+                    try:
+                        await self._send_media_group(stem, key, refs)
+                    except Exception as exc:
+                        LOGGER.warning("Split regrouping skipped; original messages retained: %s", exc)
+
+    async def _queue_split_message(self, original):
+        if not self._media_group or self._private_output or self._listener.is_cancelled:
+            return
+        msg = self._sent_msg
+        key = "documents" if getattr(msg, "document", None) else "videos" if getattr(msg, "video", None) else None
+        match = re_match(r".+(?=\.0*\d+$)|.+(?=\.part\d+\..+$)", original)
+        if key and match:
+            refs = self._media_dict[key].setdefault(match.group(0), [])
+            refs.append((msg.chat.id, msg.id))
+            if len(refs) == 10:
+                await self._flush_split_groups()
+
+    async def _select_upload_session(self, size):
+        if self._listener.hybrid_leech and self._listener.user_transmission:
+            self._user_session = size > 2097152000
+            msg = await self._flood_retry(self._album_client().get_messages,
+                chat_id=self._sent_msg.chat.id, message_ids=self._sent_msg.id)
+            if not msg or not getattr(msg, "chat", None):
+                if not self._listener.is_cancelled:
+                    raise RuntimeError("Telegram upload reply target is unavailable.")
             else:
-                msgs[index] = await TgClient.user.get_messages(
-                    chat_id=msg[0], message_ids=msg[1]
-                )
-        msgs_list = await msgs[0].reply_to_message.reply_media_group(
-            media=self._get_input_media(subkey, key),
-            quote=True,
-            disable_notification=True,
-        )
-        if self._dual_dump_pm:
-            if len(msgs_list) != len(msgs):
-                raise RuntimeError("Unexpected media group size; retaining original file references")
-            names = [self._msgs_dict.get(m.link, m.caption or "File") for m in msgs]
-        for msg in msgs:
-            if msg.link in self._msgs_dict:
-                del self._msgs_dict[msg.link]
-            await delete_message(msg)
-        del self._media_dict[key][subkey]
-        if self._listener.is_super_chat or self._listener.up_dest:
-            for index, m in enumerate(msgs_list):
-                self._msgs_dict[m.link] = names[index] if self._dual_dump_pm else m.caption
-        self._sent_msg = msgs_list[-1]
+                self._sent_msg = msg
+
+    async def _after_upload(self, path):
+        if self._log_msg and not self._log_deleted and Config.CLEAN_LOG_MSG:
+            await delete_message(self._log_msg, self._custom_log_msg)
+            self._log_deleted = True
+        try:
+            if await aiopath.exists(path):
+                await remove(path)
+        except OSError as exc:
+            LOGGER.warning("Uploaded file cleanup failed: %s", exc)
+
+    async def _upload_one(self, item):
+        path, name, caption, original, size = item
+        self._up_path = path
+        self._last_uploaded = 0
+        anchor = self._sent_msg
+        try:
+            await self._flush_split_groups(original)
+            await self._select_upload_session(size)
+            anchor = self._sent_msg
+            if self._listener.is_cancelled:
+                return
+            uploaded = await self._upload_file(caption, name, original)
+            if self._listener.is_cancelled:
+                return
+            if not uploaded:
+                raise RuntimeError("Telegram did not confirm upload.")
+            if (not self._dual_dump_pm and not self._is_corrupted
+                    and (self._listener.is_super_chat or self._listener.up_dest)
+                    and not self._is_private):
+                self._msgs_dict[self._sent_msg.link] = name
+            await self._queue_split_message(original)
+            if (getattr(self, "_private_output", False) and not self._is_private
+                    and self._sent_msg.chat.id == self._listener.message.chat.id):
+                self._sent_msg = anchor
+            await sleep(1)
+            if not self._listener.is_cancelled:
+                await self._after_upload(path)
+        except Exception as err:
+            if not self._sent_msg or not getattr(self._sent_msg, "id", None):
+                self._sent_msg = anchor
+            self._upload_failed(err)
+
+    def _upload_failed(self, err, count=1):
+        if isinstance(err, RetryError):
+            LOGGER.info("Total Attempts: %s", err.last_attempt.attempt_number)
+            err = err.last_attempt.exception()
+        LOGGER.error("%s. Path: %s", err, self._up_path, exc_info=True)
+        self._error = str(err) or type(err).__name__
+        self._corrupted += count
+
+    async def _copy_photo_album(self, sent, names):
+        custom = self._listener.leech_dest and self._custom_chat_id is not None
+        pm = (self._bot_pm or self._private_output) and not self._listener.leech_dest
+        if not (custom or pm):
+            return
+        dest = self._custom_chat_id if custom else self._listener.user_id
+        try:
+            copied = await self._flood_retry(TgClient.bot.copy_media_group,
+                chat_id=dest, from_chat_id=sent[0].chat.id, message_id=sent[0].id,
+                message_thread_id=self._custom_thread_id if custom else None,
+                reply_to_message_id=None if custom else getattr(self._listener.pm_msg, "id", None),
+                disable_notification=True)
+            if self._listener.is_cancelled:
+                return
+            copied = confirmed_group(copied, len(sent))
+            for msg, name in zip(copied, names):
+                if custom and msg.link:
+                    self._custom_msgs_dict[msg.link] = name
+                elif self._dual_dump_pm:
+                    self._pm_msgs_dict[msg.id] = name
+            if (pm and self._private_output and not self._is_private
+                    and sent[0].chat.id == self._listener.message.chat.id):
+                await TgClient.bot.delete_messages(chat_id=sent[0].chat.id,
+                    message_ids=[msg.id for msg in sent])
+        except BadRequest:
+            # Explicit RPC rejection: use the original individual copy route.
+            for msg, name in zip(sent, names):
+                self._sent_msg = msg
+                if custom:
+                    try:
+                        copied = await self._flood_retry(TgClient.bot.copy_message,
+                            chat_id=dest, from_chat_id=msg.chat.id, message_id=msg.id,
+                            message_thread_id=self._custom_thread_id)
+                        if copied and copied.link:
+                            self._custom_msgs_dict[copied.link] = name
+                    except Exception:
+                        LOGGER.exception("Could not copy photo to custom destination")
+                else:
+                    await self._copy_media(name)
+        except Exception as exc:
+            if self._dual_dump_pm:
+                self._pm_copy_failures += len(sent)
+            LOGGER.warning("Photo album destination copy failed: %s", exc)
+        finally:
+            self._sent_msg = sent[-1]
+
+    async def _upload_photos(self, items):
+        if len(items) == 1:
+            await self._upload_one(items[0])
+            return
+        await self._flush_split_groups()
+        before = self._processed_bytes
+        try:
+            await self._select_upload_session(items[0][4])
+            check_cancelled(self._listener)
+            client = self._album_client()
+            anchor = self._sent_msg
+            chat, topic = self._sent_msg.chat.id, self._album_topic()
+            staged = []
+            for path, name, caption, original, size in items:
+                self._up_path = path
+                self._last_uploaded = 0
+                file_id = await stage_photo(client, chat, path, self._upload_progress,
+                    self._flood_retry, lambda: check_cancelled(self._listener))
+                self._processed_bytes += size - self._last_uploaded
+                staged.append((file_id, caption))
+            check_cancelled(self._listener)
+            sent = await publish_photos(client, chat, topic, staged,
+                self._flood_retry, self._plain_caption)
+        except BadRequest:
+            # Telegram explicitly refused the album; retain the normal photo/
+            # document fallback and do not double count staged bytes.
+            self._processed_bytes = before
+            for item in items:
+                if self._listener.is_cancelled:
+                    break
+                await self._upload_one(item)
+            return
+        except Exception as exc:
+            self._processed_bytes = before
+            self._upload_failed(exc, len(items))
+            return
+        if self._listener.is_cancelled:
+            return
+        self._sent_msg = sent[-1]
+        names = [item[1] for item in items]
+        if ((self._listener.is_super_chat or self._listener.up_dest) and not self._is_private):
+            for msg, name in zip(sent, names):
+                self._msgs_dict[msg.link] = name
+        await self._copy_photo_album(sent, names)
+        if (self._private_output and not self._is_private
+                and chat == self._listener.message.chat.id):
+            self._sent_msg = anchor
+        if self._listener.is_cancelled:
+            return
+        for item in items:
+            if self._listener.is_cancelled:
+                return
+            await self._after_upload(item[0])
+        await sleep(1)
 
     async def _copy_media(self, file_name=None):
         try:
@@ -533,7 +736,8 @@ class TelegramUploader:
                     else:
                         self._pm_copy_failures += 1
                 if (
-                    self._private_output
+                    copied and getattr(copied, "id", None)
+                    and self._private_output
                     and self._sent_msg.chat.id == self._listener.message.chat.id
                     and not self._is_private
                 ):
@@ -563,98 +767,64 @@ class TelegramUploader:
             and not self._listener.leech_dest
             and self._sent_msg.chat.type.name in ("SUPERGROUP", "CHANNEL", "FORUM")
         )
-        is_log_del = False
-        for dirpath, _, files in natsorted(await sync_to_async(walk, self._path)):
-            if dirpath.strip().endswith("/yt-dlp-thumb"):
-                continue
-            if dirpath.strip().endswith("_mltbss"):
-                await self._send_screenshots(dirpath, files)
-                await rmtree(dirpath, ignore_errors=True)
-                continue
-            for file_ in natsorted(files):
-                self._error = ""
-                self._up_path = f_path = ospath.join(dirpath, file_)
-                if not await aiopath.exists(self._up_path):
-                    LOGGER.error(f"{self._up_path} not exists! Continue uploading!")
+        self._log_deleted = False
+        photos = []
+        try:
+            for dirpath, _, files in natsorted(await sync_to_async(walk, self._path)):
+                if self._listener.is_cancelled:
+                    return
+                if dirpath.strip().endswith("/yt-dlp-thumb"):
                     continue
-                try:
-                    f_size = await aiopath.getsize(self._up_path)
-                    self._total_files += 1
-                    if f_size == 0:
-                        LOGGER.error(
-                            f"{self._up_path} size is zero, telegram don't upload zero size files"
-                        )
-                        self._error = "The output file is empty (0 bytes)."
-                        self._corrupted += 1
+                if dirpath.strip().endswith("_mltbss"):
+                    if photos:
+                        await self._upload_photos(photos)
+                        photos = []
+                    await self._flush_split_groups()
+                    await self._send_screenshots(dirpath, files)
+                    if not self._listener.is_cancelled:
+                        await rmtree(dirpath, ignore_errors=True)
+                    continue
+                for file_ in natsorted(files):
+                    if self._listener.is_cancelled:
+                        return
+                    self._error = ""
+                    self._up_path = original = ospath.join(dirpath, file_)
+                    if not await aiopath.exists(original):
+                        LOGGER.error("%s not exists! Continue uploading!", original)
                         continue
-                    if self._listener.is_cancelled:
-                        return
-                    cap_mono = await self._prepare_file(file_, dirpath)
-                    if self._last_msg_in_group:
-                        group_lists = [
-                            x for v in self._media_dict.values() for x in v.keys()
-                        ]
-                        match = re_match(r".+(?=\.0*\d+$)|.+(?=\.part\d+\..+$)", f_path)
-                        if not match or match and match.group(0) not in group_lists:
-                            for key, value in list(self._media_dict.items()):
-                                for subkey, msgs in list(value.items()):
-                                    if len(msgs) > 1:
-                                        await self._send_media_group(subkey, key, msgs)
-                    if self._listener.hybrid_leech and self._listener.user_transmission:
-                        self._user_session = f_size > 2097152000
-                        if self._user_session:
-                            self._sent_msg = await TgClient.user.get_messages(
-                                chat_id=self._sent_msg.chat.id,
-                                message_ids=self._sent_msg.id,
-                            )
-                        else:
-                            self._sent_msg = await self._listener.client.get_messages(
-                                chat_id=self._sent_msg.chat.id,
-                                message_ids=self._sent_msg.id,
-                            )
-                    self._last_msg_in_group = False
-                    self._last_uploaded = 0
-                    uploaded = False
-                    uploaded = await self._upload_file(cap_mono, file_, f_path)
-                    if self._log_msg and not is_log_del and Config.CLEAN_LOG_MSG:
-                        await delete_message(self._log_msg, self._custom_log_msg)
-                        is_log_del = True
-                    if self._listener.is_cancelled:
-                        return
-                    if (
-                        not self._dual_dump_pm
-                        and not self._is_corrupted
-                        and (self._listener.is_super_chat or self._listener.up_dest)
-                        and not self._is_private
-                    ):
-                        self._msgs_dict[self._sent_msg.link] = file_
-                    await sleep(1)
-                except Exception as err:
-                    if isinstance(err, RetryError):
-                        LOGGER.info(
-                            f"Total Attempts: {err.last_attempt.attempt_number}"
-                        )
-                        err = err.last_attempt.exception()
-                    LOGGER.error(f"{err}. Path: {self._up_path}", exc_info=True)
-                    self._error = str(err) or type(err).__name__
-                    self._corrupted += 1
-                    if self._listener.is_cancelled:
-                        return
-                if (
-                    uploaded
-                    and not self._listener.is_cancelled
-                    and await aiopath.exists(self._up_path)
-                ):
-                    await remove(self._up_path)
-        for key, value in list(self._media_dict.items()):
-            for subkey, msgs in list(value.items()):
-                if len(msgs) > 1:
+                    self._total_files += 1
                     try:
-                        await self._send_media_group(subkey, key, msgs)
-                    except Exception as e:
-                        LOGGER.info(
-                            f"While sending media group at the end of task. Error: {e}"
-                        )
+                        size = await aiopath.getsize(original)
+                        if not size:
+                            raise ValueError("The output file is empty (0 bytes).")
+                        grouped = (self._photo_album_size
+                            and not getattr(self._listener, "as_doc", False)
+                            and await sync_to_async(eligible_photo, original, size))
+                        if not grouped and photos:
+                            await self._upload_photos(photos)
+                            photos = []
+                        if self._listener.is_cancelled:
+                            return
+                        self._up_path = original
+                        caption = await self._prepare_file(file_, dirpath)
+                        item = (self._up_path, file_, caption, original, size)
+                    except Exception as exc:
+                        self._upload_failed(exc)
+                        continue
+                    if grouped:
+                        photos.append(item)
+                        if len(photos) == self._photo_album_size:
+                            await self._upload_photos(photos)
+                            photos = []
+                    else:
+                        await self._upload_one(item)
+            if photos and not self._listener.is_cancelled:
+                await self._upload_photos(photos)
+            await self._flush_split_groups()
+        except CancelledError:
+            if self._listener.is_cancelled:
+                return
+            raise
         if self._listener.is_cancelled:
             return
         if self._total_files == 0:
@@ -732,6 +902,7 @@ class TelegramUploader:
             self._thumb = None
         thumb = self._thumb
         self._is_corrupted = False
+        key = None
         try:
             is_vsplit = is_video_split(self._up_path)
             base_name_match = re_match(r"^(.+?)(?:\.[0-9]+|\.part[0-9]+\..+)$", file)
@@ -855,6 +1026,11 @@ class TelegramUploader:
                     progress=self._upload_progress,
                 )
 
+            if not self._sent_msg or not getattr(self._sent_msg, "id", None):
+                if self._listener.is_cancelled:
+                    return False
+                raise RuntimeError("Telegram did not confirm upload.")
+
             if self._sent_msg and self._listener.leech_dest:
                 try:
                     leech_dest = str(self._listener.leech_dest)
@@ -887,36 +1063,17 @@ class TelegramUploader:
                         LOGGER.error(
                             f"Failed to forward to {self._listener.leech_dest}: {e}"
                         )
-                        await send_message(
-                            self._listener.user_id,
-                            f"Failed to forward to {self._listener.leech_dest}\n{e}",
-                        )
+                        try:
+                            await send_message(
+                                self._listener.user_id,
+                                f"Failed to forward to {self._listener.leech_dest}\n{e}",
+                            )
+                        except Exception as notify_error:
+                            LOGGER.warning("Could not notify user of copy failure: %s", notify_error)
 
             if self._dual_dump_pm and not self._listener.is_cancelled:
                 self._msgs_dict[self._sent_msg.link] = file
                 await self._copy_media(file)
-
-            if (
-                not self._listener.is_cancelled
-                and self._media_group
-                and (self._sent_msg.video or self._sent_msg.document)
-            ):
-                key = "documents" if self._sent_msg.document else "videos"
-                if match := re_match(r".+(?=\.0*\d+$)|.+(?=\.part\d+\..+$)", o_path):
-                    pname = match.group(0)
-                    if pname in self._media_dict[key].keys():
-                        self._media_dict[key][pname].append(
-                            [self._sent_msg.chat.id, self._sent_msg.id]
-                        )
-                    else:
-                        self._media_dict[key][pname] = [
-                            [self._sent_msg.chat.id, self._sent_msg.id]
-                        ]
-                    msgs = self._media_dict[key][pname]
-                    if len(msgs) == 10:
-                        await self._send_media_group(pname, key, msgs)
-                    else:
-                        self._last_msg_in_group = True
 
             if self._sent_msg and not self._dual_dump_pm:
                 await self._copy_media()
@@ -926,18 +1083,24 @@ class TelegramUploader:
                 and thumb is not None
                 and await aiopath.exists(thumb)
             ):
-                await remove(thumb)
+                try:
+                    await remove(thumb)
+                except OSError as exc:
+                    LOGGER.warning("Could not remove upload thumbnail: %s", exc)
             return True
         except (FloodWait, FloodPremiumWait) as f:
             LOGGER.warning(str(f))
-            await sleep(f.value * 1.3)
+            for _ in range(max(1, int(f.value) + 1)):
+                if self._listener.is_cancelled:
+                    return False
+                await sleep(1)
             if (
                 self._thumb is None
                 and thumb is not None
                 and await aiopath.exists(thumb)
             ):
                 await remove(thumb)
-            return await self._upload_file(cap_mono, file, o_path)
+            return await self._upload_file(cap_mono, file, o_path, force_document)
         except Exception as err:
             if (
                 self._thumb is None
@@ -947,7 +1110,7 @@ class TelegramUploader:
                 await remove(thumb)
             err_type = "RPCError: " if isinstance(err, RPCError) else ""
             LOGGER.error(f"{err_type}{err}. Path: {self._up_path}", exc_info=True)
-            if isinstance(err, BadRequest) and key != "documents":
+            if isinstance(err, BadRequest) and key in ("photos", "videos", "audios"):
                 LOGGER.error(f"Retrying As Document. Path: {self._up_path}")
                 return await self._upload_file(cap_mono, file, o_path, True)
             raise err

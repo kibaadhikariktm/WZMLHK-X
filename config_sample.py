@@ -186,6 +186,7 @@ AUTO_LEECH_MAX_LINKS = 10
 EQUAL_SPLITS = False
 MEDIA_SPLIT = True
 MEDIA_GROUP = False
+PHOTO_ALBUM_SIZE = 0  # 0 = off; 2-10 = photos per album (independent of MEDIA_GROUP)
 USER_TRANSMISSION = True
 HYBRID_LEECH = True
 LEECH_PREFIX = ""

@@ -1,7 +1,7 @@
 """Bridge the normal Telegram uploader to Auto Cycle's durable destinations."""
 from asyncio import CancelledError, current_task
 from inspect import unwrap
-from contextlib import suppress
+from contextlib import asynccontextmanager, suppress
 from mimetypes import guess_type
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -74,7 +74,8 @@ async def fail(reason):
     raise RuntimeError(reason)
 
 
-async def send_file(job, payload, target, scratch, binary=False, status=None):
+@asynccontextmanager
+async def prepared_file(job, payload, target, scratch, binary=False, status=None):
     check_stopped(status)
     uid = job["user_id"]
     settings = user_data.get(uid, {})
@@ -114,15 +115,48 @@ async def send_file(job, payload, target, scratch, binary=False, status=None):
         uploader = CycleUploader(listener, folder)
         uploader.cycle = status
         await uploader._user_settings()
-        # The controller owns destination copies and receipts. Album regrouping
-        # would replace message IDs that have already been checkpointed.
+        # The controller owns destination copies and receipts. Never regroup
+        # an already checkpointed single upload.
         uploader._bot_pm = uploader._private_output = uploader._media_group = False
         uploader._up_path = str(path)
         uploader._sent_msg = Destination(client, target, status)
         caption = await uploader._prepare_file(path.name, folder)
+        yield uploader, caption, path
+
+
+async def send_file(job, payload, target, scratch, binary=False, status=None):
+    async with prepared_file(job, payload, target, scratch, binary, status) as (uploader, caption, path):
         if not await uploader._upload_file(caption, path.name, str(path)):
             raise RuntimeError("Telegram upload was interrupted.")
         return uploader._sent_msg
+
+
+async def send_album(job, items, target, scratch, status=None, before_publish=None):
+    from ..mirror_leech_utils.upload_utils.photo_albums import stage_photo, publish_photos
+
+    staged = []
+    offset = 0
+    for entry, source in items:
+        check_stopped(status)
+        if status:
+            status.part_offset = offset
+            status.reset_upload()
+        async with prepared_file(job, source, target, scratch, status=status) as (uploader, caption, _):
+            client = uploader._sent_msg.client
+            file_id = await stage_photo(client, target["chat"], uploader._up_path,
+                uploader._upload_progress, uploader._flood_retry, lambda: check_stopped(status))
+            staged.append((file_id, caption))
+        if status:
+            status.upload_progress(entry["size"])
+        offset += entry["size"]
+    check_stopped(status)
+    if status:
+        status.validate_dump()
+    if before_publish:
+        await before_publish()
+    check_stopped(status)
+    return await publish_photos(client, target["chat"], target.get("topic"), staged,
+        uploader._flood_retry, uploader._plain_caption)
 
 
 async def video_parts(job, source, folder, split, count):

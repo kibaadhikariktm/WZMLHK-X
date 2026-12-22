@@ -178,7 +178,10 @@ async def start_cycle(listener, args):
                 raise ValueError("Auto Cycle dump changed. Submit the command again.")
             await TgClient.bot.get_chat(dump["chat"])
             destinations = [dump]
+            from ..mirror_leech_utils.upload_utils.photo_albums import album_size
             job.update(kind="telegram", destinations=destinations, as_doc=bool(listener.as_doc),
+                       photo_album_size=album_size(getattr(listener, "user_dict", {}).get(
+                           "PHOTO_ALBUM_SIZE", getattr(Config, "PHOTO_ALBUM_SIZE", 0))),
                        user_transmission=bool(listener.user_transmission),
                        hybrid_leech=bool(listener.hybrid_leech),
                        smart_autorename=bool(listener.smart_autorename),
@@ -638,7 +641,20 @@ async def _run_cycle(qb, status, receipts):
                     if candidate in seen:
                         names.add(candidate)
                     seen.add(candidate)
-        for entry in batch:
+        async def commit_entry(entry):
+            # Persist completion *before* deleting local file. Keep existing payload
+            # until the entire batch has detached (pieces can span file boundaries).
+            result = await status.jobs.update_one(
+                {"_id": job["_id"], "status": {"$ne": "cancelled"}, "done": {"$ne": entry["index"]}},
+                {"$addToSet": {"done": entry["index"]}, "$inc": {"completed_bytes": entry["size"]}},
+            )
+            if not result.matched_count:
+                raise Cancelled()
+            status.source_size = status.payload_size = status.part_offset = 0
+            job["done"].append(entry["index"])
+            job["completed_bytes"] += entry["size"]
+            await publish_progress(status)
+        async def upload_single(entry):
             await check_cancel(status)
             path = safe_path(batch_dir, entry["name"])
             reserve = reserve_bytes(Config.STORAGE_LIMIT)
@@ -666,18 +682,42 @@ async def _run_cycle(qb, status, receipts):
                 status.part_offset = 0
                 await uploader.upload(item, payload)
                 await check_cancel(status)
-            # Persist completion *before* deleting local file. Keep existing payload
-            # until the entire batch has detached (pieces can span file boundaries).
-            result = await status.jobs.update_one(
-                {"_id": job["_id"], "status": {"$ne": "cancelled"}, "done": {"$ne": entry["index"]}},
-                {"$addToSet": {"done": entry["index"]}, "$inc": {"completed_bytes": entry["size"]}},
-            )
-            if not result.matched_count:
-                raise Cancelled()
-            status.source_size = status.payload_size = status.part_offset = 0
-            job["done"].append(entry["index"])
-            job["completed_bytes"] += entry["size"]
-            await publish_progress(status)
+
+        # Albums do not increase the selected torrent batch or storage budget.
+        limit = job.get("photo_album_size", 0) if (job.get("kind") == "telegram"
+            and not job.get("as_doc") and len(job["destinations"]) == 1) else 0
+        if limit:
+            from ..mirror_leech_utils.upload_utils.photo_albums import album_size, eligible_photo
+            limit = album_size(limit)
+        photos = []
+
+        async def flush_photos():
+            if not photos:
+                return
+            if len(photos) == 1:
+                await upload_single(photos[0][0])
+            else:
+                await check_cancel(status)
+                status.phase = MirrorStatus.STATUS_UPLOAD
+                await uploader.telegram_album(photos)
+            for entry, _ in photos:
+                await check_cancel(status)
+                await commit_entry(entry)
+            photos.clear()
+
+        for entry in batch:
+            await check_cancel(status)
+            path = safe_path(batch_dir, entry["name"])
+            if limit and entry["size"] <= job["split_size"]:
+                if await asyncio.to_thread(eligible_photo, path, entry["size"]):
+                    photos.append((entry, path))
+                    if len(photos) >= limit:
+                        await flush_photos()
+                    continue
+            await flush_photos()
+            await upload_single(entry)
+            await commit_entry(entry)
+        await flush_photos()
     await qb.detach(job["_id"], batch_dir)
     await asyncio.to_thread(rmtree, batch_dir)
     if len(job["done"]) == job["total_files"]:

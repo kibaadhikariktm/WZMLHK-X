@@ -1,10 +1,7 @@
-from asyncio import create_subprocess_exec
-from asyncio.subprocess import PIPE
 import os
 from os import path as ospath, walk
 
 from aiofiles.os import path as aiopath, remove
-from aioshutil import move
 
 from .. import LOGGER, cpu_eater_lock, task_dict, task_dict_lock
 from ..core.config_manager import BinConfig
@@ -83,7 +80,6 @@ async def apply_metadata_title(
             if not streams:
                 LOGGER.error(f"Error getting streams for {file_path}. Skipping.")
                 if is_file:
-                    cpu_eater_lock.release()
                     return dl_path
                 continue
 
@@ -92,6 +88,7 @@ async def apply_metadata_title(
                 "-hide_banner",
                 "-loglevel",
                 "error",
+                "-progress", "pipe:1",
                 "-i",
                 file_path,
             ]
@@ -163,11 +160,7 @@ async def apply_metadata_title(
                 ffmpeg._total_time = media_info[0]
 
             LOGGER.debug(f"FFmpeg command: {' '.join(met_cmd)}")
-            self.subproc = await create_subprocess_exec(
-                *met_cmd, stdout=PIPE, stderr=PIPE
-            )
-            await ffmpeg._ffmpeg_progress()
-            _, stderr = await self.subproc.communicate()
+            code, stderr = await ffmpeg._run(met_cmd)
             stderr_text = stderr.decode().strip() if stderr else ""
 
             if self.is_cancelled:
@@ -175,10 +168,9 @@ async def apply_metadata_title(
                     await remove(temp_out)
                 break
 
-            if self.subproc.returncode == 0:
+            if code == 0:
                 LOGGER.info(f"Successfully applied metadata to {file_path}")
-                await remove(file_path)
-                await move(temp_out, file_path)
+                await sync_to_async(os.replace, temp_out, file_path)
             else:
                 LOGGER.error(f"Error applying metadata to {file_path}: {stderr_text}")
                 if await aiopath.exists(temp_out):

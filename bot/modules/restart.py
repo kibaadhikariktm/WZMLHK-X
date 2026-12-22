@@ -202,6 +202,8 @@ async def confirm_restart(_, query):
                 ),
             )
             await jdownloader.close()
+        from ..core.web_service import stop_web
+        await stop_web()
         proc1 = await create_subprocess_exec(
             "pkill",
             "-9",

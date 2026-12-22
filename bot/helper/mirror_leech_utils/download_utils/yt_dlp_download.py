@@ -8,6 +8,7 @@ from yt_dlp import YoutubeDL, DownloadError
 
 from .... import task_dict_lock, task_dict
 from ....core.config_manager import BinConfig
+from ...ext_utils.media_runtime import setting, cpu_capacity
 from ...ext_utils.bot_utils import sync_to_async, async_to_sync
 from ...ext_utils.task_manager import (
     check_running_tasks,
@@ -60,7 +61,10 @@ class YoutubeDLHelper:
         self.is_playlist = False
         self.keep_thumb = False
         self.playlist_count = 0
+        threads = str(min(setting("FFMPEG_THREADS", 1), cpu_capacity()))
+        filters = str(min(setting("FFMPEG_FILTER_THREADS", 1), cpu_capacity()))
         self.opts = {
+            "postprocessor_args": {"ffmpeg_i": ["-threads", threads], "ffmpeg_o": ["-threads", threads, "-filter_threads", filters, "-filter_complex_threads", filters]},
             "progress_hooks": [self._on_download_progress],
             "logger": MyLogger(self, self._listener),
             "usenetrc": True,

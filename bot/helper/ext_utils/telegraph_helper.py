@@ -1,6 +1,5 @@
-from asyncio import sleep
+from asyncio import Lock, sleep
 from secrets import token_hex
-from telegraph.aio import Telegraph
 from telegraph.exceptions import RetryAfterError
 
 from ... import LOGGER
@@ -9,22 +8,24 @@ from ...core.config_manager import Config
 
 class TelegraphHelper:
     def __init__(self, author_name=None, author_url=None):
-        self._telegraph = Telegraph(domain="graph.org")
+        self._telegraph = None
+        self._account_lock = Lock()
         self._author_name = author_name
         self._author_url = author_url
 
     async def create_account(self):
-        LOGGER.info("Creating Telegraph Account")
-        try:
-            await self._telegraph.create_account(
-                short_name=token_hex(5),
-                author_name=Config.AUTHOR_NAME,
-                author_url=Config.AUTHOR_URL,
-            )
-        except Exception as e:
-            LOGGER.error(f"Failed to create Telegraph Account: {e}")
+        async with self._account_lock:
+            if self._telegraph is not None:
+                return
+            from telegraph.aio import Telegraph
+            helper = Telegraph(domain="graph.org")
+            LOGGER.info("Creating Telegraph Account")
+            await helper.create_account(short_name=token_hex(5),
+                author_name=Config.AUTHOR_NAME, author_url=Config.AUTHOR_URL)
+            self._telegraph = helper
 
     async def create_page(self, title, content):
+        await self.create_account()
         try:
             return await self._telegraph.create_page(
                 title=title,
@@ -40,6 +41,7 @@ class TelegraphHelper:
             return await self.create_page(title, content)
 
     async def edit_page(self, path, title, content):
+        await self.create_account()
         try:
             return await self._telegraph.edit_page(
                 path=path,

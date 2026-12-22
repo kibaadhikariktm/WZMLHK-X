@@ -346,11 +346,6 @@ async def edit_variable(_, message, pre_message, key):
         value = min(int(value), TgClient.MAX_SPLIT_SIZE)
     elif key == "BASE_URL_PORT":
         value = int(value)
-        if Config.BASE_URL:
-            await (await create_subprocess_exec("pkill", "-9", "-f", "gunicorn")).wait()
-            await create_subprocess_shell(
-                f"gunicorn -k uvicorn.workers.UvicornWorker -w 1 web.wserver:app --bind 0.0.0.0:{value}"
-            )
     elif key == "EXCLUDED_EXTENSIONS":
         from ..helper.ext_utils.file_filters import extensions
         excluded_extensions[:] = extensions(["aria2", "!qB"] + extensions(value))
@@ -404,6 +399,9 @@ async def edit_variable(_, message, pre_message, key):
     elif value.startswith("{") and value.endswith("}"):
         value = eval(value)
     Config.set(key, value)
+    if key in ("BASE_URL", "BASE_URL_PORT", "KEEPALIVE_ENABLED", "WEB_SINGLE_PROCESS"):
+        from ..core.web_service import start_web
+        await start_web()
     await update_buttons(pre_message, "var")
     await delete_message(message)
     await database.update_config({key: value})
@@ -716,17 +714,8 @@ async def edit_bot_settings(client, query):
         elif data[2] == "TORRENT_TIMEOUT":
             await TorrentManager.change_aria2_option("bt-stop-timeout", "0")
             await database.update_aria2("bt-stop-timeout", "0")
-        elif data[2] == "BASE_URL":
-            await (await create_subprocess_exec("pkill", "-9", "-f", "gunicorn")).wait()
         elif data[2] == "BASE_URL_PORT":
             value = 80
-            if Config.BASE_URL:
-                await (
-                    await create_subprocess_exec("pkill", "-9", "-f", "gunicorn")
-                ).wait()
-                await create_subprocess_shell(
-                    f"gunicorn -k uvicorn.workers.UvicornWorker -w 1 web.wserver:app --bind 0.0.0.0:{value}"
-                )
         elif data[2] == "GDRIVE_ID":
             if drives_names and drives_names[0] == "Main":
                 drives_names.pop(0)
@@ -757,6 +746,9 @@ async def edit_bot_settings(client, query):
             from ..helper.ext_utils.file_filters import extensions
             excluded_extensions[:] = extensions(["aria2", "!qB"] + extensions(value))
         Config.set(data[2], value)
+        if data[2] in ("BASE_URL", "BASE_URL_PORT", "KEEPALIVE_ENABLED", "WEB_SINGLE_PROCESS"):
+            from ..core.web_service import start_web
+            await start_web()
         await update_buttons(message, "var")
         if data[2] == "DATABASE_URL":
             await database.disconnect()
@@ -1003,11 +995,8 @@ async def load_config():
     if not Config.INCOMPLETE_TASK_NOTIFIER and not Config.INCOMPLETE_TASK_RESUME:
         await database.trunc_table("tasks")
 
-    await (await create_subprocess_exec("pkill", "-9", "-f", "gunicorn")).wait()
-    if Config.BASE_URL:
-        await create_subprocess_shell(
-            f"gunicorn -k uvicorn.workers.UvicornWorker -w 1 web.wserver:app --bind 0.0.0.0:{Config.BASE_URL_PORT}"
-        )
+    from ..core.web_service import start_web
+    await start_web()
 
     if Config.DATABASE_URL:
         await database.connect()

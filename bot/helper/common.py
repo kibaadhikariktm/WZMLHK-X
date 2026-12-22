@@ -1087,7 +1087,15 @@ class TaskConfig:
                     res = await split_file(f_path, split_size, self)
                 if self.is_cancelled:
                     return False
-                if res or f_size >= self.max_split_size:
+                if not res and f_size > self.max_split_size:
+                    # A failed media split must not silently discard its source.
+                    self.progress = False
+                    res = await split_file(f_path, split_size, self)
+                    if not res and not self.is_cancelled:
+                        await self.on_upload_error(f"Unable to split {file_}; upload stopped to prevent incomplete files.")
+                        self.is_cancelled = True
+                        return False
+                if res:
                     try:
                         await remove(f_path)
                     except Exception:

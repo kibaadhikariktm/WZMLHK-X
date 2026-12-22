@@ -46,7 +46,6 @@ from .restart import (
     confirm_restart,
     restart_sessions,
 )
-from .imdb import imdb_search, imdb_callback
 from .auto_leech import auto_leech_listener
 from .rss import get_rss_menu, rss_listener
 from .search import torrent_search, torrent_search_update, initiate_search_tools
@@ -56,7 +55,6 @@ from .shell import run_shell
 from .stats import bot_stats, stats_pages, get_packages_version
 from .status import task_status, status_pages
 from .users_settings import get_users_settings, edit_user_settings, send_user_settings
-from .ytdlp import ytdl, ytdl_leech
 
 __all__ = [
     "send_bot_settings",
@@ -142,3 +140,16 @@ __all__ = [
     "ytdl_leech",
     "auto_leech_listener",
 ]
+
+# Heavy optional feature modules are imported at first use, not on startup.
+def _lazy(module, name):
+    async def call(*args, **kwargs):
+        from importlib import import_module
+        return await getattr(import_module(module, __name__), name)(*args, **kwargs)
+    call.__name__ = name
+    return call
+
+imdb_search = _lazy(".imdb", "imdb_search")
+imdb_callback = _lazy(".imdb", "imdb_callback")
+ytdl = _lazy(".ytdlp", "ytdl")
+ytdl_leech = _lazy(".ytdlp", "ytdl_leech")

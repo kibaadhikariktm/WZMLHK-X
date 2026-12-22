@@ -49,9 +49,6 @@ from ..helper.mirror_leech_utils.download_utils.aria2_download import (
 from ..helper.mirror_leech_utils.download_utils.direct_downloader import (
     add_direct_download,
 )
-from ..helper.mirror_leech_utils.download_utils.direct_link_generator import (
-    direct_link_generator,
-)
 from ..helper.mirror_leech_utils.download_utils.gd_download import add_gd_download
 from ..helper.mirror_leech_utils.download_utils.jd_download import add_jd_download
 from ..helper.mirror_leech_utils.download_utils.mega_download import add_mega_download
@@ -410,6 +407,7 @@ class Mirror(TaskListener):
                 content_type = await get_content_type(self.link)
             if content_type is None or re_match(r"text/html|text/plain", content_type):
                 try:
+                    from ..helper.mirror_leech_utils.download_utils.direct_link_generator import direct_link_generator
                     self.link = await sync_to_async(direct_link_generator, self.link)
                     if isinstance(self.link, tuple):
                         self.link, headers = self.link

@@ -155,7 +155,7 @@ class GoogleDriveUpload(GoogleDriveHelper):
             )
             return self.G_DRIVE_BASE_DOWNLOAD_URL.format(drive_file.get("id"))
         media_body = MediaFileUpload(
-            file_path, mimetype=mime_type, resumable=True, chunksize=100 * 1024 * 1024
+            file_path, mimetype=mime_type, resumable=True, chunksize=max(1, min(100, int(Config.GD_TRANSFER_CHUNK_MB))) * 1024 * 1024
         )
 
         drive_file = self.service.files().create(

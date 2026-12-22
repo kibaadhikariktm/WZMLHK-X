@@ -1,3 +1,4 @@
+from ....core.config_manager import Config
 from ...ext_utils.file_filters import FileFilter, for_listener, NO_ELIGIBLE
 from googleapiclient.errors import HttpError
 from googleapiclient.http import MediaIoBaseDownload
@@ -126,7 +127,7 @@ class GoogleDriveDownload(GoogleDriveHelper):
         if self.listener.is_cancelled:
             return
         fh = FileIO(f"{path}/{filename}", "wb")
-        downloader = MediaIoBaseDownload(fh, request, chunksize=100 * 1024 * 1024)
+        downloader = MediaIoBaseDownload(fh, request, chunksize=max(1, min(100, int(Config.GD_TRANSFER_CHUNK_MB))) * 1024 * 1024)
         done = False
         retries = 0
         while not done:

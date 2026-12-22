@@ -186,8 +186,6 @@ class RcloneTransferHelper:
             cmd.extend(
                 (
                     "--drive-acknowledge-abuse",
-                    "--drive-chunk-size",
-                    "128M",
                     "--tpslimit",
                     "1",
                     "--tpslimit-burst",
@@ -492,6 +490,8 @@ class RcloneTransferHelper:
                     cmd.extend((key, value))
                 elif len(flag) > 0:
                     cmd.append(flag.strip())
+        if not any(arg == "--buffer-size" or arg.startswith("--buffer-size=") for arg in cmd):
+            cmd.extend(("--buffer-size", f"{max(0, min(128, int(Config.RCLONE_BUFFER_MB)))}M"))
         return cmd
 
     @staticmethod

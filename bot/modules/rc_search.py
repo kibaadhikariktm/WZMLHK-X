@@ -17,7 +17,10 @@ from pyrogram.types import (
 )
 from rapidfuzz import fuzz
 
-from .. import LOGGER
+from .. import LOGGER, bot_loop
+from ..helper.ext_utils.bounded_cache import TTLCache, DiskRows
+from ..helper.ext_utils.media_runtime import setting
+from ..helper.ext_utils.bot_utils import sync_to_async
 from ..core.config_manager import Config, BinConfig
 
 # Get rclone configuration from Config
@@ -28,21 +31,37 @@ RESULTS_PER_PAGE = getattr(Config, "RESULTS_PER_PAGE", 4)
 SUDO_USERS = getattr(Config, "SUDO_USERS", "")
 
 # Store search results temporarily
-search_cache = {}
+def _max_searches():
+    return setting("RCLONE_CACHE_MAX_SEARCHES", 32, high=128)
+
+def _ttl():
+    return setting("RCLONE_CACHE_TTL", 600, low=60, high=86400)
+
+def _rows_limit():
+    return setting("RCLONE_CACHE_MAX_RESULTS", 50000, high=500000)
+
+def _search_rows(rows):
+    return DiskRows(rows) if len(rows) > max(1, _rows_limit() // _max_searches()) else rows
+
+def _clean_search(value):
+    if isinstance(value.get("files"), DiskRows):
+        value["files"].close()
+
+search_cache = TTLCache(bot_loop, _max_searches, _ttl, cleanup=_clean_search)
 
 # Store last 10 searches per user
-search_history = {}
+search_history = TTLCache(bot_loop, lambda: 256, lambda: 86400)
 
 # Convert sudo users string → set of ints
 SUDO_USERS_SET = set(int(x) for x in SUDO_USERS.split() if x.isdigit())
 
 # Store pending deletions (key -> (requester_id, full_path, is_dir))
-pending_deletions = {}
+pending_deletions = TTLCache(bot_loop, lambda: 128, _ttl)
 
 # ---------------- Auto Index Refresh Cache ---------------- #
 global_file_index = []
 global_index_timestamp = None
-INDEX_TTL = 600  # Refresh every 10 minutes
+
 _index_lock = Lock()
 
 
@@ -83,7 +102,7 @@ def refresh_global_index(force=False):
         if (
             not force
             and global_index_timestamp
-            and (now - global_index_timestamp).total_seconds() < INDEX_TTL
+            and (now - global_index_timestamp).total_seconds() < _ttl()
         ):
             return global_file_index
 
@@ -103,12 +122,13 @@ def refresh_global_index(force=False):
 
             if result:
                 try:
-                    global_file_index = json.loads(result)
-                    global_index_timestamp = now
-                    LOGGER.info(
-                        f"Global index refreshed with {len(global_file_index)} files."
-                    )
-                    return global_file_index
+                    rows = json.loads(result)
+                    global_file_index = rows if len(rows) <= _rows_limit() else []
+                    global_index_timestamp = now if global_file_index else None
+                    if global_file_index:
+                        bot_loop.call_soon_threadsafe(_schedule_index_expiry, now)
+                    LOGGER.info(f"Global index refreshed with {len(rows)} files.")
+                    return rows
                 except Exception as e:
                     LOGGER.error(f"Failed to parse global index JSON: {e}")
 
@@ -116,6 +136,22 @@ def refresh_global_index(force=False):
             LOGGER.error(f"Error refreshing global index: {e}")
 
         return global_file_index if global_file_index else None
+
+
+def _schedule_index_expiry(stamp):
+    def expire():
+        global global_file_index, global_index_timestamp
+        # Never discard a newer refresh. No blocking lock on event loop.
+        if not _index_lock.acquire(blocking=False):
+            bot_loop.call_later(1, expire)
+            return
+        try:
+            if global_index_timestamp == stamp:
+                global_file_index = []
+                global_index_timestamp = None
+        finally:
+            _index_lock.release()
+    bot_loop.call_later(_ttl(), expire)
 
 
 def search_files():
@@ -563,7 +599,7 @@ async def run_rclone_search(
             search_text, parse_mode=ParseMode.MARKDOWN
         )
 
-    files = search_files()
+    files = await sync_to_async(search_files)
 
     if not files:
         await search_msg.edit_text(
@@ -573,9 +609,7 @@ async def run_rclone_search(
         return
 
     # Apply all filters
-    matched_files = apply_filters(
-        files, query, file_type, min_size, max_size, date_filter
-    )
+    matched_files = await sync_to_async(apply_filters, files, query, file_type, min_size, max_size, date_filter)
 
     if not matched_files:
         await search_msg.edit_text(
@@ -594,7 +628,7 @@ async def run_rclone_search(
     # Store results in cache with unique key including filters
     cache_key = uuid.uuid4().hex[:8]  # short, safe (8 bytes)
     search_cache[cache_key] = {
-        "files": matched_files,
+        "files": await sync_to_async(_search_rows, matched_files),
         "query": query or "all files",
         "filters": filters_applied,
         "cmd_msg_id": command_message_id,
@@ -634,7 +668,7 @@ async def rcrefreshindex_command(client: Client, message: Message):
     )
 
     try:
-        files = refresh_global_index(force=True)
+        files = await sync_to_async(refresh_global_index, True)
 
         if not files:
             return await status.edit_text(
@@ -684,7 +718,7 @@ async def latest_uploads(client: Client, message: Message):
     )
 
     # Get all files from remote
-    files = search_files()
+    files = await sync_to_async(search_files)
     if not files:
         await fetching_msg.edit_text(
             "❌ Unable to fetch files from remote.", parse_mode=ParseMode.MARKDOWN
@@ -692,7 +726,7 @@ async def latest_uploads(client: Client, message: Message):
         return
 
     # Filter out directories, only files
-    file_list = [f for f in files if not f.get("IsDir", False)]
+    file_list = [dict(f) for f in files if not f.get("IsDir", False)]
 
     # Sort files by ModTime descending
     def get_mod_time(f):
@@ -718,7 +752,7 @@ async def latest_uploads(client: Client, message: Message):
     # Cache key for this user
     cache_key = f"latest:{user_id}"
     search_cache[cache_key] = {
-        "files": file_list,
+        "files": await sync_to_async(_search_rows, file_list),
         "query": "Latest Uploads",
         "filters": [],
     }
@@ -741,7 +775,7 @@ async def rclstorage_command(client: Client, message: Message):
         "⏳ Fetching rclone storage info...", parse_mode=ParseMode.MARKDOWN
     )
 
-    storage = get_rclone_storage()
+    storage = await sync_to_async(get_rclone_storage)
 
     if not storage:
         return await status_msg.edit_text(
@@ -785,7 +819,7 @@ async def rcldelete_command(client: Client, message: Message):
     )
 
     # Fetch files
-    files = search_files()
+    files = await sync_to_async(search_files)
     if not files:
         await searching_msg.edit_text(
             "❌ Cannot fetch remote index.", parse_mode=ParseMode.MARKDOWN
@@ -931,7 +965,7 @@ async def confirm_delete_callback(client: Client, callback_query: CallbackQuery)
         req_name = str(requester_id)
 
     # Force refresh global index after deletion
-    refresh_global_index(force=True)
+    await sync_to_async(refresh_global_index, True)
 
     # ✅ Update message with final summary
     await callback_query.message.edit_text(

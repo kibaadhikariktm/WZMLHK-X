@@ -2,15 +2,9 @@ import re
 from contextlib import suppress
 from PIL import Image
 from hashlib import md5
+from aiofiles import open as aiopen
 from aiofiles.os import remove, path as aiopath, makedirs
-import json
-from asyncio import (
-    create_subprocess_exec,
-    gather,
-    wait_for,
-    sleep,
-)
-from asyncio.subprocess import PIPE
+from asyncio import CancelledError
 from os import path as ospath
 from re import search as re_search, escape
 from time import time
@@ -19,7 +13,8 @@ from langcodes import Language
 
 from ... import LOGGER, DOWNLOAD_DIR, threads, cores
 from ...core.config_manager import BinConfig
-from .bot_utils import cmd_exec, sync_to_async
+from .bot_utils import sync_to_async
+from .media_runtime import run_media, probe, setting
 from .files_utils import get_mime_type, is_archive, is_archive_split
 from .status_utils import time_to_seconds
 
@@ -32,6 +27,13 @@ def get_md5_hash(up_path):
         return md5_hash.hexdigest()
 
 
+def _convert_thumb(src, dst):
+    with Image.open(src) as im:
+        if im.width * im.height > setting("THUMBNAIL_MAX_PIXELS", 16000000, high=100000000):
+            raise ValueError("Thumbnail image is too large")
+        im.convert("RGB").save(dst, "JPEG", quality=95)
+
+
 async def create_thumb(msg, _id=""):
     if not _id:
         _id = time()
@@ -41,92 +43,54 @@ async def create_thumb(msg, _id=""):
     await makedirs(path, exist_ok=True)
     photo_dir = await msg.download()
     output = ospath.join(path, f"{_id}.jpg")
-
-    def _convert_image(src, dst):
-        with Image.open(src) as im:
-            im.convert("RGB").save(dst, "JPEG", quality=95)
-
-    await sync_to_async(_convert_image, photo_dir, output)
-    await remove(photo_dir)
-    return output
+    try:
+        await sync_to_async(_convert_thumb, photo_dir, output)
+        return output
+    finally:
+        with suppress(Exception):
+            await remove(photo_dir)
 
 
 async def download_image_thumb(url):
-    """Download an image from a URL and save it as a JPEG thumbnail.
-
-    Validates that the URL points to an image via Content-Type header check.
-    Returns the path to the saved thumbnail, or empty string on failure.
-    """
+    """Stream remote thumbnails with a bounded byte and pixel budget."""
     from httpx import AsyncClient
+    from uuid import uuid4
 
-    # Content types that are definitely NOT images
-    NON_IMAGE_TYPES = (
-        "text/",
-        "application/json",
-        "application/xml",
-        "application/javascript",
-        "video/",
-        "audio/",
-    )
+    non_image = ("text/", "application/json", "application/xml",
+                 "application/javascript", "video/", "audio/")
+    limit = setting("THUMBNAIL_MAX_MB", 16, high=128) * 1024**2
+    path = f"{DOWNLOAD_DIR}thumbnails"
+    await makedirs(path, exist_ok=True)
+    tmp_path = ospath.join(path, f"{uuid4().hex}_tmp")
+    output = tmp_path + ".jpg"
+    success = False
     try:
-        async with AsyncClient(
-            verify=False, follow_redirects=True, timeout=30
-        ) as client:
-            # HEAD request to check content type and size
-            try:
-                head_resp = await client.head(url)
-                content_type = head_resp.headers.get("content-type", "")
-                if content_type and any(
-                    content_type.startswith(t) for t in NON_IMAGE_TYPES
-                ):
-                    LOGGER.error(f"Thumb URL is not an image: {content_type}")
+        async with AsyncClient(verify=False, follow_redirects=True, timeout=30) as client:
+            async with client.stream("GET", url) as resp:
+                if resp.status_code != 200 or resp.headers.get("content-type", "").lower().startswith(non_image):
                     return ""
-
-            except Exception:
-                pass  # HEAD failed, will check during GET
-
-            # Download the image
-            resp = await client.get(url)
-            if resp.status_code != 200:
-                LOGGER.error(f"Failed to download thumb URL: HTTP {resp.status_code}")
-                return ""
-
-            # Only reject known non-image types; unknown types are allowed
-            # PIL will validate the actual image data below
-            content_type = resp.headers.get("content-type", "")
-            if content_type and any(
-                content_type.startswith(t) for t in NON_IMAGE_TYPES
-            ):
-                LOGGER.error(f"Thumb URL is not an image: {content_type}")
-                return ""
-
-            data = resp.content
-
-            # Save and convert to JPEG
-            path = f"{DOWNLOAD_DIR}thumbnails"
-            await makedirs(path, exist_ok=True)
-            tmp_path = ospath.join(path, f"{time()}_tmp")
-            with open(tmp_path, "wb") as f:
-                f.write(data)
-            output = ospath.join(path, f"{time()}.jpg")
-
-            def _process_thumb(src, dst):
-                with Image.open(src) as im:
-                    im.convert("RGB").save(dst, "JPEG", quality=95)
-
-            try:
-                await sync_to_async(_process_thumb, tmp_path, output)
-            except Exception as e:
-                LOGGER.error(f"Failed to process thumb image: {e}")
-                with suppress(Exception):
-                    await remove(tmp_path)
-                return ""
-            with suppress(Exception):
-                await remove(tmp_path)
-            return output
+                length = resp.headers.get("content-length", "")
+                if length.isdigit() and int(length) > limit:
+                    return ""
+                total = 0
+                async with aiopen(tmp_path, "wb") as f:
+                    async for chunk in resp.aiter_bytes(chunk_size=65536):
+                        total += len(chunk)
+                        if total > limit:
+                            return ""
+                        await f.write(chunk)
+        await sync_to_async(_convert_thumb, tmp_path, output)
+        success = True
+        return output
     except Exception as e:
         LOGGER.error(f"Error downloading thumb from URL: {e}")
         return ""
+    finally:
+        with suppress(Exception):
+            await remove(tmp_path)
+        if not success:
+            with suppress(Exception):
+                await remove(output)
 
 
 VIDEO_SPLIT_REGEX = r"\.(mkv|mp4|avi|webm|flv|mov|m4v|3gp|ts|m2ts|wmv|asf|divx|ogv|vob|mpg|mpeg)\.0*\d+$"
@@ -143,39 +107,22 @@ def is_first_video_split(file_path):
     return bool(re_search(FIRST_VIDEO_SPLIT_REGEX, file_path.lower()))
 
 
-async def get_media_info(path, extra_info=False):
+def _duration(value):
     try:
-        result = await cmd_exec(
-            [
-                "ffprobe",
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-print_format",
-                "json",
-                "-show_format",
-                "-show_streams",
-                path,
-            ]
-        )
-    except Exception as e:
-        LOGGER.error(f"Get Media Info: {e}. Mostly File not found! - File: {path}")
-        return (0, "", "", "") if extra_info else (0, None, None)
-    if result[0] and result[2] == 0:
-        try:
-            ffresult = json.loads(result[0])
-        except json.JSONDecodeError as e:
-            LOGGER.error(f"get_media_info: invalid ffprobe JSON: {e}")
-            return (0, "", "", "") if extra_info else (0, None, None)
-        if not isinstance(ffresult, dict):
-            LOGGER.error(f"get_media_info: unexpected ffprobe payload: {result}")
-            return (0, "", "", "") if extra_info else (0, None, None)
+        return max(0, round(float(value)))
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
+async def get_media_info(path, extra_info=False):
+    ffresult = await probe(path)
+    if ffresult:
         fields = ffresult.get("format")
         if fields is None:
-            LOGGER.error(f"get_media_info: {result}")
+            LOGGER.error(f"get_media_info: no format metadata for {path}")
             return (0, "", "", "") if extra_info else (0, None, None)
         duration = (
-            0 if is_video_split(path) else round(float(fields.get("duration", 0)))
+            0 if is_video_split(path) else _duration(fields.get("duration", 0))
         )
         if extra_info:
             lang, qual, stitles = "", "", ""
@@ -210,109 +157,43 @@ async def get_media_info(path, extra_info=False):
 
 
 async def get_document_type(path):
-    is_video, is_audio, is_image = False, False, False
-    is_vsplit = is_video_split(path)
-    if (
-        is_archive(path)
-        or is_archive_split(path)
-        or is_vsplit
-        or re_search(r".+(\.|_)(rar|7z|zip|bin)(\.0*\d+)?$", path)
-    ):
-        return is_video, is_audio, is_image
+    if (is_archive(path) or is_archive_split(path) or is_video_split(path)
+            or re_search(r".+(\.|_)(rar|7z|zip|bin)(\.0*\d+)?$", path)):
+        return False, False, False
     mime_type = await sync_to_async(get_mime_type, path)
     if mime_type.startswith("image"):
         return False, False, True
-    try:
-        result = await cmd_exec(
-            [
-                "ffprobe",
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-print_format",
-                "json",
-                "-show_streams",
-                path,
-            ]
-        )
-        if result[1] and mime_type.startswith("video"):
-            is_video = True
-    except Exception as e:
-        LOGGER.error(f"Get Document Type: {e}. Mostly File not found! - File: {path}")
-        if mime_type.startswith("audio"):
-            return False, True, False
-        if not mime_type.startswith("video") and not mime_type.endswith("octet-stream"):
-            return is_video, is_audio, is_image
-        if mime_type.startswith("video"):
-            is_video = True
-        return is_video, is_audio, is_image
-    if result[0] and result[2] == 0:
-        try:
-            fields = json.loads(result[0]).get("streams")
-        except (json.JSONDecodeError, AttributeError) as e:
-            LOGGER.error(f"get_document_type: invalid ffprobe JSON: {e}")
-            fields = None
-        if fields is None:
-            LOGGER.error(f"get_document_type: {result}")
-            return is_video, is_audio, is_image
-        is_video = False
-        for stream in fields:
-            if stream.get("codec_type") == "video":
-                codec_name = stream.get("codec_name", "").lower()
-                if codec_name not in {"mjpeg", "png", "bmp"}:
+    data = await probe(path)
+    if not data or not isinstance(data.get("streams"), list):
+        return mime_type.startswith("video"), mime_type.startswith("audio"), False
+    is_video = is_audio = False
+    for stream in data["streams"]:
+        if stream.get("codec_type") == "video":
+            if not stream.get("disposition", {}).get("attached_pic"):
+                if stream.get("codec_name", "").lower() not in {"mjpeg", "png", "bmp"} or mime_type.startswith("video"):
                     is_video = True
-            elif stream.get("codec_type") == "audio":
-                is_audio = True
-    return is_video, is_audio, is_image
+        elif stream.get("codec_type") == "audio":
+            is_audio = True
+    return is_video, is_audio, False
 
 
 async def get_streams(file):
-    """
-    Gets media stream information using ffprobe.
-
-    Args:
-        file: Path to the media file.
-
-    Returns:
-        A list of stream objects (dictionaries) or None if an error occurs
-        or no streams are found.
-    """
-    cmd = [
-        "ffprobe",
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-print_format",
-        "json",
-        "-show_streams",
-        file,
-    ]
-    process = await create_subprocess_exec(*cmd, stdout=PIPE, stderr=PIPE)
-    stdout, stderr = await process.communicate()
-
-    if process.returncode != 0:
-        LOGGER.error(f"Error getting stream info: {stderr.decode().strip()}")
-        return None
-
-    try:
-        return json.loads(stdout)["streams"]
-    except KeyError:
-        LOGGER.error(
-            f"No streams found in the ffprobe output: {stdout.decode().strip()}",
-        )
-        return None
+    data = await probe(file)
+    return data.get("streams") if data else None
 
 
-async def take_ss(video_file, ss_nb) -> bool:
+async def take_ss(video_file, ss_nb, *, thumbnail=False) -> bool:
+    if not 1 <= ss_nb <= setting("MAX_SCREENSHOTS", 64, high=256):
+        LOGGER.error("Invalid screenshot count")
+        return False
     duration = (await get_media_info(video_file))[0]
     if duration != 0:
         dirpath, name = video_file.rsplit("/", 1)
         name, _ = ospath.splitext(name)
         dirpath = f"{dirpath}/{name}_mltbss"
         await makedirs(dirpath, exist_ok=True)
-        interval = duration // (ss_nb + 1)
+        interval = duration / (ss_nb + 1)
         cap_time = interval
-        cmds = []
         for i in range(ss_nb):
             output = f"{dirpath}/SS.{name}_{i:02}.png"
             cmd = [
@@ -336,21 +217,19 @@ async def take_ss(video_file, ss_nb) -> bool:
                 output,
             ]
             cap_time += interval
-            cmds.append(cmd_exec(cmd))
-        try:
-            resutls = await wait_for(gather(*cmds), timeout=60)
-            if resutls[0][2] != 0:
-                LOGGER.error(
-                    f"Error while creating screenshots from video. Path: {video_file}. stderr: {resutls[0][1]}"
-                )
+            if thumbnail:
+                cmd[-1:-1] = ["-vf", "scale=640:-2"]
+            try:
+                _, err, code = await run_media(cmd, timeout=60)
+                if code != 0 or not await aiopath.exists(output):
+                    raise RuntimeError(err or "Screenshot was not created")
+            except CancelledError:
+                await rmtree(dirpath, ignore_errors=True)
+                raise
+            except Exception as exc:
+                LOGGER.error(f"Error while creating screenshot: {video_file}: {exc}")
                 await rmtree(dirpath, ignore_errors=True)
                 return False
-        except Exception:
-            LOGGER.error(
-                f"Error while creating screenshots from video. Path: {video_file}. Error: Timeout some issues with ffmpeg with specific arch!"
-            )
-            await rmtree(dirpath, ignore_errors=True)
-            return False
         return dirpath
     else:
         LOGGER.error("take_ss: Can't get the duration of video")
@@ -379,7 +258,7 @@ async def get_audio_thumbnail(audio_file):
         output,
     ]
     try:
-        _, err, code = await wait_for(cmd_exec(cmd), timeout=60)
+        _, err, code = await run_media(cmd, timeout=60)
         if code != 0 or not await aiopath.exists(output):
             LOGGER.error(
                 f"Error while extracting thumbnail from audio. Name: {audio_file} stderr: {err}"
@@ -419,7 +298,7 @@ async def get_video_thumbnail(video_file, duration):
             output,
         ]
         try:
-            _, err, code = await wait_for(cmd_exec(cmd), timeout=60)
+            _, err, code = await run_media(cmd, timeout=60)
             if code == 0 and await aiopath.exists(output):
                 return output
         except Exception:
@@ -453,7 +332,7 @@ async def get_video_thumbnail(video_file, duration):
         output,
     ]
     try:
-        _, err, code = await wait_for(cmd_exec(cmd), timeout=60)
+        _, err, code = await run_media(cmd, timeout=60)
         if code != 0 or not await aiopath.exists(output):
             cmd_fallback = [
                 "taskset",
@@ -475,7 +354,7 @@ async def get_video_thumbnail(video_file, duration):
                 "1",
                 output,
             ]
-            _, err, code = await wait_for(cmd_exec(cmd_fallback), timeout=60)
+            _, err, code = await run_media(cmd_fallback, timeout=60)
             if code != 0 or not await aiopath.exists(output):
                 LOGGER.error(
                     f"Error while extracting thumbnail from video. Name: {video_file} stderr: {err}"
@@ -499,7 +378,7 @@ async def get_multiple_frames_thumbnail(video_file, layout, keep_screenshots):
     if ss_nb == 0:
         LOGGER.error(f"Invalid layout value: {layout}")
         return None
-    dirpath = await take_ss(video_file, ss_nb)
+    dirpath = await take_ss(video_file, ss_nb, thumbnail=not keep_screenshots)
     if not dirpath:
         return None
     output_dir = f"{DOWNLOAD_DIR}thumbnails"
@@ -518,7 +397,7 @@ async def get_multiple_frames_thumbnail(video_file, layout, keep_screenshots):
         "-i",
         f"{escape(dirpath)}/*.png",
         "-vf",
-        f"tile={layout}, thumbnail",
+        f"scale=640:-2,tile={layout},thumbnail,scale=1280:-2",
         "-q:v",
         "1",
         "-frames:v",
@@ -530,7 +409,7 @@ async def get_multiple_frames_thumbnail(video_file, layout, keep_screenshots):
         output,
     ]
     try:
-        _, err, code = await wait_for(cmd_exec(cmd), timeout=60)
+        _, err, code = await run_media(cmd, timeout=60)
         if code != 0 or not await aiopath.exists(output):
             LOGGER.error(
                 f"Error while combining thumbnails for video. Name: {video_file} stderr: {err}"
@@ -588,58 +467,33 @@ class FFMpeg:
         self._last_processed_time = 0
         self._last_processed_bytes = 0
 
-    async def _ffmpeg_progress(self):
-        while not (
-            self._listener.subproc.returncode is not None
-            or self._listener.is_cancelled
-            or self._listener.subproc.stdout.at_eof()
-        ):
-            try:
-                line = await wait_for(self._listener.subproc.stdout.readline(), 60)
-            except Exception:
-                break
-            line = line.decode().strip()
-            if not line:
-                break
-            if "=" in line:
-                key, value = line.split("=", 1)
-                if value != "N/A":
-                    if key == "total_size":
-                        self._processed_bytes = int(value) + self._last_processed_bytes
-                        self._speed_raw = self._processed_bytes / (
-                            time() - self._start_time
-                        )
-                    elif key == "speed":
-                        self._time_rate = max(0.1, float(value.strip("x")))
-                    elif key == "out_time":
-                        self._processed_time = (
-                            time_to_seconds(value) + self._last_processed_time
-                        )
-                        try:
-                            self._progress_raw = (
-                                self._processed_time * 100
-                            ) / self._total_time
-                            if (
-                                hasattr(self._listener, "subsize")
-                                and self._listener.subsize
-                                and self._progress_raw > 0
-                            ):
-                                self._processed_bytes = int(
-                                    self._listener.subsize * (self._progress_raw / 100)
-                                )
-                            if (time() - self._start_time) > 0:
-                                self._speed_raw = self._processed_bytes / (
-                                    time() - self._start_time
-                                )
-                            else:
-                                self._speed_raw = 0
-                            self._eta_raw = (
-                                self._total_time - self._processed_time
-                            ) / self._time_rate
-                        except ZeroDivisionError:
-                            self._progress_raw = 0
-                            self._eta_raw = 0
-            await sleep(0.05)
+    def _progress_line(self, line):
+        if "=" not in line:
+            return
+        key, value = line.strip().split("=", 1)
+        if value == "N/A":
+            return
+        elapsed = max(0.001, time() - self._start_time)
+        if key == "total_size":
+            self._processed_bytes = int(value) + self._last_processed_bytes
+            self._speed_raw = self._processed_bytes / elapsed
+        elif key == "speed":
+            self._time_rate = max(0.1, float(value.rstrip("x")))
+        elif key == "out_time":
+            self._processed_time = time_to_seconds(value) + self._last_processed_time
+            self._progress_raw = min(100, max(0, self._processed_time * 100 / self._total_time)) if self._total_time else 0
+            if getattr(self._listener, "subsize", 0) and self._progress_raw > 0:
+                self._processed_bytes = int(self._listener.subsize * self._progress_raw / 100)
+            self._speed_raw = self._processed_bytes / elapsed
+            self._eta_raw = max(0, self._total_time - self._processed_time) / self._time_rate
+
+    async def _run(self, command, *, custom=False):
+        try:
+            _, stderr, code = await run_media(command, listener=self._listener,
+                                              progress=self._progress_line, custom=custom)
+            return code, stderr.encode()
+        except (OSError, ValueError) as exc:
+            return 1, str(exc).encode()
 
     async def ffmpeg_cmds(self, ffmpeg, f_path):
         self.clear()
@@ -671,12 +525,13 @@ class FFMpeg:
             ffmpeg[index] = output
         if self._listener.is_cancelled:
             return False
-        self._listener.subproc = await create_subprocess_exec(
-            *ffmpeg, stdout=PIPE, stderr=PIPE
-        )
-        await self._ffmpeg_progress()
-        _, stderr = await self._listener.subproc.communicate()
-        code = self._listener.subproc.returncode
+        # Each placeholder is a known output position. Do not override user
+        # thread arguments in custom commands that already specify them.
+        if not any(arg == "-threads" or arg.startswith("-threads:") for arg in ffmpeg):
+            chosen = str(setting("FFMPEG_THREADS", 1))
+            for index in reversed(indices):
+                ffmpeg[index:index] = ["-threads", chosen]
+        code, stderr = await self._run(ffmpeg, custom=True)
         if self._listener.is_cancelled:
             return False
         if code == 0:
@@ -754,12 +609,7 @@ class FFMpeg:
             ]
         if self._listener.is_cancelled:
             return False
-        self._listener.subproc = await create_subprocess_exec(
-            *cmd, stdout=PIPE, stderr=PIPE
-        )
-        await self._ffmpeg_progress()
-        _, stderr = await self._listener.subproc.communicate()
-        code = self._listener.subproc.returncode
+        code, stderr = await self._run(cmd)
         if self._listener.is_cancelled:
             return False
         if code == 0:
@@ -804,12 +654,7 @@ class FFMpeg:
         ]
         if self._listener.is_cancelled:
             return False
-        self._listener.subproc = await create_subprocess_exec(
-            *cmd, stdout=PIPE, stderr=PIPE
-        )
-        await self._ffmpeg_progress()
-        _, stderr = await self._listener.subproc.communicate()
-        code = self._listener.subproc.returncode
+        code, stderr = await self._run(cmd)
         if self._listener.is_cancelled:
             return False
         if code == 0:
@@ -834,95 +679,74 @@ class FFMpeg:
         self._total_time = sample_duration
         dir, name = video_file.rsplit("/", 1)
         output_file = f"{dir}/SAMPLE.{name}"
-        segments = [(0, part_duration)]
         duration = (await get_media_info(video_file))[0]
-        remaining_duration = duration - (part_duration * 2)
-        parts = (sample_duration - (part_duration * 2)) // part_duration
-        time_interval = remaining_duration // parts
-        next_segment = time_interval
-        for _ in range(parts):
-            segments.append((next_segment, next_segment + part_duration))
-            next_segment += time_interval
-        segments.append((duration - part_duration, duration))
-
-        filter_complex = ""
-        for i, (start, end) in enumerate(segments):
-            filter_complex += (
-                f"[0:v]trim=start={start}:end={end},setpts=PTS-STARTPTS[v{i}]; "
-            )
-            filter_complex += (
-                f"[0:a]atrim=start={start}:end={end},asetpts=PTS-STARTPTS[a{i}]; "
-            )
-
-        for i in range(len(segments)):
-            filter_complex += f"[v{i}][a{i}]"
-
-        filter_complex += f"concat=n={len(segments)}:v=1:a=1[vout][aout]"
-
-        cmd = [
-            "taskset",
-            "-c",
-            f"{cores}",
-            BinConfig.FFMPEG_NAME,
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-progress",
-            "pipe:1",
-            "-i",
-            video_file,
-            "-filter_complex",
-            filter_complex,
-            "-map",
-            "[vout]",
-            "-map",
-            "[aout]",
-            "-c:v",
-            "libx264",
-            "-c:a",
-            "aac",
-            "-threads",
-            f"{threads}",
-            output_file,
-        ]
-
-        if self._listener.is_cancelled:
+        if duration <= 0 or sample_duration <= 0 or part_duration <= 0:
             return False
-        self._listener.subproc = await create_subprocess_exec(
-            *cmd, stdout=PIPE, stderr=PIPE
-        )
-        await self._ffmpeg_progress()
-        _, stderr = await self._listener.subproc.communicate()
-        code = self._listener.subproc.returncode
-        if self._listener.is_cancelled:
-            return False
-        if code == -9:
-            self._listener.is_cancelled = True
-            return False
-        elif code == 0:
-            return output_file
-        else:
-            try:
-                stderr = stderr.decode().strip()
-            except Exception:
-                stderr = "Unable to decode the error!"
-            LOGGER.error(
-                f"{stderr}. Something went wrong while creating sample video, mostly file is corrupted. Path: {video_file}"
-            )
-            if await aiopath.exists(output_file):
-                await remove(output_file)
-            return False
+        sample_duration = min(sample_duration, duration)
+        self._total_time = sample_duration
+        count = max(1, min(64, (sample_duration + part_duration - 1) // part_duration))
+        segment_len = sample_duration / count
+        segments = [(i * (duration - segment_len) / max(1, count - 1),
+                     i * (duration - segment_len) / max(1, count - 1) + segment_len)
+                    for i in range(count)]
+        has_audio = any(row.get("codec_type") == "audio" for row in (await get_streams(video_file) or []))
+        # Decode one segment at a time. A trim/concat filter graph with many
+        # distant cuts can buffer decoded frames for every branch in RAM.
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        success = False
+        try:
+            with TemporaryDirectory(prefix=".sample-", dir=dir) as temp:
+                manifest = Path(temp, "concat.txt")
+                names = []
+                for i, (begin, end) in enumerate(segments):
+                    if self._listener.is_cancelled:
+                        return False
+                    name = f"segment-{i:03}.mkv"
+                    output = str(Path(temp, name))
+                    cmd = [BinConfig.FFMPEG_NAME, "-hide_banner", "-loglevel", "error",
+                           "-progress", "pipe:1", "-ss", str(begin), "-i", video_file,
+                           "-t", str(end - begin), "-map", "0:v:0",
+                           *(["-map", "0:a:0", "-c:a", "aac"] if has_audio else ["-an"]),
+                           "-c:v", "libx264", output]
+                    code, stderr = await self._run(cmd)
+                    if code != 0 or self._listener.is_cancelled:
+                        LOGGER.warning(f"Sample segment failed: {stderr.decode(errors='replace')}")
+                        return False
+                    names.append(f"file '{name}'")
+                    self._last_processed_time += end - begin
+                manifest.write_text("\n".join(names) + "\n")
+                # Segment files share codecs; concatenation is a low-RAM remux.
+                code, stderr = await self._run([BinConfig.FFMPEG_NAME, "-hide_banner",
+                    "-loglevel", "error", "-f", "concat", "-safe", "1", "-i",
+                    str(manifest), "-c", "copy", output_file])
+                success = code == 0 and not self._listener.is_cancelled
+                if not success:
+                    LOGGER.warning(f"Sample concatenation failed: {stderr.decode(errors='replace')}")
+                return output_file if success else False
+        finally:
+            if not success:
+                with suppress(OSError):
+                    await remove(output_file)
 
     async def split(self, f_path, file_, parts, split_size):
         self.clear()
         multi_streams = True
         self._total_time = duration = (await get_media_info(f_path))[0]
         base_name, extension = ospath.splitext(file_)
-        split_size -= 16 * 1024 * 1024
+        split_size -= min(16 * 1024 * 1024, max(1, split_size // 10))
+        if split_size <= 0:
+            return False
         start_time = 0
         i = 1
+        created = []
+        async def failed():
+            for path in created:
+                with suppress(OSError):
+                    await remove(path)
+            return False
         while i <= parts or start_time < duration - 4:
-            out_path = f_path.replace(file_, f"{base_name}.part{i:03}{extension}")
+            out_path = ospath.join(ospath.dirname(f_path), f"{base_name}.part{i:03}{extension}")
             cmd = [
                 "taskset",
                 "-c",
@@ -943,8 +767,6 @@ class FFMpeg:
                 "0",
                 "-map_chapters",
                 "-1",
-                "-async",
-                "1",
                 "-strict",
                 "-2",
                 "-c",
@@ -954,21 +776,16 @@ class FFMpeg:
                 out_path,
             ]
             if not multi_streams:
-                del cmd[15]
-                del cmd[15]
+                map_pos = cmd.index("-map")
+                del cmd[map_pos:map_pos+2]
             if self._listener.is_cancelled:
-                return False
-            self._listener.subproc = await create_subprocess_exec(
-                *cmd, stdout=PIPE, stderr=PIPE
-            )
-            await self._ffmpeg_progress()
-            _, stderr = await self._listener.subproc.communicate()
-            code = self._listener.subproc.returncode
+                return await failed()
+            code, stderr = await self._run(cmd)
             if self._listener.is_cancelled:
-                return False
+                return await failed()
             if code == -9:
                 self._listener.is_cancelled = True
-                return False
+                return await failed()
             elif code != 0:
                 try:
                     stderr = stderr.decode().strip()
@@ -986,21 +803,26 @@ class FFMpeg:
                     LOGGER.warning(
                         f"{stderr}. Unable to split this video, if it's size less than {self._listener.max_split_size} will be uploaded as it is. Path: {f_path}"
                     )
-                return False
+                return await failed()
+            created.append(out_path)
             out_size = await aiopath.getsize(out_path)
             if out_size > self._listener.max_split_size:
                 split_size -= (out_size - self._listener.max_split_size) + 5000000
+                if split_size <= 0:
+                    await remove(out_path)
+                    return await failed()
                 LOGGER.warning(
                     f"Part size is {out_size}. Trying again with lower split size!. Path: {f_path}"
                 )
                 await remove(out_path)
+                created.remove(out_path)
                 continue
             lpd = (await get_media_info(out_path))[0]
             if lpd == 0:
                 LOGGER.error(
                     f"Something went wrong while splitting, mostly file is corrupted. Path: {f_path}"
                 )
-                break
+                return await failed()
             elif duration == lpd:
                 LOGGER.warning(
                     f"This file has been splitted with default stream and audio, so you will only see one part with less size from orginal one because it doesn't have all streams and audios. This happens mostly with MKV videos. Path: {f_path}"
@@ -1008,9 +830,12 @@ class FFMpeg:
                 break
             elif lpd <= 3:
                 await remove(out_path)
+                created.remove(out_path)
+                if not created or start_time < duration - 4:
+                    return await failed()
                 break
             self._last_processed_time += lpd
             self._last_processed_bytes += out_size
             start_time += lpd - 3
             i += 1
-        return True
+        return bool(created)

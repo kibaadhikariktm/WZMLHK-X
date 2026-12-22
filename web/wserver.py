@@ -9,6 +9,7 @@ bot_loop = new_event_loop()
 set_event_loop(bot_loop)
 
 from asyncio import sleep
+from os import getenv
 from urllib.parse import urlparse
 from contextlib import asynccontextmanager
 from logging import INFO, WARNING, FileHandler, StreamHandler, basicConfig, getLogger
@@ -45,10 +46,14 @@ SERVICES = {
 async def lifespan(app: FastAPI):
     global aria2, qbittorrent
     aria2 = Aria2HttpClient("http://localhost:6800/jsonrpc")
-    qbittorrent = await create_client("http://localhost:8090/api/v2/")
-    yield
-    await aria2.close()
-    await qbittorrent.close()
+    try:
+        if getenv("WZ_DISABLE_TORRENTS") != "1":
+            qbittorrent = await create_client("http://localhost:8090/api/v2/")
+        yield
+    finally:
+        await aria2.close()
+        if qbittorrent is not None:
+            await qbittorrent.close()
 
 
 app = FastAPI(lifespan=lifespan)
@@ -144,6 +149,9 @@ async def handle_torrent(request: Request):
                 "message": "The PIN you entered is incorrect",
             }
         )
+
+    if len(gid) > 20 and not gid.startswith("SABnzbd_nzo") and qbittorrent is None:
+        return JSONResponse({"files": [], "engine": "", "error": "Torrents disabled", "message": "qBittorrent is not available"})
 
     if request.method == "POST":
         if not (mode := params.get("mode")):

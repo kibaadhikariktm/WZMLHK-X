@@ -20,10 +20,11 @@ from .help_messages import (
     YT_HELP_DICT,
 )
 from .telegraph_helper import telegraph
+from .media_runtime import setting
 
 COMMAND_USAGE = {}
 
-THREAD_POOL = ThreadPoolExecutor(max_workers=32)
+THREAD_POOL = ThreadPoolExecutor(max_workers=setting("SYNC_WORKERS", 8, high=32))
 
 
 class SetInterval:

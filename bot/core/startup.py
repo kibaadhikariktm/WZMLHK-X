@@ -1,6 +1,6 @@
 from asyncio import create_subprocess_exec, create_subprocess_shell, sleep
 from importlib import import_module
-from os import environ, getenv, path as ospath
+from os import environ, getcwd, path as ospath
 
 from aiofiles import open as aiopen
 from aiofiles.os import makedirs, remove, path as aiopath
@@ -33,15 +33,12 @@ from .torrent_manager import TorrentManager
 
 async def update_qb_options():
     LOGGER.info("Get qBittorrent options from server")
+    if not TorrentManager.qbittorrent:
+        return
     if not qbit_options:
-        if not TorrentManager.qbittorrent:
-            LOGGER.warning(
-                "qBittorrent is not initialized. Skipping qBittorrent options update."
-            )
-            return
         opt = await TorrentManager.qbittorrent.app.preferences()
         qbit_options.update(opt)
-        del qbit_options["listen_port"]
+        qbit_options.pop("listen_port", None)
         for k in list(qbit_options.keys()):
             if k.startswith("rss"):
                 del qbit_options[k]
@@ -311,12 +308,12 @@ async def load_configurations():
         )
     ).wait()
 
-    PORT = getenv("PORT", "") or Config.BASE_URL_PORT
-    if PORT:
-        await create_subprocess_shell(
-            f"gunicorn -k uvicorn.workers.UvicornWorker -w 1 web.wserver:app --bind 0.0.0.0:{PORT}"
-        )
-        await create_subprocess_shell("python3 cron_boot.py")
+    if not Config.DISABLE_TORRENTS:
+        process = await create_subprocess_exec(BinConfig.QBIT_NAME, "-d", f"--profile={getcwd()}")
+        if await process.wait():
+            LOGGER.warning("qBittorrent startup returned an error")
+    from .web_service import start_web
+    await start_web()
 
     if await aiopath.exists("cfg.zip"):
         if await aiopath.exists("/JDownloader/cfg"):

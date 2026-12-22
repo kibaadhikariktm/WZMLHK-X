@@ -6,9 +6,10 @@ from asyncio import (
     wait_for,
     TimeoutError as AsyncTimeoutError,
     Event,
+    Lock,
 )
+from contextlib import suppress
 from datetime import datetime
-from math import ceil, floor
 from mimetypes import guess_extension
 from os import path as ospath
 from pathlib import Path
@@ -30,6 +31,14 @@ from ...core.config_manager import Config
 from ...core.tg_client import TgClient
 
 
+def download_ranges(file_size, num_parts):
+    if file_size <= 0:
+        raise ValueError("Telegram file is empty or its size is unknown")
+    num_parts = max(1, min(num_parts, file_size))
+    return [(i * file_size // num_parts, (i + 1) * file_size // num_parts - 1)
+            for i in range(num_parts)]
+
+
 class HyperTGDownload:
     def __init__(self):
         self.clients = TgClient.helper_bots
@@ -38,7 +47,7 @@ class HyperTGDownload:
         self.dump_chat = None
         self.download_dir = "downloads/"
         self.directory = None
-        self.num_parts = Config.HYPER_THREADS or max(8, len(self.clients))
+        self.num_parts = max(1, min(64, int(Config.HYPER_THREADS or max(8, len(self.clients)))))
         self.cache_file_ref = {}
         self.cache_last_access = {}
         self.cache_max_size = 100
@@ -48,7 +57,7 @@ class HyperTGDownload:
         self.file_name = ""
         self._cancel_event = Event()
         self.session_pool = {}
-        create_task(self._clean_cache())
+        self._session_lock = Lock()
 
     @staticmethod
     async def get_media_type(message):
@@ -107,23 +116,11 @@ class HyperTGDownload:
             self.cache_last_access[index] = time()
         return self.cache_file_ref[index]
 
-    async def _clean_cache(self):
-        while True:
-            await sleep(15 * 60)
-            current_time = time()
-            expired_keys = [
-                k
-                for k, v in self.cache_last_access.items()
-                if current_time - v > 45 * 60
-            ]
-
-            for key in expired_keys:
-                if key in self.cache_file_ref:
-                    del self.cache_file_ref[key]
-                if key in self.cache_last_access:
-                    del self.cache_last_access[key]
-
     async def generate_media_session(self, client, file_id, index, max_retries=3):
+        async with self._session_lock:
+            return await self._generate_media_session(client, file_id, index, max_retries)
+
+    async def _generate_media_session(self, client, file_id, index, max_retries):
         session_key = (index, file_id.dc_id)
 
         if session_key in self.session_pool:
@@ -131,6 +128,7 @@ class HyperTGDownload:
 
         retries = 0
         while retries < max_retries:
+            media_session = None
             try:
                 if file_id.dc_id != await client.storage.dc_id():
                     media_session = Session(
@@ -159,7 +157,6 @@ class HyperTGDownload:
                         except AuthBytesInvalid:
                             await sleep(1)
                     else:
-                        await media_session.stop()
                         raise AuthBytesInvalid
                 else:
                     media_session = Session(
@@ -177,6 +174,10 @@ class HyperTGDownload:
             except Exception:
                 retries += 1
                 await sleep(1)
+            finally:
+                if media_session is not None and session_key not in self.session_pool:
+                    with suppress(Exception):
+                        await media_session.stop()
 
         raise ValueError(f"Failed to create media session after {max_retries} attempts")
 
@@ -232,6 +233,8 @@ class HyperTGDownload:
 
         self.work_loads[index] += 1
         current_retry = 0
+        current_part = 1
+        current_offset = offset_bytes
 
         try:
             while current_retry < max_retries:
@@ -240,13 +243,8 @@ class HyperTGDownload:
                         raise CancelledError("Download cancelled")
 
                     file_id = await self.get_file_id(client, index)
-                    media_session, location = await gather(
-                        self.generate_media_session(client, file_id, index),
-                        self.get_location(file_id),
-                    )
-
-                    current_part = 1
-                    current_offset = offset_bytes
+                    media_session = await self.generate_media_session(client, file_id, index)
+                    location = await self.get_location(file_id)
 
                     while current_part <= part_count:
                         if self._cancel_event.is_set():
@@ -281,16 +279,15 @@ class HyperTGDownload:
 
                                 current_part += 1
                                 current_offset += self.chunk_size
-                                self._processed_bytes += len(chunk)
+                                current_retry = 0
                             else:
                                 raise ValueError(f"Unexpected response: {r}")
 
-                        except (FloodWait, AsyncTimeoutError, ConnectionError) as e:
-                            if isinstance(e, FloodWait):
-                                await sleep(e.value + 1)
-                            else:
-                                await sleep(1)
+                        except FloodWait as e:
+                            await sleep(e.value + 1)
                             continue
+                        except (AsyncTimeoutError, ConnectionError):
+                            raise
 
                     if current_part <= part_count:
                         raise ValueError(
@@ -315,10 +312,13 @@ class HyperTGDownload:
             try:
                 if callable(progress):
                     await progress(
-                        self._processed_bytes, self.file_size, *progress_args
+                        min(self._processed_bytes, self.file_size), self.file_size, *progress_args
                     )
                 await sleep(1)
-            except (CancelledError, StopTransmission):
+            except StopTransmission:
+                self._cancel_event.set()
+                break
+            except CancelledError:
                 break
             except Exception:
                 await sleep(1)
@@ -330,14 +330,13 @@ class HyperTGDownload:
         first_part_cut = from_bytes - offset
         last_part_cut = until_bytes % self.chunk_size + 1
 
-        part_count = ceil(until_bytes / self.chunk_size) - floor(
-            offset / self.chunk_size
-        )
+        part_count = until_bytes // self.chunk_size - offset // self.chunk_size + 1
         part_file_path = ospath.join(
             self.directory, f"{self.file_name}.temp.{part_index:02d}"
         )
 
         for attempt in range(max_retries):
+            written = 0
             try:
                 async with aiopen(part_file_path, "wb") as f:
                     async for chunk in self.get_file(
@@ -346,12 +345,17 @@ class HyperTGDownload:
                         if self._cancel_event.is_set():
                             raise CancelledError("Download cancelled")
                         await f.write(chunk)
+                        written += len(chunk)
+                        self._processed_bytes += len(chunk)
+                if ospath.getsize(part_file_path) != until_bytes - from_bytes + 1:
+                    raise ValueError("Incomplete HyperDL part")
                 return part_index, part_file_path
-            except (AsyncTimeoutError, ConnectionError):
+            except (AsyncTimeoutError, ConnectionError, AttributeError):
+                self._processed_bytes = max(0, self._processed_bytes - written)
                 if attempt == max_retries - 1:
                     raise
                 await sleep((attempt + 1) * 2)
-                self._processed_bytes = 0
+
 
     async def handle_download(self, progress, progress_args):
         self._cancel_event.clear()
@@ -369,11 +373,7 @@ class HyperTGDownload:
         if self.file_size < 10 * 1024 * 1024:
             num_parts = 1
 
-        part_size = self.file_size // num_parts if num_parts > 0 else self.file_size
-        ranges = [
-            (i * part_size, min((i + 1) * part_size - 1, self.file_size - 1))
-            for i in range(num_parts)
-        ]
+        ranges = download_ranges(self.file_size, num_parts)
 
         tasks = []
         prog_task = None
@@ -392,7 +392,7 @@ class HyperTGDownload:
                     try:
                         async with aiopen(part_file_path, "rb") as part_file:
                             while True:
-                                chunk = await part_file.read(8 * 1024 * 1024)
+                                chunk = await part_file.read(1024 * 1024)
                                 if not chunk:
                                     break
                                 await temp_file.write(chunk)
@@ -406,6 +406,8 @@ class HyperTGDownload:
             if prog_task and not prog_task.done():
                 prog_task.cancel()
 
+            if ospath.getsize(temp_file_path) != self.file_size:
+                raise ValueError("Incomplete HyperDL result")
             file_path = ospath.splitext(temp_file_path)[0]
             await move(temp_file_path, file_path)
 
@@ -417,7 +419,7 @@ class HyperTGDownload:
             return None
         except Exception as e:
             LOGGER.error(f"HyperDL Error: {e}")
-            return None
+            raise
         finally:
             self._cancel_event.set()
             if prog_task and not prog_task.done():
@@ -426,6 +428,10 @@ class HyperTGDownload:
             for task in tasks:
                 if not task.done():
                     task.cancel()
+
+            await gather(*tasks, *([prog_task] if prog_task else []), return_exceptions=True)
+            with suppress(OSError):
+                await remove(temp_file_path)
 
             for i in range(len(ranges)):
                 part_path = ospath.join(
@@ -507,3 +513,10 @@ class HyperTGDownload:
         except Exception as e:
             LOGGER.error(f"Download media error: {e}")
             raise
+        finally:
+            self._cancel_event.set()
+            await gather(*(session.stop() for session in self.session_pool.values()), return_exceptions=True)
+            self.session_pool.clear()
+            self.cache_file_ref.clear()
+            self.cache_last_access.clear()
+            self.message = None

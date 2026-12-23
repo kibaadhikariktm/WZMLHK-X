@@ -15,9 +15,9 @@ from ... import bot_loop, user_data
 from ...core.config_manager import Config
 from ..telegram_helper.button_build import ButtonMaker
 from .help_messages import (
-    CLONE_HELP_DICT,
-    MIRROR_HELP_DICT,
-    YT_HELP_DICT,
+    HELP_SECTIONS,
+    HELP_TOPIC_LABELS,
+    render_help,
 )
 from .telegraph_helper import telegraph
 from .media_runtime import setting
@@ -43,30 +43,32 @@ class SetInterval:
 
 
 def _build_command_usage(help_dict, command_key):
-    buttons = ButtonMaker()
-    cmd_list = list(help_dict.keys())[1:]
+    cmd_list = [key for key in help_dict if key != "main"]
     cmd_pages = [cmd_list[i : i + 10] for i in range(0, len(cmd_list), 10)]
     temp_store = []
 
     for i, page in enumerate(cmd_pages):
+        buttons = ButtonMaker()
         for name in page:
-            buttons.data_button(name, f"help {command_key} {name} {i}")
+            buttons.data_button(
+                HELP_TOPIC_LABELS.get(name, name.replace("-", " ")),
+                f"help {command_key} {name} {i}",
+            )
         if len(cmd_pages) > 1:
             if i > 0:
-                buttons.data_button("⫷", f"help pre {command_key} {i - 1}")
+                buttons.data_button("‹ Previous", f"help section {command_key} {i - 1}", "l_body")
             if i < len(cmd_pages) - 1:
-                buttons.data_button("⫸", f"help nex {command_key} {i + 1}")
+                buttons.data_button("Next ›", f"help section {command_key} {i + 1}", "l_body")
+        buttons.data_button("Help Home", "help home", "footer")
         buttons.data_button("Close", "help close", "footer", style=ButtonStyle.DANGER)
-        temp_store.append(buttons.build_menu(2))
-        buttons.reset()
+        temp_store.append(buttons.build_menu(2, f_cols=2))
 
-    COMMAND_USAGE[command_key] = [help_dict["main"], *temp_store]
+    COMMAND_USAGE[command_key] = [render_help(help_dict["main"]), *temp_store]
 
 
 def create_help_buttons():
-    _build_command_usage(MIRROR_HELP_DICT, "mirror")
-    _build_command_usage(YT_HELP_DICT, "yt")
-    _build_command_usage(CLONE_HELP_DICT, "clone")
+    for command_key, help_dict in HELP_SECTIONS.items():
+        _build_command_usage(help_dict, command_key)
 
 
 def compare_versions(v1, v2):

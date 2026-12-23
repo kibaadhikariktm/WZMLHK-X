@@ -53,6 +53,8 @@ class QbittorrentStatus:
 
     async def status(self):
         await self.update()
+        if getattr(self.listener, "selection_pending", False):
+            return MirrorStatus.STATUS_SELECTION
         state = self._info.state
         if state == "queuedDL" or self.queued:
             return MirrorStatus.STATUS_QUEUEDL

@@ -196,7 +196,7 @@ if __name__ == "__main__":
                 Config=NS(BASE_URL="mock",TORRENT_TIMEOUT=120), filter_qbit=tf.filter_qbit,
                 check_blacklisted_keywords=AsyncMock(return_value=(False,None)),
                 stop_duplicate_check=AsyncMock(return_value=(None,None)), limit_checker=AsyncMock(return_value=None),
-                on_download_start=AsyncMock(), send_message=AsyncMock(), bt_selection_buttons=lambda h:None,
+                on_download_start=AsyncMock(), send_message=AsyncMock(), bt_selection_buttons=lambda *a:None,
                 qb_torrents={}, sleep=AsyncMock(), AQError=RuntimeError)
             run = code_from("bot/helper/mirror_leech_utils/download_utils/qbit_download.py","_add_filtered_qb",env)
             await run(l,"/tmp/test-range",None,None)

@@ -174,7 +174,7 @@ async def status_pages(_, query):
                     tasks["Clone"] += 1
                 case MirrorStatus.STATUS_CHECK:
                     tasks["CheckUp"] += 1
-                case MirrorStatus.STATUS_PAUSED:
+                case MirrorStatus.STATUS_PAUSED | MirrorStatus.STATUS_SELECTION:
                     tasks["Pause"] += 1
                 case MirrorStatus.STATUS_SAMVID:
                     tasks["SamVid"] += 1

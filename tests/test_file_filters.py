@@ -244,7 +244,7 @@ if __name__ == "__main__":
                     Path=Path, suppress=suppress, Config=types.SimpleNamespace(BASE_URL="mock", TORRENT_TIMEOUT=120),
                     filter_qbit=tf.filter_qbit, check_blacklisted_keywords=AsyncMock(return_value=(False, None)),
                     stop_duplicate_check=AsyncMock(return_value=(None, None)), limit_checker=AsyncMock(return_value=None),
-                    on_download_start=AsyncMock(), send_message=AsyncMock(), bt_selection_buttons=lambda h: None,
+                    on_download_start=AsyncMock(), send_message=AsyncMock(), bt_selection_buttons=lambda *a: None,
                     qb_torrents={}, sleep=AsyncMock(), AQError=RuntimeError)
                 exec(compile(ast.Module(body=[fn], type_ignores=[]), str(p), "exec"), env)
                 await env["_add_filtered_qb"](l, "/tmp/filter-test", None, None)

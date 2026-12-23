@@ -8,260 +8,62 @@ from asyncio import new_event_loop, set_event_loop
 bot_loop = new_event_loop()
 set_event_loop(bot_loop)
 
-from asyncio import sleep
+from asyncio import TimeoutError
 from os import getenv
 from urllib.parse import urlparse
-from contextlib import asynccontextmanager
 from logging import INFO, WARNING, FileHandler, StreamHandler, basicConfig, getLogger
+import json
 
-from aioaria2 import Aria2HttpClient
-from aiohttp.client_exceptions import ClientError
-from aioqbt.client import create_client
 from fastapi import FastAPI, Request, HTTPException
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.templating import Jinja2Templates
-from sabnzbdapi import SabnzbdClient
-from aioqbt.exc import AQError
-
-from web.nodes import extract_file_ids, make_tree
 from aiohttp import ClientSession
+from web.selector_protocol import request as selector_request, REQUEST_LIMIT
 
 getLogger("httpx").setLevel(WARNING)
 getLogger("aiohttp").setLevel(WARNING)
 
-aria2 = None
-qbittorrent = None
-sabnzbd_client = SabnzbdClient(
-    host="http://localhost",
-    api_key="admin",
-    port="8070",
-)
 SERVICES = {
     "nzb": {"url": "http://localhost:8070/"},
     "qbit": {"url": "http://localhost:8090", "password": "wzmlx"},
 }
-
-
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    global aria2, qbittorrent
-    aria2 = Aria2HttpClient("http://localhost:6800/jsonrpc")
-    try:
-        if getenv("WZ_DISABLE_TORRENTS") != "1":
-            qbittorrent = await create_client("http://localhost:8090/api/v2/")
-        yield
-    finally:
-        await aria2.close()
-        if qbittorrent is not None:
-            await qbittorrent.close()
-
-
-app = FastAPI(lifespan=lifespan)
-
-
+app = FastAPI()
 templates = Jinja2Templates(directory="web/templates/")
-
-basicConfig(
-    format="[%(asctime)s] [%(levelname)s] - %(message)s",  #  [%(filename)s:%(lineno)d]
-    datefmt="%d-%b-%y %I:%M:%S %p",
-    handlers=[FileHandler("log.txt"), StreamHandler()],
-    level=INFO,
-)
-
+basicConfig(format="[%(asctime)s] [%(levelname)s] - %(message)s", handlers=[FileHandler("log.txt"), StreamHandler()], level=INFO)
 LOGGER = getLogger(__name__)
-
-
-async def re_verify(paused, resumed, hash_id):
-    k = 0
-    while True:
-        res = await qbittorrent.torrents.files(hash_id)
-        verify = True
-        for i in res:
-            if i.index in paused and i.priority != 0:
-                verify = False
-                break
-            if i.index in resumed and i.priority == 0:
-                verify = False
-                break
-        if verify:
-            break
-        LOGGER.info("Reverification Failed! Correcting stuff...")
-        await sleep(0.5)
-        if paused:
-            try:
-                await qbittorrent.torrents.file_prio(
-                    hash=hash_id, id=paused, priority=0
-                )
-            except (ClientError, TimeoutError, Exception, AQError) as e:
-                LOGGER.error(f"{e} Errored in reverification paused!")
-        if resumed:
-            try:
-                await qbittorrent.torrents.file_prio(
-                    hash=hash_id, id=resumed, priority=1
-                )
-            except (ClientError, TimeoutError, Exception, AQError) as e:
-                LOGGER.error(f"{e} Errored in reverification resumed!")
-        k += 1
-        if k > 5:
-            return False
-    LOGGER.info(f"Verified! Hash: {hash_id}")
-    return True
+SELECTOR_HEADERS = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer",
+                    "X-Content-Type-Options": "nosniff", "X-Frame-Options": "DENY",
+                    "Content-Security-Policy": "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"}
 
 
 @app.get("/app/files", response_class=HTMLResponse)
 async def files(request: Request):
-    return templates.TemplateResponse(request, "page.html")
+    return templates.TemplateResponse(request, "page.html", headers=SELECTOR_HEADERS)
 
 
-@app.api_route(
-    "/app/files/torrent", methods=["GET", "POST"], response_class=HTMLResponse
-)
+@app.post("/app/files/torrent")
 async def handle_torrent(request: Request):
-    params = request.query_params
-
-    if not (gid := params.get("gid")):
-        return JSONResponse(
-            {
-                "files": [],
-                "engine": "",
-                "error": "GID is missing",
-                "message": "GID not specified",
-            }
-        )
-
-    if not (pin := params.get("pin")):
-        return JSONResponse(
-            {
-                "files": [],
-                "engine": "",
-                "error": "Pin is missing",
-                "message": "PIN not specified",
-            }
-        )
-
-    code = "".join([nbr for nbr in gid if nbr.isdigit()][:4])
-    if code != pin:
-        return JSONResponse(
-            {
-                "files": [],
-                "engine": "",
-                "error": "Invalid pin",
-                "message": "The PIN you entered is incorrect",
-            }
-        )
-
-    if len(gid) > 20 and not gid.startswith("SABnzbd_nzo") and qbittorrent is None:
-        return JSONResponse({"files": [], "engine": "", "error": "Torrents disabled", "message": "qBittorrent is not available"})
-
-    if request.method == "POST":
-        if not (mode := params.get("mode")):
-            return JSONResponse(
-                {
-                    "files": [],
-                    "engine": "",
-                    "error": "Mode is not specified",
-                    "message": "Mode is not specified",
-                }
-            )
-        data = await request.json()
-        if mode == "rename":
-            if len(gid) > 20:
-                await handle_rename(gid, data)
-                content = {
-                    "files": [],
-                    "engine": "",
-                    "error": "",
-                    "message": "Rename successfully.",
-                }
-            else:
-                content = {
-                    "files": [],
-                    "engine": "",
-                    "error": "Rename failed.",
-                    "message": "Cannot rename aria2c torrent file",
-                }
-        else:
-            selected_files, unselected_files = extract_file_ids(data)
-            if gid.startswith("SABnzbd_nzo"):
-                await set_sabnzbd(gid, unselected_files)
-            elif len(gid) > 20:
-                await set_qbittorrent(gid, selected_files, unselected_files)
-            else:
-                selected_files = ",".join(selected_files)
-                await set_aria2(gid, selected_files)
-            content = {
-                "files": [],
-                "engine": "",
-                "error": "",
-                "message": "Your selection has been submitted successfully.",
-            }
-    else:
-        try:
-            if gid.startswith("SABnzbd_nzo"):
-                res = await sabnzbd_client.get_files(gid)
-                content = make_tree(res, "sabnzbd")
-            elif len(gid) > 20:
-                res = await qbittorrent.torrents.files(gid)
-                content = make_tree(res, "qbittorrent")
-            else:
-                res = await aria2.getFiles(gid)
-                op = await aria2.getOption(gid)
-                fpath = f"{op['dir']}/"
-                content = make_tree(res, "aria2", fpath)
-        except (ClientError, TimeoutError, Exception, AQError) as e:
-            LOGGER.error(str(e))
-            content = {
-                "files": [],
-                "engine": "",
-                "error": "Error getting files",
-                "message": str(e),
-            }
-    return JSONResponse(content)
-
-
-async def handle_rename(gid, data):
     try:
-        _type = data["type"]
-        del data["type"]
-        if _type == "file":
-            await qbittorrent.torrents.rename_file(hash=gid, **data)
-        else:
-            await qbittorrent.torrents.rename_folder(hash=gid, **data)
-    except (ClientError, TimeoutError, Exception, AQError) as e:
-        LOGGER.error(f"{e} Errored in renaming")
-
-
-async def set_sabnzbd(gid, unselected_files):
-    await sabnzbd_client.remove_file(gid, unselected_files)
-    LOGGER.info(f"Verified! nzo_id: {gid}")
-
-
-async def set_qbittorrent(gid, selected_files, unselected_files):
-    if unselected_files:
-        try:
-            await qbittorrent.torrents.file_prio(
-                hash=gid, id=unselected_files, priority=0
-            )
-        except (ClientError, TimeoutError, Exception, AQError) as e:
-            LOGGER.error(f"{e} Errored in paused")
-    if selected_files:
-        try:
-            await qbittorrent.torrents.file_prio(
-                hash=gid, id=selected_files, priority=1
-            )
-        except (ClientError, TimeoutError, Exception, AQError) as e:
-            LOGGER.error(f"{e} Errored in resumed")
-    await sleep(0.5)
-    if not await re_verify(unselected_files, selected_files, gid):
-        LOGGER.error(f"Verification Failed! Hash: {gid}")
-
-
-async def set_aria2(gid, selected_files):
-    res = await aria2.changeOption(gid, {"select-file": selected_files})
-    if res == "OK":
-        LOGGER.info(f"Verified! Gid: {gid}")
-    else:
-        LOGGER.info(f"Verification Failed! Report! Gid: {gid}")
+        if not request.headers.get("content-type", "").startswith("application/json"):
+            return JSONResponse({"ok":False,"error":"JSON required."}, status_code=415, headers=SELECTOR_HEADERS)
+        raw = bytearray()
+        async for chunk in request.stream():
+            if len(raw) + len(chunk) > REQUEST_LIMIT:
+                return JSONResponse({"ok":False,"error":"Selection request too large."}, status_code=413, headers=SELECTOR_HEADERS)
+            raw.extend(chunk)
+        data = json.loads(raw)
+        socket = getenv("WZ_SELECTOR_SOCKET")
+        if not socket:
+            raise OSError("Selector bridge unavailable")
+        response = await selector_request(socket, data)
+        return JSONResponse(response, status_code=200 if response.get("ok") else 400, headers=SELECTOR_HEADERS)
+    except (ValueError, TypeError):
+        return JSONResponse({"ok":False,"error":"Invalid selector request."}, status_code=400, headers=SELECTOR_HEADERS)
+    except (OSError, TimeoutError, EOFError):
+        return JSONResponse({"ok":False,"error":"Bot selector unavailable. Retry shortly."}, status_code=503, headers=SELECTOR_HEADERS)
+    except Exception:
+        LOGGER.exception("Selector bridge error")
+        return JSONResponse({"ok":False,"error":"Selector unavailable. Retry shortly."}, status_code=503, headers=SELECTOR_HEADERS)
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -349,6 +151,6 @@ async def qbittorrent_proxy(path: str = "", request: Request = None):
 @app.exception_handler(Exception)
 async def page_not_found(_, exc):
     return HTMLResponse(
-        f"<h1>404: Task not found! Mostly wrong input. <br><br>Error: {exc}</h1>",
+        "<h1>Request could not be completed.</h1>",
         status_code=404,
     )

@@ -57,7 +57,7 @@ async def add_aria2_download(listener, dpath, header, ratio, seed_time):
 
     filt = for_listener(listener)
     file_limit = getattr(listener, "file_limit", None)
-    if filt.active or file_limit is not None:
+    if filt.active or file_limit is not None or (Config.BASE_URL and listener.select):
         # A known torrent can be safely paused through the metadata hand-off.
         is_torrent = (listener.link.lower().startswith("magnet:")
                       or urlsplit(listener.link).path.lower().endswith(".torrent")
@@ -70,6 +70,9 @@ async def add_aria2_download(listener, dpath, header, ratio, seed_time):
             await listener.on_download_error(
                 "-fl cannot select files from this URL; use a torrent or a supported multi-file source."
             )
+            return
+        if Config.BASE_URL and listener.select:
+            await listener.on_download_error("Use a magnet, .torrent file, or recognized torrent URL with -s.")
             return
         if listener.name and filt.match(listener.name, early=True):
             await listener.on_download_error(NO_ELIGIBLE)
@@ -142,7 +145,7 @@ async def add_aria2_download(listener, dpath, header, ratio, seed_time):
     elif listener.select and "bittorrent" in download and not is_metadata(download):
         if not add_to_queue:
             await TorrentManager.aria2.forcePause(gid)
-        SBUTTONS = bt_selection_buttons(gid)
+        SBUTTONS = bt_selection_buttons(gid, listener)
         msg = "Your download paused. Choose files then press Done Selecting button to start downloading."
         await send_message(listener.message, msg, SBUTTONS)
 
@@ -152,11 +155,11 @@ async def add_aria2_download(listener, dpath, header, ratio, seed_time):
             return
         async with task_dict_lock:
             task = task_dict[listener.mid]
-            task.queued = False
             await task.update()
             new_gid = task.gid()
 
-        await TorrentManager.aria2.unpause(new_gid)
+        from ...ext_utils.selection_session import queued_resume
+        await queued_resume(listener, lambda: TorrentManager.aria2.unpause(new_gid))
         LOGGER.info(f"Start Queued Download from Aria2c: {name}. Gid: {new_gid}")
 
 
@@ -246,8 +249,8 @@ async def _add_filtered_torrent(listener, dpath, options):
         listener.filter_preparing = False
         if Config.BASE_URL and listener.select:
             await send_message(listener.message,
-                "Excluded files have been deselected. Choose any additional files, then press Done Selecting.",
-                bt_selection_buttons(current))
+                "Choose and save files in the web selector, then press Done Selecting.",
+                bt_selection_buttons(current, listener))
         else:
             await api.unpause(current)
         started = True

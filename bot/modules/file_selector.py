@@ -1,192 +1,112 @@
-from aiofiles.os import remove, path as aiopath
 from asyncio import iscoroutinefunction
+from html import escape
+from time import monotonic
 
-from .. import (
-    task_dict,
-    task_dict_lock,
-    user_data,
-    LOGGER,
-    sabnzbd_client,
-)
+from .. import task_dict, task_dict_lock, user_data, LOGGER, sabnzbd_client
 from ..core.config_manager import Config
 from ..core.torrent_manager import TorrentManager
-from ..helper.ext_utils.bot_utils import (
-    bt_selection_buttons,
-    new_task,
-)
-from ..helper.ext_utils.status_utils import get_task_by_gid, MirrorStatus
-from ..helper.ext_utils.file_filters import for_listener
-from ..helper.ext_utils.torrent_filters import filter_qbit, filter_aria
-from ..helper.ext_utils.task_manager import limit_checker
-from ..helper.telegram_helper.message_utils import (
-    send_message,
-    send_status_message,
-    delete_message,
-)
+from ..helper.ext_utils.bot_utils import bt_selection_buttons, new_task
+from ..helper.ext_utils.status_utils import get_task_by_gid, MirrorStatus, get_readable_file_size
+from ..helper.ext_utils.selection_session import confirm, lock_for
+from ..helper.telegram_helper.message_utils import send_message, send_status_message, delete_message
+
+
+def allowed(task, user_id):
+    return (task.listener.user_id == user_id or Config.OWNER_ID == user_id
+            or user_data.get(user_id, {}).get('SUDO', False))
 
 
 @new_task
 async def select(_, message):
     if not Config.BASE_URL:
-        await send_message(message, "Base URL not defined!")
-        return
+        return await send_message(message, 'Base URL not defined!')
     user_id = message.from_user.id
-    msg = message.text.split()
-    if len(msg) > 1:
-        gid = msg[1]
-        task = await get_task_by_gid(gid)
-        if task is None:
-            await send_message(message, f"GID: <code>{gid}</code> Not Found.")
-            return
-    elif reply_to_id := message.reply_to_message_id:
+    parts = message.text.split()
+    if len(parts) > 1:
+        task = await get_task_by_gid(parts[1])
+    elif reply := message.reply_to_message_id:
         async with task_dict_lock:
-            task = task_dict.get(reply_to_id)
-        if task is None:
-            await send_message(message, "This is not an active task!")
-            return
-    elif len(msg) == 1:
-        msg = (
-            "Reply to an active /cmd which was used to start the download or add gid along with cmd\n\n"
-            + "This command mainly for selection incase you decided to select files from already added torrent/nzb. "
-            + "But you can always use /cmd with arg `s` to select files before download start."
-        )
-        await send_message(message, msg)
-        return
-    if (
-        Config.OWNER_ID != user_id
-        and task.listener.user_id != user_id
-        and (user_id not in user_data or not user_data[user_id].get("SUDO"))
-    ):
-        await send_message(message, "This task is not for you!")
-        return
-    if getattr(task.listener, "file_limit", None) is not None:
-        await send_message(message, "This task uses -fl. Cancel and resubmit to change its file range.")
-        return
-    if not iscoroutinefunction(task.status):
-        await send_message(message, "The task have finshed the download stage!")
-        return
-    if await task.status() not in [
-        MirrorStatus.STATUS_DOWNLOAD,
-        MirrorStatus.STATUS_PAUSED,
-        MirrorStatus.STATUS_QUEUEDL,
-    ]:
-        await send_message(
-            message,
-            "Task should be in download or pause (incase message deleted by wrong) or queued status (incase you have used torrent or nzb file)!",
-        )
-        return
-    if getattr(task.listener, "filter_preparing", False):
-        await send_message(message, "Wait for metadata and automatic file filtering to finish.")
-        return
-    if task.name().startswith("[METADATA]") or task.name().startswith("Trying"):
-        await send_message(message, "Try after downloading metadata finished!")
-        return
-
-    try:
-        await task.update()
-        id_ = task.hash() if task.listener.is_qbit else task.gid()
-        if not task.queued:
-            if task.listener.is_nzb:
-                await sabnzbd_client.pause_job(id_)
-            elif task.listener.is_qbit:
-                await TorrentManager.qbittorrent.torrents.stop([id_])
+            task = task_dict.get(reply)
+    else:
+        return await send_message(message, 'Reply to an active torrent/NZB task or use /select GID.')
+    if task is None:
+        return await send_message(message, 'This is not an active task!')
+    if not allowed(task, user_id):
+        return await send_message(message, 'This task is not for you!')
+    listener = task.listener
+    if getattr(listener, 'file_limit', None) is not None or getattr(listener, 'is_auto_cycle', False):
+        return await send_message(message, 'Fixed file-range and Auto Cycle tasks cannot be changed here.')
+    if not iscoroutinefunction(task.status) or not (listener.is_qbit or listener.is_torrent or listener.is_nzb):
+        return await send_message(message, 'Only active torrents and NZB downloads support selection.')
+    if await task.status() not in (MirrorStatus.STATUS_DOWNLOAD, MirrorStatus.STATUS_PAUSED, MirrorStatus.STATUS_QUEUEDL, MirrorStatus.STATUS_SELECTION):
+        return await send_message(message, 'Task is not in a selectable download stage.')
+    if getattr(listener, 'filter_preparing', False) or task.name().startswith(('[METADATA]', 'Trying')):
+        return await send_message(message, 'Wait for torrent metadata to finish.')
+    async with lock_for(listener):
+        try:
+            await task.update()
+            gid = str(task.hash() if listener.is_qbit else task.gid())
+            if listener.is_cancelled or task_dict.get(listener.mid) is not task:
+                raise ValueError('Task no longer active.')
+            if listener.is_nzb:
+                await sabnzbd_client.pause_job(gid)
+            elif listener.is_qbit:
+                await TorrentManager.qbittorrent.torrents.stop([gid])
             else:
-                await TorrentManager.aria2.forcePause(id_)
-        task.listener.select = True
-    except Exception:
-        await send_message(message, "This is not a bittorrent or sabnzbd task!")
-        return
-
-    SBUTTONS = bt_selection_buttons(id_)
-    msg = "Your download paused. Choose files then press Done Selecting button to resume downloading."
-    await send_message(message, msg, SBUTTONS)
+                await TorrentManager.aria2.forcePause(gid)
+            # Mark pending before releasing the same lock used by queued_resume.
+            listener.select = True
+            listener.selection_pending = True
+            listener.selection_committed = False
+            buttons = bt_selection_buttons(gid, listener)
+        except Exception:
+            LOGGER.exception('Could not pause torrent for selection')
+            return await send_message(message, 'Could not pause this task. Retry after metadata is ready.')
+    await send_message(message, 'Download paused. Open the selector, save files, then press Done Selecting.', buttons)
+    await send_status_message(message)
 
 
 @new_task
 async def confirm_selection(_, query):
-    user_id = query.from_user.id
     data = query.data.split()
-    message = query.message
+    if len(data) < 3:
+        return await query.answer('Invalid selection button.', show_alert=True)
     task = await get_task_by_gid(data[2])
+    message = query.message
     if task is None:
-        await query.answer("This task has been cancelled!", show_alert=True)
-        await delete_message(message)
-        return
-    if user_id != task.listener.user_id:
-        await query.answer("This task is not for you!", show_alert=True)
-    elif data[1] == "pin":
-        await query.answer(data[3], show_alert=True)
-    elif data[1] == "done":
+        await query.answer('This task is no longer active.', show_alert=True)
+        return await delete_message(message)
+    if not allowed(task, query.from_user.id):
+        return await query.answer('This task is not for you!', show_alert=True)
+    listener = task.listener
+    session = getattr(listener, 'selection_session', None)
+    if (not session or len(data) != 4 or data[3] != session.token[:12]
+            or session.confirmed or not getattr(listener, 'selection_pending', False)):
+        return await query.answer('Selection expired. Use /select.', show_alert=True)
+    if data[1] == 'pin':
+        if monotonic() >= session.expiry:
+            return await query.answer('Selection expired. Use /select.', show_alert=True)
+        return await query.answer(session.pin, show_alert=True)
+    if data[1] == 'cancel':
+        if not getattr(listener, 'selection_pending', False):
+            return await query.answer('Selection already closed.', show_alert=True)
         await query.answer()
-        id_ = data[3]
-        if getattr(task.listener, "file_limit", None) is not None:
-            await send_message(message, "This task uses a fixed -fl file range.")
-            return
-        if getattr(task.listener, "filter_preparing", False):
-            await send_message(message, "Automatic file filtering is still in progress.")
-            return
-        if for_listener(task.listener).active and hasattr(task, "seeding") and not task.queued:
-            if await task.status() != MirrorStatus.STATUS_PAUSED:
-                await send_message(message, "Torrent is no longer paused.")
-                return
-        if hasattr(task, "seeding"):
-            if task.listener.is_qbit:
-                tor_info = (
-                    await TorrentManager.qbittorrent.torrents.info(hashes=[id_])
-                )[0]
-                path = tor_info.content_path.rsplit("/", 1)[0]
-                try:
-                    res = await filter_qbit(TorrentManager.qbittorrent.torrents, id_, task.listener)
-                except ValueError as exc:
-                    await send_message(message, str(exc))
-                    return
-                if task.listener.is_cancelled:
-                    return
-                if for_listener(task.listener).active:
-                    if error := await limit_checker(task.listener):
-                        await send_message(message, error)
-                        return
-                for f in res:
-                    if f.priority == 0 and not (task.listener.seed and for_listener(task.listener).active):
-                        f_paths = [f"{path}/{f.name}", f"{path}/{f.name}.!qB"]
-                        for f_path in f_paths:
-                            if await aiopath.exists(f_path):
-                                try:
-                                    await remove(f_path)
-                                except Exception:
-                                    pass
-                if not task.queued:
-                    await TorrentManager.qbittorrent.torrents.start([id_])
-            else:
-                try:
-                    res = await filter_aria(TorrentManager.aria2, id_, task.listener, task.listener.dir)
-                except ValueError as exc:
-                    await send_message(message, str(exc))
-                    return
-                if task.listener.is_cancelled:
-                    return
-                if for_listener(task.listener).active:
-                    if error := await limit_checker(task.listener):
-                        await send_message(message, error)
-                        return
-                for f in res:
-                    if (f["selected"] == "false" and not (task.listener.seed and for_listener(task.listener).active)
-                            and await aiopath.exists(f["path"])):
-                        try:
-                            await remove(f["path"])
-                        except Exception:
-                            pass
-                if not task.queued:
-                    try:
-                        await TorrentManager.aria2.unpause(id_)
-                    except Exception as e:
-                        LOGGER.error(
-                            f"{e} Error in resume, this mostly happens after abuse aria2. Try to use select cmd again!"
-                        )
-        elif task.listener.is_nzb:
-            await sabnzbd_client.resume_job(id_)
-        await send_status_message(message)
-        await delete_message(message)
-    else:
-        await delete_message(message)
-        await task.cancel_task()
+        async with lock_for(listener):
+            if getattr(listener, 'selection_pending', False) and getattr(listener, 'selection_session', None) is session:
+                await task.cancel_task()
+        return await delete_message(message)
+    if data[1] != 'done' or len(data) != 4:
+        return await query.answer('Invalid selection button.', show_alert=True)
+    await query.answer('Checking selection…')
+    try:
+        count, size = await confirm(task, session.gid, nonce=data[3])
+    except ValueError as exc:
+        LOGGER.warning('Selector confirmation failed: %s', exc)
+        return await send_message(message, 'Selection not started: ' + escape(str(exc)))
+    except Exception:
+        LOGGER.exception('Selector engine operation failed')
+        return await send_message(message, 'Could not verify or resume the selection. Check the task before retrying.')
+    await send_message(message, f'Selected {count} files · {get_readable_file_size(size)}. ' +
+                       ('Waiting in download queue.' if task.queued else 'Download resumed.'))
+    await send_status_message(message)
+    await delete_message(message)

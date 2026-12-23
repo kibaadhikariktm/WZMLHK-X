@@ -70,7 +70,8 @@ async def add_qb_torrent(listener, path, ratio, seed_time):
         if msg:
             await listener.on_download_error(msg, button)
             return
-    if for_listener(listener).active or getattr(listener, "file_limit", None) is not None:
+    if (for_listener(listener).active or getattr(listener, "file_limit", None) is not None
+            or (Config.BASE_URL and listener.select)):
         await _add_filtered_qb(listener, path, ratio, seed_time)
         return
     try:
@@ -164,7 +165,7 @@ async def add_qb_torrent(listener, path, ratio, seed_time):
             ext_hash = tor_info.hash
             if not add_to_queue:
                 await TorrentManager.qbittorrent.torrents.stop([ext_hash])
-            SBUTTONS = bt_selection_buttons(ext_hash)
+            SBUTTONS = bt_selection_buttons(ext_hash, listener)
             msg = "Your download paused. Choose files then press Done Selecting button to start downloading."
             await send_message(listener.message, msg, SBUTTONS)
         elif listener.multi <= 1 and not listener.is_rss:
@@ -175,13 +176,12 @@ async def add_qb_torrent(listener, path, ratio, seed_time):
                 await event.wait()
                 if listener.is_cancelled:
                     return
-                async with task_dict_lock:
-                    task_dict[listener.mid].queued = False
                 LOGGER.info(
                     f"Start Queued Download from Qbittorrent: {tor_info.name} - Hash: {ext_hash}"
                 )
             await on_download_start(f"{listener.mid}")
-            await TorrentManager.qbittorrent.torrents.start([ext_hash])
+            from ...ext_utils.selection_session import queued_resume
+            await queued_resume(listener, lambda: TorrentManager.qbittorrent.torrents.start([ext_hash]))
     except (ClientError, TimeoutError, Exception, AQError) as e:
         if f"{listener.mid}" in qb_torrents:
             del qb_torrents[f"{listener.mid}"]
@@ -310,8 +310,8 @@ async def _add_filtered_qb(listener, path, ratio, seed_time):
         await on_download_start(tag)
         if Config.BASE_URL and listener.select:
             await send_message(listener.message,
-                "Excluded files have been deselected. Choose any additional files, then press Done Selecting.",
-                bt_selection_buttons(hash_))
+                "Choose and save files in the web selector, then press Done Selecting.",
+                bt_selection_buttons(hash_, listener))
         else:
             await api.start([hash_])
         started = True

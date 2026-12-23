@@ -28,6 +28,7 @@ class MirrorStatus:
     STATUS_QUEUEDL = "QueueDl"
     STATUS_QUEUEUP = "QueueUp"
     STATUS_PAUSED = "Pause"
+    STATUS_SELECTION = "Waiting for Selection"
     STATUS_ARCHIVE = "Archive"
     STATUS_EXTRACT = "Extract"
     STATUS_SPLIT = "Split"
@@ -77,6 +78,7 @@ STATUSES = {
     "SV": MirrorStatus.STATUS_SAMVID,
     "FF": MirrorStatus.STATUS_FFMPEG,
     "PA": MirrorStatus.STATUS_PAUSED,
+    "SL": MirrorStatus.STATUS_SELECTION,
     "CK": MirrorStatus.STATUS_CHECK,
 }
 
@@ -279,6 +281,12 @@ async def render_status_task(task, index, status, compact=False):
         icon = {MirrorStatus.STATUS_UPLOAD: "📤 ", MirrorStatus.STATUS_DOWNLOAD: "📥 "}.get(tstatus, "")
         msg += f"\n┠ <b>Status</b> → <b>{icon}{escape(str(tstatus))}</b> | <b>Speed</b> → <i>{escape(str(task.speed() if active else '—'))}</i>"
         msg += f"\n┠ <b>ETA</b> → <i>{escape(str(task.eta()))}</i> | <b>Elapsed</b> → <i>{get_readable_time(elapsed)}</i>"
+    elif tstatus == MirrorStatus.STATUS_SELECTION:
+        selection = getattr(task.listener, "selection_session", None)
+        msg += f"\n┠ <b>Status</b> → <b>{tstatus}</b>"
+        if selection and selection.wanted is not None:
+            msg += f"\n┠ <b>Selected files</b> → {len(selection.wanted)} · {get_readable_file_size(selection.saved_size)} (saved)"
+        msg += f"\n┠ <b>Elapsed</b> → <i>{get_readable_time(elapsed)}</i>"
     elif (
         tstatus not in [MirrorStatus.STATUS_SEED, MirrorStatus.STATUS_QUEUEUP]
         and task.listener.progress

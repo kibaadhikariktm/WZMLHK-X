@@ -2,6 +2,7 @@
 import asyncio
 import os
 import sys
+import tempfile
 from contextlib import suppress
 
 from .. import LOGGER
@@ -11,11 +12,14 @@ _lock = asyncio.Lock()
 _process = None
 _monitor = None
 _keepalive = None
+_selector_server = None
+_selector_dir = None
 
 
 async def _serve(port):
     global _process
-    env = dict(os.environ, WZ_DISABLE_TORRENTS="1" if Config.DISABLE_TORRENTS else "0")
+    env = dict(os.environ, WZ_DISABLE_TORRENTS="1" if Config.DISABLE_TORRENTS else "0",
+               WZ_SELECTOR_SOCKET=os.path.join(_selector_dir.name, "selector.sock") if _selector_dir else "")
     if Config.WEB_SINGLE_PROCESS:
         command = [sys.executable, "-m", "uvicorn", "web.wserver:app",
                    "--host", "0.0.0.0", "--port", str(port), "--workers", "1"]
@@ -53,7 +57,7 @@ async def _ping():
 
 
 async def _stop_unlocked():
-    global _monitor, _keepalive, _process
+    global _monitor, _keepalive, _process, _selector_server, _selector_dir
     for task in (_monitor, _keepalive):
         if task is not None:
             task.cancel()
@@ -69,6 +73,13 @@ async def _stop_unlocked():
                 _process.kill()
             await _process.wait()
     _process = None
+    if _selector_server is not None:
+        _selector_server.close()
+        await _selector_server.wait_closed()
+        _selector_server = None
+    if _selector_dir is not None:
+        _selector_dir.cleanup()
+        _selector_dir = None
 
 
 async def stop_web():
@@ -77,11 +88,20 @@ async def stop_web():
 
 
 async def start_web():
-    global _monitor, _keepalive
+    global _monitor, _keepalive, _selector_server, _selector_dir
     async with _lock:
         await _stop_unlocked()
         port = os.getenv("PORT") or Config.BASE_URL_PORT
         if port:
+            from ..helper.ext_utils.selection_session import socket_handler
+            _selector_dir = tempfile.TemporaryDirectory(prefix="wz-selector-")
+            try:
+                _selector_server = await asyncio.start_unix_server(
+                    socket_handler, path=os.path.join(_selector_dir.name, "selector.sock"))
+            except OSError as exc:
+                LOGGER.error(f"File selector socket unavailable; other services will still start: {exc}")
+                _selector_dir.cleanup()
+                _selector_dir = None
             _monitor = asyncio.create_task(_serve(port))
         if Config.KEEPALIVE_ENABLED and os.getenv("PORT") and (Config.BASE_URL or os.getenv("BASE_URL")):
             _keepalive = asyncio.create_task(_ping())

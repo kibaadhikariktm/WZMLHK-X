@@ -423,7 +423,7 @@ class Mirror(TaskListener):
                     return
             else:
                 content_type = await get_content_type(self.link)
-            if self.file_limit is not None and content_type and "application/x-bittorrent" in content_type.lower():
+            if (self.file_limit is not None or self.select) and content_type and "application/x-bittorrent" in content_type.lower():
                 self.file_limit_torrent_url = True
             if content_type is None or re_match(r"text/html|text/plain", content_type):
                 try:

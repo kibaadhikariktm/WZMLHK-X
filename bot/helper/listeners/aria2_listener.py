@@ -130,9 +130,8 @@ async def _on_download_complete(api, data):
                 if not task.queued and not (Config.BASE_URL and task.listener.select):
                     await api.unpause(new_gid)
             if Config.BASE_URL and task.listener.select:
-                if not task.queued:
-                    await api.forcePause(new_gid)
-                SBUTTONS = bt_selection_buttons(new_gid)
+                await api.forcePause(new_gid)
+                SBUTTONS = bt_selection_buttons(new_gid, task.listener)
                 msg = "Download paused. Choose files then press Done Selecting button to start downloading."
                 await send_message(task.listener.message, msg, SBUTTONS)
     elif "bittorrent" in download:

@@ -88,7 +88,7 @@ async def add_nzb(listener, path):
             listener.name,
             listener.extract if isinstance(listener.extract, str) else "",
             f"{listener.mid}",
-            priority=-2 if add_to_queue or filt.active else 0,
+            priority=-2 if add_to_queue or filt.active or (Config.BASE_URL and listener.select) else 0,
             pp=3 if listener.extract else 1,
         )
         if not res["status"]:
@@ -175,7 +175,9 @@ async def add_nzb(listener, path):
             if Config.BASE_URL and listener.select:
                 await send_message(listener.message,
                     "Excluded files have been deselected. Choose additional files, then press Done Selecting.",
-                    bt_selection_buttons(job_id))
+                    bt_selection_buttons(job_id, listener))
+                if listener.multi <= 1:
+                    await send_status_message(listener.message)
             else:
                 await sabnzbd_client.resume_job(job_id)
                 if listener.multi <= 1:
@@ -200,9 +202,11 @@ async def add_nzb(listener, path):
                     await sleep(1)
             if not add_to_queue:
                 await sabnzbd_client.pause_job(job_id)
-            SBUTTONS = bt_selection_buttons(job_id)
+            SBUTTONS = bt_selection_buttons(job_id, listener)
             msg = "Your download paused. Choose files then press Done Selecting button to start downloading."
             await send_message(listener.message, msg, SBUTTONS)
+            if listener.multi <= 1:
+                await send_status_message(listener.message)
         elif listener.multi <= 1:
             await send_status_message(listener.message)
 
@@ -210,10 +214,8 @@ async def add_nzb(listener, path):
             await event.wait()
             if listener.is_cancelled:
                 return
-            async with task_dict_lock:
-                task_dict[listener.mid].queued = False
-
-            await sabnzbd_client.resume_job(job_id)
+            from ...ext_utils.selection_session import queued_resume
+            await queued_resume(listener, lambda: sabnzbd_client.resume_job(job_id))
             LOGGER.info(
                 f"Start Queued Download from Sabnzbd: {name} - Job_id: {job_id}"
             )

@@ -69,6 +69,8 @@ class Aria2Status:
 
     async def status(self):
         await self.update()
+        if getattr(self.listener, "selection_pending", False):
+            return MirrorStatus.STATUS_SELECTION
         if self._download.get("status", "") == "waiting" or self.queued:
             if self.seeding:
                 return MirrorStatus.STATUS_QUEUEUP

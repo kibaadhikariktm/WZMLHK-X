@@ -128,6 +128,8 @@ class SabnzbdStatus:
 
     async def status(self):
         await self.update()
+        if getattr(self.listener, "selection_pending", False):
+            return MirrorStatus.STATUS_SELECTION
         if self._info.get("mb", "0") == self._info.get("mbleft", "0"):
             return MirrorStatus.STATUS_QUEUEDL
         state = self._info.get("status")

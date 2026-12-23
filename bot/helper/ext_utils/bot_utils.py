@@ -84,27 +84,19 @@ def compare_versions(v1, v2):
     )
 
 
-def bt_selection_buttons(id_):
+def bt_selection_buttons(id_, listener):
+    from .selection_session import open_session
+
+    session = open_session(listener, id_)
     gid = id_[:12] if len(id_) > 25 else id_
-    pin = "".join([n for n in id_ if n.isdigit()][:4])
     buttons = ButtonMaker()
-    if Config.WEB_PINCODE:
-        buttons.url_button(
-            "Select Files",
-            f"{Config.BASE_URL}/app/files?gid={id_}",
-            style=ButtonStyle.PRIMARY,
-        )
-        buttons.data_button("Pincode", f"sel pin {gid} {pin}")
-    else:
-        buttons.url_button(
-            "Select Files",
-            f"{Config.BASE_URL}/app/files?gid={id_}&pin={pin}",
-            style=ButtonStyle.PRIMARY,
-        )
-    buttons.data_button(
-        "Done Selecting", f"sel done {gid} {id_}", style=ButtonStyle.SUCCESS
-    )
-    buttons.data_button("Cancel", f"sel cancel {gid}", style=ButtonStyle.DANGER)
+    # The token lives in the URL fragment, not web server access logs.
+    buttons.url_button("Select Files", f"{Config.BASE_URL.rstrip('/')}/app/files#token={session.token}&pin_required={int(session.require_pin)}",
+                       style=ButtonStyle.PRIMARY)
+    if session.require_pin:
+        buttons.data_button("Pincode", f"sel pin {gid} {session.token[:12]}")
+    buttons.data_button("Done Selecting", f"sel done {gid} {session.token[:12]}", style=ButtonStyle.SUCCESS)
+    buttons.data_button("Cancel", f"sel cancel {gid} {session.token[:12]}", style=ButtonStyle.DANGER)
     return buttons.build_menu(2)
 
 

@@ -373,10 +373,10 @@ Send a custom HTTP header for a supported direct-link download. Never post priva
 select_files = """<b>File Selection · -s</b>
 
 <code>/qbleech MAGNET -s</code>
-<code>/jdleech LINK -s</code>
+<code>/leech MAGNET -s</code>
 <code>/nzbleech LINK -s</code>
 
-Select files manually on supported download engines. File-selection service/settings must be configured. Auto Cycle cannot use manual selection."""
+Open Select Files to search, filter, select folders, choose a file range or fit a GB budget. Save your selection, then press Done Selecting in Telegram. The bot validates storage, priorities and queue admission before downloading. The link expires after one hour; use /select GID to reopen. Requires BASE_URL. NZB deselection is permanent after confirmation. Not compatible with -ac or -fl."""
 
 YT_HELP_DICT = {
     "main": yt,

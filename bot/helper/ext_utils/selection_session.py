@@ -20,6 +20,7 @@ from web.selector_protocol import receive, send, REQUEST_LIMIT, RESPONSE_LIMIT
 GIB = 1024**3
 TTL = 3600
 MAX_FILES = 100_000
+MAX_BULK_RENAMES = 25
 _commit_lock = asyncio.Lock()
 
 
@@ -341,36 +342,116 @@ async def queued_resume(listener, starter):
             return True
 
 
-async def rename(task, session, rows, data):
-    if not task.listener.is_qbit:
-        raise ValueError('Renaming is supported only by qBittorrent.')
-    name = data.get('name')
-    path = data.get('path')
-    if not isinstance(name, str) or not name.strip() or len(name.encode()) > 255 or name.strip() in ('.','..') or any(c in name for c in ('/','\\','\x00','\n','\r')):
+def valid_rename_name(name):
+    if (not isinstance(name, str) or not name.strip() or len(name.encode()) > 255
+            or name.strip() in ('.', '..') or any(c in name for c in ('/', '\\', '\x00', '\n', '\r'))):
         raise ValueError('Enter a valid filename or folder name.')
-    if not isinstance(path, str) or normalized_path(path) != path:
-        raise ValueError('Invalid source path.')
+    return name.strip()
+
+
+async def rename(task, session, rows, data, bulk=False):
+    """Plan every destination before mutation. Never overwrite or swap paths.
+
+    qBittorrent renames are not transactional: a failed batch may be partially
+    applied. Invalidate staged selection before the first write, then return
+    the actual verified manifest for review. The UI retains eligible file IDs.
+    """
+    listener = task.listener
+    if not listener.is_qbit:
+        raise ValueError('Renaming is supported only by qBittorrent.')
     paths = {r['path'] for r in rows}
-    folder = data.get('kind') == 'folder'
-    if (folder and not any(p.startswith(path + '/') for p in paths)) or (not folder and path not in paths):
-        raise ValueError('Path is no longer present.')
-    new = str(PurePosixPath(path).with_name(name.strip()))
-    if new == path:
-        return
-    if new in paths or any(p.startswith(new + '/') for p in paths):
-        raise ValueError('A file or folder with that name already exists.')
-    api = TorrentManager.qbittorrent.torrents
-    operation = api.rename_folder if folder else api.rename_file
-    await operation(hash=session.gid, old_path=path, new_path=new)
-    expected = {r['id']: (new + r['path'][len(path):] if (r['path'].startswith(path + '/') if folder else r['path'] == path) else r['path']) for r in rows}
-    for _ in range(8):
-        _, fresh, _ = await manifest(task, session.gid)
-        if {r['id']:r['path'] for r in fresh} == expected:
-            session.wanted = None
-            session.version += 1
+    if len(paths) != len(rows):
+        raise ValueError('Duplicate source paths; renaming is unsafe.')
+    plan = []
+    targets = set()
+
+    def add(path, name, folder=False):
+        name = valid_rename_name(name)
+        if not isinstance(path, str) or normalized_path(path) != path:
+            raise ValueError('Invalid source path.')
+        if (folder and not any(p.startswith(path + '/') for p in paths)) or (not folder and path not in paths):
+            raise ValueError('Path is no longer present.')
+        new = str(PurePosixPath(path).with_name(name))
+        if new == path:
             return
+        if (new in paths or new in targets or any(p.startswith(new + '/') for p in paths)):
+            raise ValueError('A file or folder with that name already exists. No renames started.')
+        targets.add(new)
+        plan.append((path, new, folder))
+
+    if bulk:
+        entries = data.get('renames')
+        if not isinstance(entries, list) or not 1 <= len(entries) <= MAX_BULK_RENAMES:
+            raise ValueError(f'Bulk rename accepts 1–{MAX_BULK_RENAMES} files per operation.')
+        by_id = {r['id']: r for r in rows}
+        seen = set()
+        for entry in entries:
+            if not isinstance(entry, dict) or not isinstance(entry.get('id'), str):
+                raise ValueError('Invalid rename entry.')
+            id_ = entry['id']
+            if id_ in seen or id_ not in by_id or by_id[id_]['blocked']:
+                raise ValueError('Rename includes a duplicate, unavailable or excluded file.')
+            seen.add(id_)
+            add(by_id[id_]['path'], entry.get('name'))
+        del by_id
+    else:
+        if data.get('kind', 'file') not in ('file', 'folder'):
+            raise ValueError('Invalid rename target.')
+        add(data.get('path'), data.get('name'), data.get('kind') == 'folder')
+
+    if not plan:
+        return {'requested': 0, 'renamed': 0, 'warning': ''}, None
+    # The path lookup is no longer needed while verifying the engine.
+    del add, paths
+    # Precompute expected manifest in one pass for file-only batches.
+    if plan[0][2]:
+        old, new, _ = plan[0]
+        expected = {r['id']: new + r['path'][len(old):] if r['path'].startswith(old + '/') else r['path']
+                    for r in rows}
+    else:
+        destinations = {old: new for old, new, _ in plan}
+        expected = {r['id']: destinations.get(r['path'], r['path']) for r in rows}
+
+    # Even a timeout may leave engine paths changed. Never confirm an old
+    # staged selection after a rename attempt.
+    session.wanted = None
+    session.revision = None
+    session.saved_size = 0
+    session.version += 1
+    api = TorrentManager.qbittorrent.torrents
+    warning = ''
+    try:
+        # Keep batch operations comfortably below the web request deadline.
+        async with asyncio.timeout(18):
+            for old, new, folder in plan:
+                if listener.is_cancelled or task_dict.get(listener.mid) is not task:
+                    raise ValueError('Task cancelled.')
+                current(listener)
+                operation = api.rename_folder if folder else api.rename_file
+                await operation(hash=session.gid, old_path=old, new_path=new)
+    except Exception:
+        LOGGER.warning('Selector rename interrupted; verifying actual paths before returning.')
+        warning = 'Rename stopped early. Review the actual filenames; some changes may have succeeded.'
+
+    # A successful call is insufficient; verify against the live engine.
+    updated = None
+    for _ in range(8):
+        updated = await manifest(task, session.gid)
+        _, fresh, _ = updated
+        actual = {r['id']: r['path'] for r in fresh}
+        if actual == expected:
+            return {'requested': len(plan), 'renamed': len(plan), 'warning': ''}, updated
+        if warning:
+            break
         await asyncio.sleep(.25)
-    raise ValueError('Engine did not verify rename.')
+    actual = {r['id']: r['path'] for r in fresh}
+    if plan[0][2]:
+        count = int(actual == expected)
+    else:
+        changed_ids = [r['id'] for r in rows if r['path'] != expected[r['id']]]
+        count = sum(actual.get(id_) == expected[id_] for id_ in changed_ids)
+    return {'requested': len(plan), 'renamed': count,
+            'warning': warning or 'Not all renames were verified. Review the actual filenames.'}, updated
 
 
 async def handle(data):
@@ -399,7 +480,7 @@ async def handle(data):
         session.invalid_attempts = 0
         engine, rows, revision = await manifest(task, session.gid)
         op = data.get('op')
-        if op in ('save', 'rename') and (data.get('revision') != revision or data.get('version') != session.version):
+        if op in ('save', 'rename', 'rename_many') and (data.get('revision') != revision or data.get('version') != session.version):
             raise ValueError('Selection changed in another tab. Refresh the list.')
         if op == 'save':
             chosen = selected_rows(rows, data.get('ids'))
@@ -409,9 +490,11 @@ async def handle(data):
             session.saved_size = size
             session.version += 1
             return {'ok': True, 'count': len(chosen), 'size': size, 'version': session.version}
-        if op == 'rename':
-            await rename(task, session, rows, data)
-            engine, rows, revision = await manifest(task, session.gid)
+        result = None
+        if op in ('rename', 'rename_many'):
+            result, updated = await rename(task, session, rows, data, bulk=op == 'rename_many')
+            if updated is not None:
+                engine, rows, revision = updated
         elif op != 'get':
             raise ValueError('Unsupported operation.')
         if session.wanted is not None and session.revision == revision:
@@ -422,7 +505,8 @@ async def handle(data):
                 r['selected'] = False
         return {'ok': True, 'engine': engine, 'name': listener.name, 'files': rows, 'revision': revision,
                 'version': session.version, 'saved': session.wanted is not None and session.revision == revision,
-                'capacity': await capacity(listener), 'expires': max(0,int(session.expiry-monotonic()))}
+                'capacity': await capacity(listener), 'expires': max(0,int(session.expiry-monotonic())),
+                **({'rename_result': result} if result is not None else {})}
 
 
 # Limit simultaneous large metadata responses. No per-file server cache or polling.

@@ -133,6 +133,65 @@ if __name__ == '__main__':
             with self.assertRaisesRegex(ValueError,'paused'):await self.rpc()
             self.q.state='stoppedDL';self.session.expiry=0
             with self.assertRaisesRegex(ValueError,'expired'):await self.rpc()
+        async def test_bulk_rename_preserves_ids_and_requires_resave(self):
+            await self.save(['1','2'])
+            d=await self.rpc()
+            result=await self.rpc('rename_many',renames=[{'id':'1','name':'one.mp4'},{'id':'2','name':'two.mp4'}],revision=d['revision'],version=d['version'])
+            self.assertEqual(result['rename_result'],{'requested':2,'renamed':2,'warning':''})
+            self.assertFalse(result['saved'])
+            self.assertEqual({r['id']:r['path'] for r in result['files']}['1'],'pack/one.mp4')
+            self.assertIsNone(self.session.wanted)
+            with self.assertRaisesRegex(ValueError,'save'):await sel.confirm(self.task,self.session.gid)
+            self.q.start.assert_not_awaited()
+            await self.save(['1','2'])
+            await sel.confirm(self.task,self.session.gid)
+            self.q.start.assert_awaited_once()
+
+        async def test_bulk_rename_validates_all_before_writing(self):
+            await self.save(['1','2'])
+            d=await self.rpc()
+            old=[r.name for r in self.q.rows]
+            for entries in (
+                [{'id':'1','name':'valid.mp4'},{'id':'2','name':'3.mp4'}],
+                [{'id':'1','name':'same.mp4'},{'id':'2','name':'same.mp4'}],
+                [{'id':'1','name':'valid.mp4'},{'id':'0','name':'blocked.mp4'}],
+                [{'id':'1','name':'valid.mp4'},{'id':'2','name':'../escape'}],
+                [{'id':'1','name':'valid.mp4'}]*26,
+                [{'id':'1','name':'valid.mp4'},{'id':'1','name':'duplicate.mp4'}],
+            ):
+                with self.assertRaises(ValueError):await self.rpc('rename_many',renames=entries,revision=d['revision'],version=d['version'])
+                self.assertEqual([r.name for r in self.q.rows],old)
+                self.assertEqual(self.session.wanted,{'1','2'})
+            with self.assertRaisesRegex(ValueError,'another tab'):
+                await self.rpc('rename_many',renames=[{'id':'1','name':'valid.mp4'}],revision=d['revision'],version=d['version']-1)
+
+        async def test_partial_rename_invalidates_saved_selection(self):
+            await self.save(['1','2'])
+            d=await self.rpc()
+            real=self.q.rename_file
+            async def rename_file(hash,old_path,new_path):
+                if old_path=='pack/2.mp4':raise RuntimeError('engine failure')
+                await real(hash,old_path,new_path)
+            self.q.rename_file=rename_file
+            result=await self.rpc('rename_many',renames=[{'id':'1','name':'one.mp4'},{'id':'2','name':'two.mp4'}],revision=d['revision'],version=d['version'])
+            self.assertEqual(result['rename_result']['renamed'],1)
+            self.assertTrue(result['rename_result']['warning'])
+            self.assertFalse(result['saved'])
+            self.assertIsNone(self.session.wanted)
+            with self.assertRaisesRegex(ValueError,'save'):await sel.confirm(self.task,self.session.gid)
+            self.q.start.assert_not_awaited()
+
+        async def test_folder_rename_verifies_paths_and_noop_keeps_stage(self):
+            await self.save(['1','2'])
+            d=await self.rpc()
+            unchanged=await self.rpc('rename',path='pack',kind='folder',name='pack',revision=d['revision'],version=d['version'])
+            self.assertTrue(unchanged['saved'])
+            self.assertEqual(unchanged['rename_result']['renamed'],0)
+            result=await self.rpc('rename',path='pack',kind='folder',name='newpack',revision=d['revision'],version=d['version'])
+            self.assertEqual(result['rename_result']['renamed'],1)
+            self.assertTrue(all(r['path'].startswith('newpack/') for r in result['files']))
+            self.assertFalse(result['saved'])
+
         async def test_aria_exact_selection(self):
             self.l.is_qbit=False
             files=[dict(index=str(i+1),path=f'{bot.DOWNLOAD_DIR}/pack/{i}.mp4',length=str(sel.GIB),selected='true',completedLength='0') for i in range(3)]

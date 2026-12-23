@@ -144,6 +144,7 @@ class Mirror(TaskListener):
             "-yt": False,
             "-i": 0,
             "-sp": 0,
+            "-fl": "",
             "link": "",
             "-n": "",
             "-m": "",
@@ -175,6 +176,12 @@ class Mirror(TaskListener):
                 arg_parser(items, args)
                 args["-ac"] = value
                 try:
+                    from ..helper.ext_utils.file_limit import option_file_limit
+                    self.file_limit = option_file_limit(args, items)
+                except ValueError as exc:
+                    await send_message(self.message, str(exc))
+                    return
+                try:
                     from ..helper.auto_cycle.controller import start_cycle
                 except ImportError:
                     LOGGER.exception("Auto Cycle unavailable")
@@ -184,6 +191,17 @@ class Mirror(TaskListener):
                 return
 
         arg_parser(input_list[1:], args)
+        if "-fl" in input_list[1:]:
+            from ..helper.ext_utils.file_limit import option_file_limit
+            try:
+                self.file_limit = option_file_limit(args, input_list[1:])
+                if args["-s"]:
+                    raise ValueError("Choose either -fl automatic file range or -s manual selection.")
+                if args["-d"]:
+                    raise ValueError("Fixed file ranges (-fl) cannot be combined with seeding (-d).")
+            except ValueError as exc:
+                await send_message(self.message, str(exc))
+                return
         from ..helper.batches import dispatch
         if await dispatch(self, input_list, args):
             return
@@ -405,6 +423,8 @@ class Mirror(TaskListener):
                     return
             else:
                 content_type = await get_content_type(self.link)
+            if self.file_limit is not None and content_type and "application/x-bittorrent" in content_type.lower():
+                self.file_limit_torrent_url = True
             if content_type is None or re_match(r"text/html|text/plain", content_type):
                 try:
                     from ..helper.mirror_leech_utils.download_utils.direct_link_generator import direct_link_generator
@@ -426,6 +446,15 @@ class Mirror(TaskListener):
                     await self.remove_from_same_dir()
                     return
 
+
+        if self.file_limit is not None and (
+            file_ is not None or self.is_jd or self.is_seedr or self.is_nzb
+            or (isinstance(self.link, str) and is_mega_link(self.link))
+        ):
+            await self.on_download_error(
+                "-fl requires a torrent, supported multi-file direct link, Google Drive folder or Rclone path."
+            )
+            return
 
         if file_ is not None:
             await TelegramDownloadHelper(self).add_download(

@@ -17,7 +17,9 @@ from ...telegram_helper.message_utils import send_status_message
 
 async def add_gd_download(listener, path):
     filt = for_listener(listener)
-    drive = GoogleDriveCount(filt if filt.active else None)
+    window = getattr(listener, "file_limit", None)
+    drive = (GoogleDriveCount(filt, window) if window is not None
+             else GoogleDriveCount(filt if filt.active else None))
     name, mime_type, listener.size, file_count, _ = await sync_to_async(
         drive.count, listener.link, listener.user_id
     )
@@ -29,6 +31,12 @@ async def add_gd_download(listener, path):
         await listener.on_download_error(NO_ELIGIBLE)
         return
     listener.name = listener.name or name
+    if window is not None:
+        listener.gdrive_limit_plan = drive.selected_files
+        listener.gdrive_limit_folder = mime_type == "Folder"
+        if not listener.gdrive_limit_plan:
+            await listener.on_download_error(NO_ELIGIBLE)
+            return
     gid = token_hex(5)
 
     msg, button = await stop_duplicate_check(listener)

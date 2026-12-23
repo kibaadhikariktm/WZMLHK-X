@@ -70,7 +70,7 @@ async def add_qb_torrent(listener, path, ratio, seed_time):
         if msg:
             await listener.on_download_error(msg, button)
             return
-    if for_listener(listener).active:
+    if for_listener(listener).active or getattr(listener, "file_limit", None) is not None:
         await _add_filtered_qb(listener, path, ratio, seed_time)
         return
     try:
@@ -290,6 +290,8 @@ async def _add_filtered_qb(listener, path, ratio, seed_time):
             return
         # Freeze priorities and validate against the same file list.
         await filter_qbit(api, hash_, listener)
+        if getattr(listener, "file_limit", None) is not None:
+            listener.file_limit_base = path
         if listener.is_cancelled:
             return
         listener.name = getattr(listener, "custom_name", None) or tor.name

@@ -90,6 +90,9 @@ class Clone(TaskListener):
             "-sync": False,
         }
 
+        if "-fl" in input_list[1:]:
+            await send_message(self.message, "-fl is for supported file-list downloads, not this command.")
+            return
         arg_parser(input_list[1:], args)
         from ..helper.batches import dispatch
         if await dispatch(self, input_list, args):

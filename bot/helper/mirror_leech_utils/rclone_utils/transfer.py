@@ -477,6 +477,8 @@ class RcloneTransferHelper:
             "-M",
         ]
         if self._is_download and getattr(self._listener, "rclone_filter_manifest", None):
+            if getattr(self._listener, "file_limit", None) is not None:
+                cmd.remove("--ignore-case")
             cmd.extend(("--files-from-raw", self._listener.rclone_filter_manifest))
         elif self._rclone_select:
             cmd.extend(("--files-from", self._listener.link))

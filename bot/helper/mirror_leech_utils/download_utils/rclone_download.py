@@ -1,5 +1,6 @@
 from tempfile import NamedTemporaryFile
 from ...ext_utils.file_filters import for_listener, NO_ELIGIBLE
+from ...ext_utils.file_limit import choose_files, file_order
 from asyncio import gather
 from json import loads
 from secrets import token_hex
@@ -28,9 +29,13 @@ async def add_rclone_download(listener, path):
 
     remote, listener.link = listener.link.split(":", 1)
     listener.link = listener.link.strip("/")
+    window = getattr(listener, "file_limit", None)
     rclone_select = False
     if listener.link.startswith("rclone_select"):
         rclone_select = True
+        if window is not None:
+            await listener.on_download_error("Use -fl with a specific Rclone remote path, not a manual file selection.")
+            return
         rpath = ""
     else:
         rpath = listener.link
@@ -96,18 +101,26 @@ async def add_rclone_download(listener, path):
     listener.size = rsize["bytes"]
     filt = for_listener(listener)
     allowed_paths = None
-    if filt.active:
+    if filt.active or window is not None:
         try:
             if not rclone_select and not rstat["IsDir"]:
-                if filt.match(rstat.get("Name") or listener.name, early=True):
+                if filt.match(rstat.get("Name") or listener.name, early=window is None):
                     await listener.on_download_error(NO_ELIGIBLE)
                     return
+                if window is not None:
+                    choose_files((rstat,), window)
             else:
                 # List metadata only; use an exact allowlist so regex semantics
                 # (including Python-only features) stay consistent across engines.
                 # Do not override custom rclone selection/filter flags.
                 custom = listener.rc_flags or ""
+                custom_keys = {flag.split(":", 1)[0].split("=", 1)[0].strip()
+                               for flag in custom.split("|")}
+                if window is not None and custom_keys.intersection({"-f", "--ignore-case"}):
+                    raise ValueError("Remove custom Rclone file-filter flags when using -fl.")
                 if any(flag in custom for flag in ("--filter", "--include", "--exclude", "--files-from")):
+                    if window is not None:
+                        raise ValueError("Remove custom Rclone file-filter flags when using -fl.")
                     LOGGER.info("Custom rclone filters present; retaining post-download filename filtering.")
                 else:
                     cmd = [BinConfig.RCLONE_NAME, "lsjson", "--recursive", "--files-only",
@@ -119,18 +132,27 @@ async def add_rclone_download(listener, path):
                     if code:
                         raise ValueError(f"Could not list rclone files for filtering: {err[:500]}")
                     rows = loads(out)
+                    def eligible_rows():
+                        for row in rows:
+                            name = row["Path"]
+                            if not name or "\n" in name or "\r" in name:
+                                raise ValueError("Cannot safely represent this rclone filename in a filter list.")
+                            if not filt.match(name, early=window is None):
+                                yield row
+                    if window is not None:
+                        rows.sort(key=lambda row: file_order(row["Path"]))
+                        selected = choose_files(eligible_rows(), window)
+                    else:
+                        selected = eligible_rows()
                     allowed_paths = []
                     size = 0
                     known_sizes = True
-                    for row in rows:
-                        name = row["Path"]
-                        if not name or "\n" in name or "\r" in name:
-                            raise ValueError("Cannot safely represent this rclone filename in a filter list.")
-                        if not filt.match(name, early=True):
-                            allowed_paths.append(name)
-                            n = int(row.get("Size", -1))
-                            known_sizes &= n >= 0
-                            size += max(0, n)
+                    for row in selected:
+                        allowed_paths.append(row["Path"])
+                        n = int(row.get("Size", -1))
+                        known_sizes &= n >= 0
+                        size += max(0, n)
+                    del selected
                     if not allowed_paths:
                         await listener.on_download_error(NO_ELIGIBLE)
                         return

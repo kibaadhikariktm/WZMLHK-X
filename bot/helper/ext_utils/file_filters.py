@@ -123,16 +123,23 @@ def for_listener(listener):
 def filter_contents(listener, contents, total):
     """Filter manifest entries without inventing sizes for providers lacking them."""
     filt = for_listener(listener)
-    if not filt.active:
+    from .file_limit import choose_files, file_order
+    window = getattr(listener, "file_limit", None)
+    if not filt.active and window is None:
         return contents, total
     kept = []
+    def name_for(item):
+        return "/".join(str(item.get(k) or "") for k in ("path", "filename")).lstrip("/")
+    for item in contents:
+        if not filt.match(name_for(item), early=window is None):
+            kept.append(item)
+    if window is not None:
+        if not kept:
+            raise ValueError(NO_ELIGIBLE)
+        kept = choose_files(sorted(kept, key=lambda item: file_order(name_for(item))), window)
     size = 0
     known = True
-    for item in contents:
-        name = "/".join(str(item.get(k) or "") for k in ("path", "filename")).lstrip("/")
-        if filt.match(name, early=True):
-            continue
-        kept.append(item)
+    for item in kept:
         try:
             n = int(item["size"])
             if n < 0:

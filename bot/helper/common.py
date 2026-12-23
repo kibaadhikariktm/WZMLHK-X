@@ -115,6 +115,7 @@ class TaskConfig:
         self.extract = False
         self.compress = False
         self.select = False
+        self.file_limit = None
         self.seed = False
         self.join = False
         self.private_link = False
@@ -239,7 +240,8 @@ class TaskConfig:
             patterns(getattr(Config, "FILE_BLACKLIST_REGEX", ""))
             + patterns(self.user_dict.get("FILE_BLACKLIST_REGEX"))
         ))
-        self.exclude_before_download = getattr(Config, "EXCLUDE_BEFORE_DOWNLOAD", False)
+        self.exclude_before_download = (getattr(Config, "EXCLUDE_BEFORE_DOWNLOAD", False)
+                                        or getattr(self, "file_limit", None) is not None)
         self.file_filter = FileFilter(self.excluded_extensions, self.file_blacklist_keywords,
             self.file_blacklist_regex, self.exclude_before_download, self.extract or self.join)
         self.blacklisted_keywords = words(self.user_dict.get(

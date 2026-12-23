@@ -77,7 +77,19 @@ Numeric batch sizes: 1–9999 GiB; at most 64 files per batch (1f limits it to o
 
 Only /qbleech and /qbmirror. Requires MongoDB and AUTO_CYCLE_DUMP_CHAT (chat or chat|topic). Progress appears in /status; completed uploads are tracked for recovery after restart.
 
-Compatible: -cv; Telegram-only -sp, -doc or -med, -bt, -ut, -hl; -up for mirror only. Do not combine with -b, -i, -s, -d, -e, -z, -j or other unsupported flags."""
+Compatible: -fl, -cv; Telegram-only -sp, -doc or -med, -bt, -ut, -hl; -up for mirror only. Do not combine with -b, -i, -s, -d, -e, -z, -j or other unsupported flags."""
+
+file_limit = """<b>File Limit · -fl</b>
+
+<code>/qbleech MAGNET -fl 10</code> — first 10 eligible files
+<code>/qbleech MAGNET -fl 10:20</code> — files 11–20
+<code>/qbleech MAGNET -fl 20:</code> — from file 21 onward
+<code>/qbleech MAGNET -fl 100 -ac 20 -cv mp4</code> — only 100 files in Auto Cycle
+<code>/leech FOLDER_LINK -fl 10</code> — supported folder links
+
+Counts after excluded extensions, filename keywords and regex filters, regardless of EXCLUDE_BEFORE_DOWNLOAD for this task. Torrents use file index order; direct/Rclone lists use sorted paths and Google Drive uses sorted depth-first order. End is exclusive and indexes start at zero. An end beyond the list is clipped; an empty range stops safely.
+
+Supported: qBittorrent, aria2 torrents, Auto Cycle, supported multi-file direct links, Google Drive and explicit Rclone paths. Unsupported: ordinary single HTTP URLs, yt-dlp, Clone, Telegram media, JDownloader, SABnzbd, MEGA and Seedr. Not compatible with -s or -d. Rclone custom file filters cannot be combined with -fl. Torrent piece boundaries may fetch a little extra data; only selected files are retained for upload. Counts source files before extraction or splitting."""
 
 new_name = """<b>Rename · -n</b>
 
@@ -394,6 +406,7 @@ YT_HELP_DICT = {
 MIRROR_HELP_DICT = {
     "main": mirror,
     "Auto-Cycle": auto_cycle,
+    "File-Limit": file_limit,
     "Bulk": bulk,
     "Multi-Link": multi_link,
     "Select-Files": select_files,
@@ -553,6 +566,7 @@ DISABLE_BULK / DISABLE_MULTI — enable or disable modes
 BULK_LIMIT / MULTI_LIMIT — item count limit (0 removes count cap)
 Batches remain in their originating topic. Exact duplicate bulk lines are skipped; failed items can be retried with /bretry BATCH_ID.""",
     "Auto-Cycle": auto_cycle,
+    "File-Limit": file_limit,
     "Dumps-Resume": """<b>Dumps, Logging &amp; Recovery</b>
 
 LEECH_DUMP_CHAT — ordinary leech destination
@@ -644,6 +658,7 @@ HELP_SECTION_LABELS = {
 # Stable topic IDs stay separate from the visible button labels.
 HELP_TOPIC_LABELS = {
     "Auto-Cycle": "Auto Cycle (-ac)",
+    "File-Limit": "File Limit (-fl)",
     "Bulk": "Bulk (-b)",
     "Multi-Link": "Multi (-i)",
     "Select-Files": "Select Files (-s)",

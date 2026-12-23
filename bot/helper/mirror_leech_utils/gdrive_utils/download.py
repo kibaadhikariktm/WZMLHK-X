@@ -39,7 +39,9 @@ class GoogleDriveDownload(GoogleDriveHelper):
         self._updater = SetInterval(self.update_interval, self.progress)
         try:
             meta = self.get_file_metadata(file_id)
-            if meta.get("mimeType") == self.G_DRIVE_DIR_MIME_TYPE:
+            if getattr(self.listener, "file_limit", None) is not None:
+                self._download_selected()
+            elif meta.get("mimeType") == self.G_DRIVE_DIR_MIME_TYPE:
                 self._download_folder(file_id, self._path, self.listener.name)
             else:
                 if (self._filter.match(meta.get("name"), early=True)
@@ -72,6 +74,22 @@ class GoogleDriveDownload(GoogleDriveHelper):
                 return
             async_to_sync(self.listener.on_download_complete)
             return
+
+    def _download_selected(self):
+        plan = self.listener.gdrive_limit_plan
+        if not plan:
+            raise ValueError(NO_ELIGIBLE)
+        folder = self.listener.gdrive_limit_folder
+        root_name = self.listener.name.replace("/", "")
+        if root_name in ("", ".", "..") or "\x00" in root_name:
+            raise ValueError("Unsafe Google Drive destination name.")
+        base = ospath.join(self._path, root_name) if folder else self._path
+        for file_id, dirs, name, mime, _ in plan:
+            if self.listener.is_cancelled:
+                return
+            dest = ospath.join(base, *(part.replace("/", "") for part in dirs))
+            makedirs(dest, exist_ok=True)
+            self._download_file(file_id, dest, name if folder else root_name, mime)
 
     def _download_folder(self, folder_id, path, folder_name, prefix=None):
         folder_name = folder_name.replace("/", "")

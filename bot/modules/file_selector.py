@@ -59,6 +59,9 @@ async def select(_, message):
     ):
         await send_message(message, "This task is not for you!")
         return
+    if getattr(task.listener, "file_limit", None) is not None:
+        await send_message(message, "This task uses -fl. Cancel and resubmit to change its file range.")
+        return
     if not iscoroutinefunction(task.status):
         await send_message(message, "The task have finshed the download stage!")
         return
@@ -116,6 +119,9 @@ async def confirm_selection(_, query):
     elif data[1] == "done":
         await query.answer()
         id_ = data[3]
+        if getattr(task.listener, "file_limit", None) is not None:
+            await send_message(message, "This task uses a fixed -fl file range.")
+            return
         if getattr(task.listener, "filter_preparing", False):
             await send_message(message, "Automatic file filtering is still in progress.")
             return

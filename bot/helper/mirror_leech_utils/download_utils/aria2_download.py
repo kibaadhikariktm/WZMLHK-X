@@ -56,13 +56,20 @@ async def add_aria2_download(listener, dpath, header, ratio, seed_time):
         a2c_opt["bt-stop-timeout"] = f"{TORRENT_TIMEOUT}"
 
     filt = for_listener(listener)
-    if filt.active:
+    file_limit = getattr(listener, "file_limit", None)
+    if filt.active or file_limit is not None:
         # A known torrent can be safely paused through the metadata hand-off.
         is_torrent = (listener.link.lower().startswith("magnet:")
                       or urlsplit(listener.link).path.lower().endswith(".torrent")
+                      or getattr(listener, "file_limit_torrent_url", False)
                       or await aiopath.exists(listener.link))
         if is_torrent:
             await _add_filtered_torrent(listener, dpath, a2c_opt)
+            return
+        if file_limit is not None:
+            await listener.on_download_error(
+                "-fl cannot select files from this URL; use a torrent or a supported multi-file source."
+            )
             return
         if listener.name and filt.match(listener.name, early=True):
             await listener.on_download_error(NO_ELIGIBLE)
@@ -215,6 +222,8 @@ async def _add_filtered_torrent(listener, dpath, options):
         listener.is_torrent = True
         listener.name = listener.name or aria2_name(download)
         await filter_aria(api, current, listener, download.get("dir", dpath))
+        if getattr(listener, "file_limit", None) is not None:
+            listener.file_limit_base = download.get("dir", dpath)
         if listener.is_cancelled:
             return
         blocked, _ = await check_blacklisted_keywords(listener, aria2_name(download))

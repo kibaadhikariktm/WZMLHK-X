@@ -101,7 +101,7 @@ async def start_cycle(listener, args):
         if listener.is_leech and args.get("-up"):
             raise ValueError("Auto Cycle leech uses AUTO_CYCLE_DUMP_CHAT. Remove -up.")
         listener.is_auto_cycle = True
-        allowed = {"link", "-ac", "-cv", "-up", "-sp", "-bt", "-doc", "-med", "-ut", "-hl"}
+        allowed = {"link", "-ac", "-cv", "-up", "-sp", "-bt", "-doc", "-med", "-ut", "-hl", "-fl"}
         unsupported = [key for key, value in args.items() if key not in allowed and value]
         if unsupported:
             raise ValueError("Auto Cycle does not support these flags: " + ", ".join(unsupported))
@@ -110,6 +110,8 @@ async def start_cycle(listener, args):
         if args.get("-med") and args.get("-doc"):
             raise ValueError("Choose either -med or -doc.")
         cap, max_files = parse_batch(args["-ac"])
+        from ..ext_utils.file_limit import option_file_limit
+        listener.file_limit = option_file_limit(args, (msg.text or "").partition("\n")[0].split())
         rule = parse_conversion(args.get("-cv"))
         if not rule and "-cv" in (msg.text or "").partition("\n")[0].split():
             raise ValueError("Specify a video format, for example -cv mp4.")
@@ -165,6 +167,7 @@ async def start_cycle(listener, args):
             "username": getattr(user, "username", None),
             "name": "Torrent metadata", "cap": cap, "max_files": max_files,
             "done": [], "skipped": [], "batch": [], "completed_bytes": 0,
+            "file_limit": list(listener.file_limit) if listener.file_limit is not None else None,
             "total_bytes": 0, "total_files": 0,
             "is_leech": listener.is_leech,
             "sudo": bool(await CustomFilters.sudo("", msg)),
@@ -433,7 +436,9 @@ async def metadata(qb, status, batch_dir):
                 if job.get("manifest") and (digest != job["manifest"] or row["hash"] != job["hash"]):
                     raise PermanentError("Torrent metadata changed; refusing to resume.")
                 total = sum(f["size"] for f in files)
-                if not job["sudo"]:
+                if job.get("file_limit") is not None and job.get("manifest"):
+                    total = job["total_bytes"]
+                if not job["sudo"] and (job.get("file_limit") is None or job.get("manifest")):
                     primary_limit = "TORRENT_LIMIT" if Config.TORRENT_LIMIT else "DIRECT_LIMIT"
                     for key in (primary_limit, "LEECH_LIMIT" if job["is_leech"] else ""):
                         if key and (cap := float(getattr(Config, key, 0) or 0)) and total >= cap * GIB:
@@ -452,11 +457,24 @@ async def metadata(qb, status, batch_dir):
                             skipped.append(f["index"])
                     if len(skipped) == len(files):
                         raise PermanentError("No eligible files after extension and filename filters.")
-                    if job["kind"] == "telegram" and any(
-                        not f["size"] for f in files if f["index"] not in skipped
-                    ):
+                    skipped_ids = set(skipped)
+                    eligible = [f for f in files if f["index"] not in skipped_ids]
+                    if job.get("file_limit") is not None:
+                        from ..ext_utils.file_limit import choose_files
+                        try:
+                            eligible = choose_files(eligible, job["file_limit"])
+                        except ValueError as exc:
+                            raise PermanentError(str(exc)) from exc
+                        selected_ids = {f["index"] for f in eligible}
+                        skipped = [f["index"] for f in files if f["index"] not in selected_ids]
+                        if not job["sudo"]:
+                            total = sum(f["size"] for f in eligible)
+                            primary_limit = "TORRENT_LIMIT" if Config.TORRENT_LIMIT else "DIRECT_LIMIT"
+                            for key in (primary_limit, "LEECH_LIMIT" if job["is_leech"] else ""):
+                                if key and (cap := float(getattr(Config, key, 0) or 0)) and total >= cap * GIB:
+                                    raise PermanentError(f"{key} exceeded by selected torrent files.")
+                    if job["kind"] == "telegram" and any(not f["size"] for f in eligible):
                         raise PermanentError("Torrent contains an eligible zero-byte file; use mirror mode.")
-                    eligible = [f for f in files if f["index"] not in skipped]
                     safe_name = Path(row["name"]).name[:100] or "Torrent"
                     if safe_name in (".", ".."):
                         safe_name = "Torrent"

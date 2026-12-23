@@ -216,6 +216,14 @@ class TaskListener(TaskConfig):
         await sleep(2)
         if self.is_cancelled:
             return
+        if getattr(self, "file_limit_selected_paths", None) is not None:
+            from ..ext_utils.file_limit import prune_torrent_payload
+            try:
+                await sync_to_async(prune_torrent_payload, self.dir, self.file_limit_base,
+                                    self.file_limit_selected_paths)
+            except Exception as exc:
+                await self.on_download_error(f"Could not verify selected torrent files: {exc}")
+                return
         if hasattr(self, "batch") and self.folder_name:
             try:
                 if not await self.batch.collect(self):

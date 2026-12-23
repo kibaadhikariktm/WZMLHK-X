@@ -162,6 +162,40 @@ def get_raw_time(time_str: str) -> int:
     )
 
 
+def status_time_seconds(value):
+    """Parse an engine's displayed duration, preserving unknown ETAs."""
+    value = str(value).strip()
+    units = {"w": 604800, "d": 86400, "h": 3600, "m": 60, "s": 1}
+    parts = findall(r"(\d+)([wdhms])", value)
+    if not parts or "".join(n + u for n, u in parts) != value or len(value) > 40:
+        return None
+    return sum(int(n) * units[u] for n, u in parts)
+
+
+def status_duration(seconds):
+    """Compact task time for /status only; leave other bot messages unchanged."""
+    seconds = max(0, int(seconds))
+    if 60 <= seconds < 3600:
+        minutes, remainder = divmod(seconds, 60)
+        return f"{minutes}m{remainder}s"
+    # Long durations omit seconds without rounding the underlying time upward.
+    if seconds >= 3600:
+        seconds -= seconds % 60
+    return get_readable_time(seconds)
+
+
+def status_timing_line(eta, elapsed):
+    elapsed = max(0, int(elapsed))
+    remaining = status_time_seconds(eta)
+    eta_text = status_duration(remaining) if remaining is not None else "—"
+    total_text = status_duration(elapsed + remaining) if remaining is not None else "—"
+    return (
+        f"\n├ <b>ETA</b> <code>{eta_text}</code> · "
+        f"<b>RUN</b> <code>{status_duration(elapsed)}</code> · "
+        f"<b>Σ</b> <code>{total_text}</code>"
+    )
+
+
 def time_to_seconds(time_duration):
     try:
         parts = time_duration.split(":")
@@ -197,7 +231,13 @@ def speed_string_to_bytes(size_text: str):
     return size
 
 
-def get_progress_bar_string(pct):
+def get_progress_bar_string(pct, tile=None):
+    if tile:
+        try:
+            filled = max(0, min(10, int(float(str(pct).strip("%")) / 10)))
+        except (ValueError, OverflowError):
+            filled = 0
+        return tile * filled + "⬛" * (10 - filled)
     pct = float(str(pct).strip("%"))
     p = min(max(pct, 0), 100)
     cFull = min(12, int(p * 12 / 100))
@@ -252,47 +292,51 @@ async def render_status_task(task, index, status, compact=False):
         tstatus = task.status()
     if compact:
         return compact_status_task(task, index, tstatus)
-    msg += f"<b>{index}.</b> "
-    msg += f"<b><i>{escape(short_status_text(task.name(), 512))}</i></b>"
+    dot, tile = {
+        MirrorStatus.STATUS_DOWNLOAD: ("🟢", "🟩"),
+        MirrorStatus.STATUS_UPLOAD: ("🔵", "🟦"),
+        MirrorStatus.STATUS_QUEUEUP: ("🟡", "🟨"),
+        MirrorStatus.STATUS_QUEUEDL: ("🟡", "🟨"),
+        MirrorStatus.STATUS_SELECTION: ("⚪", "⬜"),
+        MirrorStatus.STATUS_PAUSED: ("⚪", "⬜"),
+        MirrorStatus.STATUS_SEED: ("🟤", "🟫"),
+        MirrorStatus.STATUS_ARCHIVE: ("🟣", "🟪"),
+        MirrorStatus.STATUS_EXTRACT: ("🟣", "🟪"),
+    }.get(tstatus, ("🟠", "🟧"))
+    msg = f"{dot} <code>{index:02d}</code> ┃ <b>{escape(short_status_text(task.name(), 512))}</b>"
     if task.listener.subname:
-        msg += f"\n┖ <b>Sub Name</b> → <i>{escape(short_status_text(task.listener.subname, 256))}</i>"
+        msg += f"\n├ <b>Sub Name</b>  <code>{escape(short_status_text(task.listener.subname, 256))}</code>"
     elapsed = time() - task.listener.message.date.timestamp()
-
-    msg += f"\n\n<b>Task By {task.listener.message.from_user.mention(style='html')} </b> ( #ID{task.listener.message.from_user.id} )"
-    if task.listener.is_super_chat:
-        msg += f" <i>[<a href='{task.listener.message.link}'>Link</a>]</i>"
 
     if getattr(Config, "QUEUE_FCFS", False):
         from .task_manager import queue_position
         position = queue_position(task.listener.mid)
         if position:
-            msg += f"\n┠ <b>FCFS position</b> → #{position}"
+            msg += f"\n├ <b>FCFS position</b>  #{position}"
     batch = getattr(task.listener, "batch", None)
     if batch is not None:
-        msg += f"\n┠ <b>{batch.doc['kind'].title()}</b> → {len(batch.doc['results'])}/{len(batch.items)} processed"
+        msg += f"\n├ <b>{batch.doc['kind'].title()}</b>  {len(batch.doc['results'])}/{len(batch.items)} processed"
     if callable(getattr(task, "cycle_files", None)):
-        tstatus = task.status()
         progress = task.progress()
-        msg += f"\n┟ {get_progress_bar_string(progress)} <i>{escape(str(progress))}</i>"
-        msg += f"\n┠ <b>Processed</b> → <i>{escape(str(task.processed_bytes()))} / {escape(str(task.size()))}</i>"
-        msg += f"\n┠ <b>Files</b> → <i>{escape(str(task.cycle_files()))}</i>"
-        msg += f"\n┠ <b>Batch</b> → <i>{escape(str(task.batch_text()))}</i>"
+        msg += f"\n├ {get_progress_bar_string(progress, tile)} <code>{escape(str(progress))}</code>"
+        msg += f"\n├ <b>DATA</b>  <code>{escape(str(task.processed_bytes()))} / {escape(str(task.size()))}</code>"
+        msg += f"\n├ <b>FILES</b>  <code>{escape(str(task.cycle_files()))}</code>"
+        msg += f"\n├ <b>BATCH</b>  <code>{escape(str(task.batch_text()))}</code>"
         active = tstatus in (MirrorStatus.STATUS_DOWNLOAD, MirrorStatus.STATUS_UPLOAD)
-        icon = {MirrorStatus.STATUS_UPLOAD: "📤 ", MirrorStatus.STATUS_DOWNLOAD: "📥 "}.get(tstatus, "")
-        msg += f"\n┠ <b>Status</b> → <b>{icon}{escape(str(tstatus))}</b> | <b>Speed</b> → <i>{escape(str(task.speed() if active else '—'))}</i>"
-        msg += f"\n┠ <b>ETA</b> → <i>{escape(str(task.eta()))}</i> | <b>Elapsed</b> → <i>{get_readable_time(elapsed)}</i>"
+        msg += f"\n├ <b>{escape(str(tstatus).upper())}</b> │ <code>{escape(str(task.speed() if active else '—'))}</code>"
+        msg += status_timing_line(task.eta(), elapsed)
     elif tstatus == MirrorStatus.STATUS_SELECTION:
         selection = getattr(task.listener, "selection_session", None)
-        msg += f"\n┠ <b>Status</b> → <b>{tstatus}</b>"
+        msg += f"\n├ <b>Status</b>  <b>{tstatus}</b>"
         if selection and selection.wanted is not None:
-            msg += f"\n┠ <b>Selected files</b> → {len(selection.wanted)} · {get_readable_file_size(selection.saved_size)} (saved)"
-        msg += f"\n┠ <b>Elapsed</b> → <i>{get_readable_time(elapsed)}</i>"
+            msg += f"\n├ <b>Selected files</b>  {len(selection.wanted)} · {get_readable_file_size(selection.saved_size)} (saved)"
+        msg += f"\n├ <b>RUN</b>  <code>{status_duration(elapsed)}</code>"
     elif (
         tstatus not in [MirrorStatus.STATUS_SEED, MirrorStatus.STATUS_QUEUEUP]
         and task.listener.progress
     ):
         progress = task.progress()
-        msg += f"\n┟ {get_progress_bar_string(progress)} <i>{escape(str(progress))}</i>"
+        msg += f"\n├ {get_progress_bar_string(progress, tile)} <code>{escape(str(progress))}</code>"
         if task.listener.subname:
             subsize = f" / {get_readable_file_size(task.listener.subsize)}"
             ac = len(task.listener.files_to_proceed)
@@ -300,38 +344,37 @@ async def render_status_task(task, index, status, compact=False):
         else:
             subsize = ""
             count = ""
-        msg += f"\n┠ <b>Processed</b> → <i>{escape(str(task.processed_bytes()))}{subsize} of {escape(str(task.size()))}</i>"
+        msg += f"\n├ <b>DATA</b>  <code>{escape(str(task.processed_bytes()))}{subsize} / {escape(str(task.size()))}</code>"
         if count:
-            msg += f"\n┠ <b>File Progress</b> → <b>{count}</b>"
-        msg += f"\n┠ <b>Status</b> → <b>{escape(str(tstatus))}</b>"
-        msg += f"\n┠ <b>Speed</b> → <i>{escape(str(task.speed()))}</i>"
-        eta = task.eta()
-        msg += f"\n┠ <b>ETA</b> → <i>{escape(str(eta))}</i> | <b>Elapsed</b> → <i>{get_readable_time(elapsed)}</i>"
-        msg += f"\n┠ <b>Est. Total</b> → <i>{get_readable_time(elapsed + get_raw_time(eta))}</i>"
+            msg += f"\n├ <b>FILES</b>  <b>{count}</b>"
+        msg += f"\n├ <b>{escape(str(tstatus).upper())}</b> │ <code>{escape(str(task.speed()))}</code>"
+        msg += status_timing_line(task.eta(), elapsed)
         if tstatus == MirrorStatus.STATUS_DOWNLOAD and (
             task.listener.is_torrent or task.listener.is_qbit
         ):
             try:
-                msg += f"\n┠ <b>Seeders</b> → {escape(str(task.seeders_num()))} | <b>Leechers</b> → {escape(str(task.leechers_num()))}"
+                msg += f"\n├ <b>SEEDS</b>  {escape(str(task.seeders_num()))} │ <b>LEECHERS</b>  {escape(str(task.leechers_num()))}"
             except Exception:
                 pass
         # TODO: Add Connected Peers
     elif tstatus == MirrorStatus.STATUS_SEED:
-        msg += f"\n┠ <b>Size</b> → <i>{escape(str(task.size()))}</i> | <b>Uploaded</b>  → <i>{escape(str(task.uploaded_bytes()))}</i>"
-        msg += f"\n┠ <b>Status</b> → <b>{escape(str(tstatus))}</b>"
-        msg += f"\n┠ <b>Speed</b> → <i>{escape(str(task.seed_speed()))}</i>"
-        msg += f"\n┠ <b>Ratio</b> → <i>{escape(str(task.ratio()))}</i>"
-        msg += f"\n┠ <b>Time</b> → <i>{escape(str(task.seeding_time()))}</i> | <b>Elapsed</b> → <i>{get_readable_time(elapsed)}</i>"
+        msg += f"\n├ <b>SIZE</b>  <code>{escape(str(task.size()))}</code> │ <b>Uploaded</b>   <code>{escape(str(task.uploaded_bytes()))}</code>"
+        msg += f"\n├ <b>{escape(str(tstatus).upper())}</b> │ <code>{escape(str(task.seed_speed()))}</code>"
+        msg += f"\n├ <b>Ratio</b>  <code>{escape(str(task.ratio()))}</code>"
+        seed_seconds = status_time_seconds(task.seeding_time())
+        seed_time = status_duration(seed_seconds) if seed_seconds is not None else "—"
+        msg += f"\n├ <b>Time</b>  <code>{seed_time}</code> │ <b>RUN</b>  <code>{status_duration(elapsed)}</code>"
     else:
-        msg += f"\n┠ <b>Size</b> → <i>{escape(str(task.size()))}</i>"
-        msg += f"\n┠ <b>Status</b> → <b>{escape(str(tstatus))}</b>"
-        msg += f"\n┠ <b>Elapsed</b> → <i>{get_readable_time(elapsed)}</i>"
-    msg += f"\n┠ <b>Engine</b> → <i>{escape(str(task.engine))}</i>"
-    msg += f"\n┠ <b>In / Out Mode</b> → <i>{escape(str(task.listener.mode[0]))}</i> | <i>{escape(str(task.listener.mode[1]))}</i>"
-    # TODO: Add Bt Sel
+        msg += f"\n├ <b>SIZE</b>  <code>{escape(str(task.size()))}</code>"
+        msg += f"\n├ <b>Status</b>  <b>{escape(str(tstatus))}</b>"
+        msg += f"\n├ <b>RUN</b>  <code>{status_duration(elapsed)}</code>"
+    msg += f"\n├ <b>MODE</b>  {escape(str(task.listener.mode[0]))} → {escape(str(task.listener.mode[1]))}"
+    msg += f"\n├ <b>Task By {task.listener.message.from_user.mention(style='html')}</b> · #ID{task.listener.message.from_user.id}"
+    if task.listener.is_super_chat:
+        msg += f" [<a href='{task.listener.message.link}'>Link</a>]"
     from ..telegram_helper.bot_commands import BotCommands
 
-    msg += f"\n<b>┖ Stop</b> → <i>/{BotCommands.CancelTaskCommand[1]}_{task.gid()[:8]}</i>\n\n"
+    msg += f"\n└ <b>STOP</b>  /{BotCommands.CancelTaskCommand[1]}_{escape(str(task.gid())[:8])}\n\n"
 
     return msg
 
@@ -348,7 +391,9 @@ async def get_readable_message(sid, is_user, page_no=1, status="All", page_step=
     footer = await stats_footer()
     nav_reserve = (f"\n<b>Page:</b> {tasks_no}/{tasks_no} | <b>Tasks:</b> {tasks_no} | "
                    f"<b>Step:</b> {page_step}\n")
-    budget = 3900 - max(256, status_units("⌬ <b><u>Bot Stats</u></b>" + nav_reserve + footer))
+    header = "⚡ <b>MONARCH CLOUD</b> <code>// SYSTEM ONLINE</code>\n━━━━━━━━━━━━━━━━━━\n\n"
+    monitor = "━━━━━━━━━━━━━━━━━━\n⚙ <b>SYSTEM MONITOR</b> · Bot Stats"
+    budget = 3900 - max(256, status_units(header + monitor + nav_reserve + footer))
     state = status_dict.get(sid)
     key = (status, limit, compact, budget, tuple(id(task) for task in tasks))
     layout = state.get("status_layout") if state is not None else None
@@ -432,7 +477,7 @@ async def get_readable_message(sid, is_user, page_no=1, status="All", page_step=
         else:
             msg = f"No Active {status} Tasks!\n\n"
 
-    msg += "⌬ <b><u>Bot Stats</u></b>"
+    msg = header + msg + monitor
     buttons = ButtonMaker()
     if not is_user:
         buttons.data_button(
@@ -463,7 +508,13 @@ async def get_readable_message(sid, is_user, page_no=1, status="All", page_step=
 async def stats_footer():
     cpu, ram, free, percentage = await resource_snapshot(DOWNLOAD_DIR)
     uptime = get_readable_time(max(0, time() - bot_start_time))
+    def meter(value):
+        count = max(0, min(10, int(float(value) / 10 + 0.5)))
+        return "▰" * count + "▱" * (10 - count)
+
     return (
-        f"\n┟ <b>CPU</b> → {cpu}% | <b>F</b> → {get_readable_file_size(free)} [{percentage}%]"
-        f"\n┖ <b>RAM</b> → {ram}% | <b>UP</b> → {uptime}"
+        f"\n├ <code>CPU  {meter(cpu)}  {cpu}%</code>"
+        f"\n├ <code>RAM  {meter(ram)}  {ram}%</code>"
+        f"\n├ <b>FREE</b>  <code>{get_readable_file_size(free)} [{percentage}%]</code>"
+        f"\n└ <b>UP</b>  <code>{uptime}</code>"
     )

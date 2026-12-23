@@ -77,7 +77,8 @@ class StatusTests(unittest.IsolatedAsyncioTestCase):
         self.env = functions(STATUS_UTILS,
             {"MirrorStatus", "get_readable_message", "render_status_task", "compact_status_task",
              "short_status_text", "status_units", "get_progress_bar_string", "get_readable_time",
-             "get_raw_time", "get_readable_file_size", "stats_footer"},
+             "get_raw_time", "get_readable_file_size", "stats_footer",
+             "status_time_seconds", "status_duration", "status_timing_line"},
             dict(__package__="bot.helper.ext_utils", get_specific_tasks=AsyncMock(return_value=self.tasks),
                  Config=NS(STATUS_LIMIT=10, QUEUE_FCFS=False), status_dict=self.state,
                  ButtonMaker=Buttons, ButtonStyle=NS(PRIMARY=1), LOGGER=logging.getLogger("status-test"),
@@ -93,6 +94,75 @@ class StatusTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Bot Stats", text)
         self.assertIn("Task By", text)
         return [int(mid) for mid in re.findall(r"/c3_(\d{8})", text)]
+
+    def test_status_time_precision_and_unknown_eta(self):
+        fmt = self.env["status_duration"]
+        for seconds, expected in [
+            (0, "0s"), (59, "59s"), (60, "1m0s"), (3599, "59m59s"),
+            (3600, "1h"), (3661, "1h1m"), (86399, "23h59m"),
+            (90061, "1d1h1m"),
+        ]:
+            self.assertEqual(fmt(seconds), expected)
+        # Keep original duration helpers (used beyond /status) unchanged.
+        self.assertEqual(self.env["get_readable_time"](3661), "1h1m1s")
+        parse = self.env["status_time_seconds"]
+        self.assertEqual(parse("1w2d3h4m5s"), 788645)
+        for value in ("-", "—", "N/A", None, "infinite", "1hbroken", "-1s"):
+            self.assertIsNone(parse(value))
+        line = self.env["status_timing_line"]("—", 3661)
+        self.assertIn("<b>ETA</b> <code>—</code>", line)
+        self.assertIn("<b>Σ</b> <code>—</code>", line)
+        self.assertIn("<b>RUN</b> <code>1h1m</code>", line)
+
+    async def test_single_task_timing_line_and_original_fields(self):
+        task = self.tasks[0]
+        task.title = "Ubuntu.iso"
+        task.eta = lambda: "11m16s"
+        self.env["time"] = lambda: task.listener.message.date.timestamp() + 1122
+        text = await self.env["render_status_task"](task, 1, "Download")
+        self.assertIn("🟢", text)
+        self.assertIn("🟩" * 5, text)
+        lines = [line for line in text.splitlines() if "<b>ETA</b>" in line]
+        self.assertEqual(lines, [
+            "├ <b>ETA</b> <code>11m16s</code> · <b>RUN</b> <code>18m42s</code> · <b>Σ</b> <code>29m58s</code>"
+        ])
+        self.assertNotIn("<b>TOTAL</b>", text)
+        self.assertNotIn("<b>ENGINE</b>", text)
+        self.assertIn("#qBit → #Leech", text)
+        self.assertIn("SEEDS", text)
+        self.assertIn("https://t.me/c/123/42/999", text)
+        self.assertIn("/c3_00000001", text)
+        self.env["time"] = lambda: task.listener.message.date.timestamp() + 3599
+        task.eta = lambda: "2s"
+        text = await self.env["render_status_task"](task, 1, "Download")
+        self.assertIn("<b>RUN</b> <code>59m59s</code> · <b>Σ</b> <code>1h</code>", text)
+
+    async def test_autocycle_queue_selection_and_seed_timing(self):
+        task = self.tasks[0]
+        self.env["time"] = lambda: task.listener.message.date.timestamp() + 3723
+        task.cycle_files = lambda: "4/10"
+        task.batch_text = lambda: "2GB"
+        task.eta = lambda: "2h15m45s"
+        render = self.env["render_status_task"]
+        text = await render(task, 1, "Upload")
+        self.assertIn("<b>ETA</b> <code>2h15m</code> · <b>RUN</b> <code>1h2m</code> · <b>Σ</b> <code>3h17m</code>", text)
+        self.assertIn("4/10", text)
+        self.assertIn("2GB", text)
+        task.eta = lambda: "—"
+        text = await render(task, 1, "QueueUp")
+        self.assertIn("<b>Σ</b> <code>—</code>", text)
+        del task.cycle_files
+        del task.batch_text
+        for status in ("QueueUp", "Waiting for Selection"):
+            text = await render(task, 1, status)
+            self.assertIn("<b>RUN</b>  <code>1h2m</code>", text)
+            self.assertNotIn("<b>ETA</b>", text)
+        task.uploaded_bytes = lambda: "200MB"
+        task.seed_speed = lambda: "1MB/s"
+        task.ratio = lambda: "0.5"
+        task.seeding_time = lambda: "1h15m9s"
+        text = await render(task, 1, "Seed")
+        self.assertIn("<b>Time</b>  <code>1h15m</code> │ <b>RUN</b>  <code>1h2m</code>", text)
 
     async def test_ten_long_tasks_fit_across_pages_without_loss(self):
         text, buttons = await self.render(1,False)

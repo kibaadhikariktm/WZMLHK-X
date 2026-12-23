@@ -78,9 +78,12 @@ class StatusTests(unittest.IsolatedAsyncioTestCase):
             {"MirrorStatus", "get_readable_message", "render_status_task", "compact_status_task",
              "short_status_text", "status_units", "get_progress_bar_string", "get_readable_time",
              "get_raw_time", "get_readable_file_size", "stats_footer",
-             "status_time_seconds", "status_duration", "status_timing_line"},
+             "status_time_seconds", "status_duration", "status_timing_line",
+             "status_header", "status_monitor", "status_queue_line"},
             dict(__package__="bot.helper.ext_utils", get_specific_tasks=AsyncMock(return_value=self.tasks),
                  Config=NS(STATUS_LIMIT=10, QUEUE_FCFS=False), status_dict=self.state,
+                 task_dict={t.listener.mid:t for t in self.tasks},
+                 queued_dl={}, queued_up={}, non_queued_dl=set(), non_queued_up=set(),
                  ButtonMaker=Buttons, ButtonStyle=NS(PRIMARY=1), LOGGER=logging.getLogger("status-test"),
                  escape=html.escape, unescape=html.unescape, sub=re.sub, findall=re.findall,
                  iscoroutinefunction=asyncio.iscoroutinefunction, time=time, DOWNLOAD_DIR=".",
@@ -91,7 +94,8 @@ class StatusTests(unittest.IsolatedAsyncioTestCase):
 
     def ids(self, text):
         self.assertLessEqual(self.units(text), 3900)
-        self.assertIn("Bot Stats", text)
+        self.assertIn("SYSTEM MONITOR", text)
+        self.assertNotIn("Bot Stats", text)
         self.assertIn("Task By", text)
         return [int(mid) for mid in re.findall(r"/c3_(\d{8})", text)]
 
@@ -120,8 +124,10 @@ class StatusTests(unittest.IsolatedAsyncioTestCase):
         task.eta = lambda: "11m16s"
         self.env["time"] = lambda: task.listener.message.date.timestamp() + 1122
         text = await self.env["render_status_task"](task, 1, "Download")
-        self.assertIn("🟢", text)
-        self.assertIn("🟩" * 5, text)
+        self.assertTrue(text.startswith("<code>01</code> ┃"))
+        self.assertNotIn("🟢", text)
+        self.assertIn("<code>" + "▰" * 5 + "▱" * 5 + "</code> <b>50%</b>", text)
+        self.assertEqual(self.env["get_progress_bar_string"]("50%"), "[" + "⬢"*6 + "⬡"*6 + "]")
         lines = [line for line in text.splitlines() if "<b>ETA</b>" in line]
         self.assertEqual(lines, [
             "├ <b>ETA</b> <code>11m16s</code> · <b>RUN</b> <code>18m42s</code> · <b>Σ</b> <code>29m58s</code>"
@@ -163,6 +169,65 @@ class StatusTests(unittest.IsolatedAsyncioTestCase):
         task.seeding_time = lambda: "1h15m9s"
         text = await render(task, 1, "Seed")
         self.assertIn("<b>Time</b>  <code>1h15m</code> │ <b>RUN</b>  <code>1h2m</code>", text)
+
+    async def test_header_counters_are_global_across_pages_and_user_scoped(self):
+        self.env["non_queued_dl"].update((1, 3))
+        self.env["non_queued_up"].add(2)
+        self.env["queued_dl"][4] = object()
+        self.env["queued_up"][5] = object()
+        self.tasks[2].listener.user_id = 100
+        self.tasks[4].listener.user_id = 100
+        self.env["Config"].STATUS_LIMIT = 1
+        text, _ = await self.render(1, False, 2)
+        self.assertTrue(text.startswith("<b>[ MONARCH // CLOUD ]</b>\n<code>DL 02 · UL 01 · Q 02</code>\n\n"))
+        self.assertNotIn("SYSTEM ONLINE", text)
+        self.assertEqual(self.env["status_header"](99),
+                         "<b>[ MONARCH // CLOUD ]</b>\n<code>DL 01 · UL 01 · Q 01</code>\n\n")
+        self.assertEqual(self.env["status_header"](123),
+                         "<b>[ MONARCH // CLOUD ]</b>\n<code>DL 00 · UL 00 · Q 00</code>\n\n")
+
+    async def test_queue_positions_follow_scheduler_for_normal_and_auto_cycle(self):
+        task = self.tasks[0]
+        waiting = self.env["queued_up"]
+        waiting.update({7: object(), 1: object()})
+        render = self.env["render_status_task"]
+        text = await render(task, 1, "QueueUp")
+        self.assertIn("<b>QUEUED UL</b> │ Position 2", text)
+        self.assertIn("<b>SIZE</b>", text)
+        self.assertNotIn("0B/s", text)
+        waiting[7] = waiting.pop(7)
+        text = await render(task, 1, "QueueUp")
+        self.assertIn("Position 1", text)
+        # The real FCFS position can differ from the upload-waiting map order.
+        manager = types.ModuleType("bot.helper.ext_utils.task_manager")
+        order = {3:"preparing", 7:"up", 1:"up"}
+        manager.queue_position = functions("bot/helper/ext_utils/task_manager.py",
+            {"queue_position"}, dict(Config=self.env["Config"],
+                queued_up=waiting, queued_dl=self.env["queued_dl"], _order=order))["queue_position"]
+        sys.modules[manager.__name__] = manager
+        self.env["Config"].QUEUE_FCFS = True
+        task.cycle_files = lambda: "4/10"
+        task.batch_text = lambda: "2GB"
+        task.eta = lambda: "—"
+        text = await render(task, 1, "QueueUp")
+        self.assertIn("<b>QUEUED UL</b> │ Position 3", text)
+        self.assertIn("4/10", text)
+        self.assertNotIn("FCFS position", text)
+        waiting.pop(1)
+        text = await render(task, 1, "QueueUp")
+        self.assertIn("<b>QUEUED UL</b>", text)
+        self.assertNotIn("Position", text)
+        self.env["queued_dl"][1] = object()
+        order[1] = "dl"
+        text = await render(task, 1, "QueueDl")
+        self.assertIn("<b>QUEUED DL</b> │ Position 2", text)
+        self.env["Config"].QUEUE_FCFS = False
+        del task.cycle_files
+        task.progress = lambda: "0%"
+        text = await render(task, 1, "QueueDl")
+        self.assertIn("<b>QUEUED DL</b> │ Position 1", text)
+        self.assertIn("<b>SIZE</b>", text)
+        self.assertNotIn("<b>DATA</b>", text)
 
     async def test_ten_long_tasks_fit_across_pages_without_loss(self):
         text, buttons = await self.render(1,False)
@@ -216,7 +281,7 @@ class StatusTests(unittest.IsolatedAsyncioTestCase):
         for task in self.tasks: task.title="🎬"*2000
         text,_=await self.render(1,False,compact=True)
         self.assertLessEqual(self.units(text),3900)
-        self.assertIn("Bot Stats",text)
+        self.assertIn("SYSTEM MONITOR",text)
         self.assertIn("/c3_",text)
         self.assertIn("…",text)
 

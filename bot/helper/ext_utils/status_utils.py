@@ -11,6 +11,10 @@ from ... import (
     LOGGER,
     bot_cache,
     bot_start_time,
+    non_queued_dl,
+    non_queued_up,
+    queued_dl,
+    queued_up,
     status_dict,
     task_dict,
     task_dict_lock,
@@ -237,7 +241,7 @@ def get_progress_bar_string(pct, tile=None):
             filled = max(0, min(10, int(float(str(pct).strip("%")) / 10)))
         except (ValueError, OverflowError):
             filled = 0
-        return tile * filled + "⬛" * (10 - filled)
+        return tile * filled + ("▱" if tile == "▰" else "⬛") * (10 - filled)
     pct = float(str(pct).strip("%"))
     p = min(max(pct, 0), 100)
     cFull = min(12, int(p * 12 / 100))
@@ -282,6 +286,44 @@ def compact_status_task(task, index, tstatus):
     )
 
 
+def status_header(user_id=None):
+    """Queue-slot counters; no additional engine requests on refresh."""
+    def count(mids):
+        if user_id is None:
+            return len(mids)
+        return sum(1 for mid in mids if mid in task_dict
+                   and task_dict[mid].listener.user_id == user_id)
+
+    dl, ul = count(non_queued_dl), count(non_queued_up)
+    waiting = count(queued_dl) + count(queued_up)
+    return (f"<b>[ MONARCH // CLOUD ]</b>\n"
+            f"<code>DL {dl:02d} · UL {ul:02d} · Q {waiting:02d}</code>\n\n")
+
+
+def status_monitor():
+    return "━━━━━━━━━━━━━━━━━━\n⚙ <b>SYSTEM MONITOR</b>"
+
+
+def status_queue_line(mid, status):
+    if status == MirrorStatus.STATUS_QUEUEDL:
+        label, waiting = "QUEUED DL", queued_dl
+    elif status == MirrorStatus.STATUS_QUEUEUP:
+        label, waiting = "QUEUED UL", queued_up
+    else:
+        return ""
+
+    position = None
+    if mid in waiting:
+        if getattr(Config, "QUEUE_FCFS", False):
+            from .task_manager import queue_position
+            position = queue_position(mid)
+        else:
+            # Normal dispatch uses the insertion order of each waiting map.
+            position = next((i for i, key in enumerate(waiting, 1) if key == mid), None)
+    suffix = f" │ Position {position}" if position is not None else ""
+    return f"\n├ <b>{label}</b>{suffix}"
+
+
 async def render_status_task(task, index, status, compact=False):
     msg = ""
     if status != "All":
@@ -292,23 +334,13 @@ async def render_status_task(task, index, status, compact=False):
         tstatus = task.status()
     if compact:
         return compact_status_task(task, index, tstatus)
-    dot, tile = {
-        MirrorStatus.STATUS_DOWNLOAD: ("🟢", "🟩"),
-        MirrorStatus.STATUS_UPLOAD: ("🔵", "🟦"),
-        MirrorStatus.STATUS_QUEUEUP: ("🟡", "🟨"),
-        MirrorStatus.STATUS_QUEUEDL: ("🟡", "🟨"),
-        MirrorStatus.STATUS_SELECTION: ("⚪", "⬜"),
-        MirrorStatus.STATUS_PAUSED: ("⚪", "⬜"),
-        MirrorStatus.STATUS_SEED: ("🟤", "🟫"),
-        MirrorStatus.STATUS_ARCHIVE: ("🟣", "🟪"),
-        MirrorStatus.STATUS_EXTRACT: ("🟣", "🟪"),
-    }.get(tstatus, ("🟠", "🟧"))
-    msg = f"{dot} <code>{index:02d}</code> ┃ <b>{escape(short_status_text(task.name(), 512))}</b>"
+    msg = f"<code>{index:02d}</code> ┃ <b>{escape(short_status_text(task.name(), 512))}</b>"
     if task.listener.subname:
         msg += f"\n├ <b>Sub Name</b>  <code>{escape(short_status_text(task.listener.subname, 256))}</code>"
     elapsed = time() - task.listener.message.date.timestamp()
 
-    if getattr(Config, "QUEUE_FCFS", False):
+    queue_line = status_queue_line(task.listener.mid, tstatus)
+    if not queue_line and getattr(Config, "QUEUE_FCFS", False):
         from .task_manager import queue_position
         position = queue_position(task.listener.mid)
         if position:
@@ -318,12 +350,12 @@ async def render_status_task(task, index, status, compact=False):
         msg += f"\n├ <b>{batch.doc['kind'].title()}</b>  {len(batch.doc['results'])}/{len(batch.items)} processed"
     if callable(getattr(task, "cycle_files", None)):
         progress = task.progress()
-        msg += f"\n├ {get_progress_bar_string(progress, tile)} <code>{escape(str(progress))}</code>"
+        msg += f"\n├ <code>{get_progress_bar_string(progress, '▰')}</code> <b>{escape(str(progress))}</b>"
         msg += f"\n├ <b>DATA</b>  <code>{escape(str(task.processed_bytes()))} / {escape(str(task.size()))}</code>"
         msg += f"\n├ <b>FILES</b>  <code>{escape(str(task.cycle_files()))}</code>"
         msg += f"\n├ <b>BATCH</b>  <code>{escape(str(task.batch_text()))}</code>"
         active = tstatus in (MirrorStatus.STATUS_DOWNLOAD, MirrorStatus.STATUS_UPLOAD)
-        msg += f"\n├ <b>{escape(str(tstatus).upper())}</b> │ <code>{escape(str(task.speed() if active else '—'))}</code>"
+        msg += queue_line or f"\n├ <b>{escape(str(tstatus).upper())}</b> │ <code>{escape(str(task.speed() if active else '—'))}</code>"
         msg += status_timing_line(task.eta(), elapsed)
     elif tstatus == MirrorStatus.STATUS_SELECTION:
         selection = getattr(task.listener, "selection_session", None)
@@ -334,9 +366,10 @@ async def render_status_task(task, index, status, compact=False):
     elif (
         tstatus not in [MirrorStatus.STATUS_SEED, MirrorStatus.STATUS_QUEUEUP]
         and task.listener.progress
+        and (tstatus != MirrorStatus.STATUS_QUEUEDL or str(task.progress()).strip("%") not in ("0", "0.0", "0.00"))
     ):
         progress = task.progress()
-        msg += f"\n├ {get_progress_bar_string(progress, tile)} <code>{escape(str(progress))}</code>"
+        msg += f"\n├ <code>{get_progress_bar_string(progress, '▰')}</code> <b>{escape(str(progress))}</b>"
         if task.listener.subname:
             subsize = f" / {get_readable_file_size(task.listener.subsize)}"
             ac = len(task.listener.files_to_proceed)
@@ -347,8 +380,11 @@ async def render_status_task(task, index, status, compact=False):
         msg += f"\n├ <b>DATA</b>  <code>{escape(str(task.processed_bytes()))}{subsize} / {escape(str(task.size()))}</code>"
         if count:
             msg += f"\n├ <b>FILES</b>  <b>{count}</b>"
-        msg += f"\n├ <b>{escape(str(tstatus).upper())}</b> │ <code>{escape(str(task.speed()))}</code>"
-        msg += status_timing_line(task.eta(), elapsed)
+        msg += queue_line or f"\n├ <b>{escape(str(tstatus).upper())}</b> │ <code>{escape(str(task.speed()))}</code>"
+        if queue_line:
+            msg += f"\n├ <b>RUN</b>  <code>{status_duration(elapsed)}</code>"
+        else:
+            msg += status_timing_line(task.eta(), elapsed)
         if tstatus == MirrorStatus.STATUS_DOWNLOAD and (
             task.listener.is_torrent or task.listener.is_qbit
         ):
@@ -365,8 +401,11 @@ async def render_status_task(task, index, status, compact=False):
         seed_time = status_duration(seed_seconds) if seed_seconds is not None else "—"
         msg += f"\n├ <b>Time</b>  <code>{seed_time}</code> │ <b>RUN</b>  <code>{status_duration(elapsed)}</code>"
     else:
+        if queue_line:
+            msg += queue_line
         msg += f"\n├ <b>SIZE</b>  <code>{escape(str(task.size()))}</code>"
-        msg += f"\n├ <b>Status</b>  <b>{escape(str(tstatus))}</b>"
+        if not queue_line:
+            msg += f"\n├ <b>Status</b>  <b>{escape(str(tstatus))}</b>"
         msg += f"\n├ <b>RUN</b>  <code>{status_duration(elapsed)}</code>"
     msg += f"\n├ <b>MODE</b>  {escape(str(task.listener.mode[0]))} → {escape(str(task.listener.mode[1]))}"
     msg += f"\n├ <b>Task By {task.listener.message.from_user.mention(style='html')}</b> · #ID{task.listener.message.from_user.id}"
@@ -391,8 +430,8 @@ async def get_readable_message(sid, is_user, page_no=1, status="All", page_step=
     footer = await stats_footer()
     nav_reserve = (f"\n<b>Page:</b> {tasks_no}/{tasks_no} | <b>Tasks:</b> {tasks_no} | "
                    f"<b>Step:</b> {page_step}\n")
-    header = "⚡ <b>MONARCH CLOUD</b> <code>// SYSTEM ONLINE</code>\n━━━━━━━━━━━━━━━━━━\n\n"
-    monitor = "━━━━━━━━━━━━━━━━━━\n⚙ <b>SYSTEM MONITOR</b> · Bot Stats"
+    header = status_header(sid if is_user else None)
+    monitor = status_monitor()
     budget = 3900 - max(256, status_units(header + monitor + nav_reserve + footer))
     state = status_dict.get(sid)
     key = (status, limit, compact, budget, tuple(id(task) for task in tasks))

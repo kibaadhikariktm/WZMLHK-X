@@ -1215,9 +1215,11 @@ class StatusAndNetworkTests(unittest.IsolatedAsyncioTestCase):
             stub("bot.helper.telegram_helper.bot_commands",
                  BotCommands=types.SimpleNamespace(CancelTaskCommand=["cancel3","c3"]))
             from html import unescape
-            from re import sub
+            from re import sub, findall
             env=dict(__package__="bot.helper.ext_utils",get_specific_tasks=AsyncMock(return_value=[cycle]),
-                     status_dict={}, unescape=unescape, sub=sub, LOGGER=logging.getLogger("test"),
+                     status_dict={}, unescape=unescape, sub=sub, findall=findall, LOGGER=logging.getLogger("test"),
+                     task_dict={cycle.mid: cycle}, non_queued_dl=set(), non_queued_up={cycle.mid},
+                     queued_dl={}, queued_up={},
                      Config=types.SimpleNamespace(STATUS_LIMIT=5),ButtonMaker=lambda:unittest.mock.Mock(),
                      ButtonStyle=types.SimpleNamespace(PRIMARY=1),time=time,escape=controller.escape,
                      iscoroutinefunction=asyncio.iscoroutinefunction,MirrorStatus=controller.MirrorStatus,
@@ -1226,17 +1228,24 @@ class StatusAndNetworkTests(unittest.IsolatedAsyncioTestCase):
             load_functions("bot/helper/ext_utils/status_utils.py",
                 {"get_readable_message","stats_footer","get_readable_time","get_readable_file_size",
                  "get_progress_bar_string","status_units","short_status_text","compact_status_task",
-                 "render_status_task"},env)
-            msg,_=await env["get_readable_message"](1,False)
+                 "render_status_task", "status_header", "status_monitor", "status_queue_line",
+                 "status_time_seconds", "status_duration", "status_timing_line"},env)
+            with patch.object(controller, "get_readable_time", env["get_readable_time"]):
+                msg,_=await env["get_readable_message"](1,False)
             self.assertIn("A &lt; B",msg)
             self.assertIn("#2 · 200 / 300",msg)
-            self.assertRegex(msg,r"Status.*Upload.*Speed.*20/s")
-            self.assertRegex(msg,r"ETA.*Elapsed")
+            self.assertIn("<b>UPLOAD</b> │ <code>20/s</code>",msg)
+            self.assertRegex(msg,r"ETA.*10s.*RUN.*Σ")
+            self.assertIn("DL 00 · UL 01 · Q 00",msg)
             self.assertIn("/c3_cccccccc",msg)
             self.assertIn("1.00KB [25%]",msg)
             cycle.phase="QueueUp"
+            env["non_queued_up"].clear()
+            env["queued_up"][cycle.mid] = object()
             msg,_=await env["get_readable_message"](1,False)
             self.assertNotIn("20/s",msg)
+            self.assertIn("DL 00 · UL 00 · Q 01",msg)
+            self.assertIn("<b>QUEUED UL</b> │ Position 1",msg)
 
     async def test_cgroup_v1_and_v2(self):
         mod=self.module("resources","bot/helper/ext_utils/resource_stats.py")

@@ -16,6 +16,8 @@ from ..helper.ext_utils.status_utils import (
     MirrorStatus,
     get_readable_file_size,
     stats_footer,
+    status_header,
+    status_monitor,
     speed_string_to_bytes,
 )
 from ..helper.telegram_helper.message_utils import (
@@ -34,7 +36,7 @@ async def task_status(_, message):
     async with task_dict_lock:
         count = len(task_dict)
     if count == 0:
-        msg = "〶 <b><i>No Active Bot Tasks!</i></b>\n\n⌬ <b><u>Bot Stats</u></b>"
+        msg = status_header() + "〶 <b><i>No Active Bot Tasks!</i></b>\n\n" + status_monitor()
         msg += await stats_footer()
         reply_message = await send_message(message, msg)
         await auto_delete_message(message, reply_message)

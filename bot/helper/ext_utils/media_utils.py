@@ -14,7 +14,7 @@ from langcodes import Language
 from ... import LOGGER, DOWNLOAD_DIR, threads, cores
 from ...core.config_manager import BinConfig
 from .bot_utils import sync_to_async
-from .media_runtime import run_media, probe, setting, cpu_capacity
+from .media_runtime import run_media, probe, setting, cpu_capacity, h264_preset
 from .files_utils import get_mime_type, is_archive, is_archive_split
 from .status_utils import time_to_seconds
 
@@ -757,6 +757,8 @@ class FFMpeg:
         # Reserve the last slot exclusively for one video recovery attempt.
         recovery = False
         max_attempts = 5 if ext == "mp4" else 1
+        # Keep the chosen preset consistent across conversion retries.
+        preset = h264_preset() if ext == "mp4" else "superfast"
         with TemporaryDirectory(prefix=".remux-", dir=ospath.dirname(video_file) or ".") as temp:
             staged = ospath.join(temp, f"output.{ext}")
             for attempt in range(max_attempts):
@@ -816,7 +818,7 @@ class FFMpeg:
                     else:
                         cmd += [
                             f"-threads:{index}", str(video_threads),
-                            f"-preset:{index}", "superfast", f"-crf:{index}", "23",
+                            f"-preset:{index}", preset, f"-crf:{index}", "23",
                             f"-pix_fmt:{index}", "yuv420p",
                             # Pad only odd dimensions, no resolution reduction.
                             f"-filter:{index}", "pad=ceil(iw/2)*2:ceil(ih/2)*2",
@@ -832,8 +834,8 @@ class FFMpeg:
                              "audio only; video copied")
                     LOGGER.info("MP4 fallback (%s): %s", label, video_file)
                     if "libx264" in encoders:
-                        LOGGER.info("MP4 H.264 encoding: superfast, %s encoder / %s decoder thread(s) per video stream",
-                                    video_threads, decode_threads)
+                        LOGGER.info("MP4 H.264 encoding: %s, %s encoder / %s decoder thread(s) per video stream",
+                                    preset, video_threads, decode_threads)
                     if timestamp_repair:
                         LOGGER.info("MP4 audio timestamp repair (streams %s): %s",
                                     ", ".join(map(str, sorted(timestamp_repair))), video_file)

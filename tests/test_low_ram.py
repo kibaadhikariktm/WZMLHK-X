@@ -38,6 +38,18 @@ if __name__ == "__main__":
             custom = mrt.command_for_media(["ffmpeg","-i","x","-threads","3","y"],custom=True)
             self.assertEqual(custom[-2], "3")
 
+        def test_h264_preset(self):
+            self.assertEqual(mrt.h264_preset(), "superfast")
+            for value in ("ultrafast", "superfast", "veryfast", "faster", "fast",
+                          "medium", "slow", "slower", "veryslow", "placebo"):
+                with patch.dict(config.Config.__dict__, FFMPEG_VIDEO_PRESET=value):
+                    self.assertEqual(mrt.h264_preset(), value)
+            for value, expected in [(" ULTRAFAST ", "ultrafast"), ("", "superfast"),
+                                    ("-c:v", "superfast"), (None, "superfast"),
+                                    (True, "superfast")]:
+                with patch.dict(config.Config.__dict__, FFMPEG_VIDEO_PRESET=value):
+                    self.assertEqual(mrt.h264_preset(), expected)
+
         async def test_timeout_and_cancel(self):
             with patch.object(mrt, "command_for_media", side_effect=lambda c, **kw:c):
                 with self.assertRaises(asyncio.TimeoutError):
@@ -130,7 +142,7 @@ if __name__ == "__main__":
                 data=await mrt.probe(path)
                 return (round(float(data["format"]["duration"])),None,None)
             env=dict(run_media=mrt.run_media,ospath=os.path,time=time,
-                     get_media_info=info, probe=mrt.probe, setting=mrt.setting, cpu_capacity=mrt.cpu_capacity, re=__import__("re"),
+                     get_media_info=info, probe=mrt.probe, setting=mrt.setting, cpu_capacity=mrt.cpu_capacity, h264_preset=mrt.h264_preset, re=__import__("re"),
                      is_video_split=lambda _:False, _duration=lambda val:round(float(val or 0)), BinConfig=types.SimpleNamespace(FFMPEG_NAME="ffmpeg"),
                      LOGGER=__import__("logging").getLogger(__name__),
                      aiopath=types.SimpleNamespace(exists=AsyncMock(side_effect=os.path.exists)),
@@ -144,11 +156,12 @@ if __name__ == "__main__":
                 original=source.read_bytes()
                 listener=types.SimpleNamespace(is_cancelled=False,subsize=len(original))
                 ffmpeg=env["FFMpeg"](listener)
-                with patch.object(ffmpeg,"_run",wraps=ffmpeg._run) as runner:
+                with patch.dict(config.Config.__dict__, FFMPEG_VIDEO_PRESET="ultrafast"), patch.object(ffmpeg,"_run",wraps=ffmpeg._run) as runner:
                     result=await ffmpeg.convert_video(str(source),"mp4")
                     self.assertEqual(runner.await_count,1)
                     cmd=runner.call_args.args[0]
                     self.assertEqual(cmd[cmd.index("-c")+1],"copy")
+                    self.assertFalse(any(v.startswith("-preset:") for v in cmd))
                     self.assertIn("+faststart",cmd)
                 self.assertEqual(result,str(source.with_suffix(".mp4")))
                 old_meta=await mrt.probe(source)
@@ -176,12 +189,13 @@ if __name__ == "__main__":
                                 "-f","lavfi","-i","anullsrc=r=44100:cl=stereo","-t","2",
                                 "-c:v","libx264","-threads","1","-c:a","wmav2",str(mixed)],check=True)
                 mixed_original = mixed.read_bytes()
-                with patch.object(ffmpeg,"_run",wraps=ffmpeg._run) as runner:
+                with patch.dict(config.Config.__dict__, FFMPEG_VIDEO_PRESET="ultrafast"), patch.object(ffmpeg,"_run",wraps=ffmpeg._run) as runner:
                     audio_fixed = await ffmpeg.convert_video(str(mixed),"mp4")
                     self.assertEqual(runner.await_count,2)
                     fallback=runner.call_args.args[0]
                     self.assertIn("aac",fallback)
                     self.assertNotIn("libx264",fallback)
+                    self.assertFalse(any(v.startswith("-preset:") for v in fallback))
                     self.assertFalse(any(v.startswith("-threads:") for v in fallback))
                     self.assertTrue(runner.call_args.kwargs["custom"])
                     self.assertEqual([fallback[i+1] for i,v in enumerate(fallback) if v=="-threads"],["1","1"])
@@ -214,10 +228,10 @@ if __name__ == "__main__":
                 thread_cases = [
                     (1, {}, 1, 1), (2, {}, 2, 2), (3, {}, 3, 2),
                     (4, {}, 4, 2), (8, {}, 4, 2),
-                    (8, {"FFMPEG_VIDEO_ENCODER_THREADS": 6, "FFMPEG_VIDEO_DECODER_THREADS": 3}, 6, 3),
+                    (8, {"FFMPEG_VIDEO_ENCODER_THREADS": 6, "FFMPEG_VIDEO_DECODER_THREADS": 3, "FFMPEG_VIDEO_PRESET": "ultrafast"}, 6, 3),
                     (8, {"FFMPEG_VIDEO_ENCODER_THREADS": 16, "FFMPEG_VIDEO_DECODER_THREADS": 16}, 8, 8),
                     (8, {"FFMPEG_VIDEO_ENCODER_THREADS": 0, "FFMPEG_VIDEO_DECODER_THREADS": -2}, 1, 1),
-                    (8, {"FFMPEG_VIDEO_ENCODER_THREADS": "invalid", "FFMPEG_VIDEO_DECODER_THREADS": None}, 4, 2),
+                    (8, {"FFMPEG_VIDEO_ENCODER_THREADS": "invalid", "FFMPEG_VIDEO_DECODER_THREADS": None, "FFMPEG_VIDEO_PRESET": "invalid"}, 4, 2),
                     (16, {}, 4, 2),
                 ]
                 for case_idx, (capacity, settings, expected_enc, expected_dec) in enumerate(thread_cases):
@@ -228,7 +242,8 @@ if __name__ == "__main__":
                         fallback=runner.call_args.args[0]
                         self.assertIn("libx264",fallback)
                         self.assertIn("aac",fallback)
-                        self.assertEqual(fallback[fallback.index("-preset:1")+1],"superfast")
+                        expected_preset = "ultrafast" if settings.get("FFMPEG_VIDEO_PRESET") == "ultrafast" else "superfast"
+                        self.assertEqual(fallback[fallback.index("-preset:1")+1],expected_preset)
                         self.assertEqual([fallback[i+1] for i,v in enumerate(fallback) if v=="-threads"],["1","1"])
                         actual=mrt.command_for_media(fallback,custom=True)
                         input_opts=actual[:actual.index("-i")]

@@ -37,6 +37,8 @@ FFMPEG_THREADS = 1
 # MP4 video re-encoding only; capped by detected CPU capacity (1-64).
 FFMPEG_VIDEO_ENCODER_THREADS = 4
 FFMPEG_VIDEO_DECODER_THREADS = 2
+# H.264 fallback only; ultrafast = faster encoding, typically larger files.
+FFMPEG_VIDEO_PRESET = "superfast"
 FFMPEG_FILTER_THREADS = 1
 FFMPEG_MAX_PARALLEL = 1
 FFPROBE_CACHE_SIZE = 32

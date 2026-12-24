@@ -17,6 +17,10 @@ dependency upgrades, but install new requirements when updating the code.
   bounded to 1–64 and detected CPU capacity; multiple encoded video streams
   remain single-threaded per stream. Try 6/2 or 8/2 only with RAM headroom.
   Remux and audio-only conversion are unaffected.
+- FFMPEG_VIDEO_PRESET="superfast": only for automatic H.264 fallback in MP4
+  conversion. Set "ultrafast" to prioritize encoding speed over compression;
+  invalid values fall back to superfast. CRF 23 and zerolatency stay unchanged.
+  Remux and audio-only conversion are unaffected.
 - FFMPEG_MAX_PARALLEL=1: shared FFmpeg worker limit for built-in media
   operations, not for unrelated torrent or Telegram transfers.
 - FFPROBE_MAX_PARALLEL=1, FFPROBE_CACHE_SIZE=32: independent probe lane and

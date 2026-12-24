@@ -24,6 +24,15 @@ def setting(name, default, low=1, high=64):
         return default
 
 
+def h264_preset():
+    """Resolve only supported libx264 presets; old/invalid configs stay safe."""
+    value = getattr(Config, "FFMPEG_VIDEO_PRESET", "superfast")
+    preset = value.strip().lower() if isinstance(value, str) else ""
+    allowed = ("ultrafast", "superfast", "veryfast", "faster", "fast",
+               "medium", "slow", "slower", "veryslow", "placebo")
+    return preset if preset in allowed else "superfast"
+
+
 def cpu_capacity():
     try:
         count = len(os.sched_getaffinity(0))

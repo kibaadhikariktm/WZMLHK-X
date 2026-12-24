@@ -267,7 +267,7 @@ convert_media = """<b>Convert Media · -cv / -ca</b>
 <code>/leech LINK -ca mp3</code> — convert audio
 <code>/leech LINK -ca mp3 + flac ogg</code> — only FLAC/OGG
 
--cv tries stream copy first. For MP4, automatic fallback works with every input video format: incompatible audio is encoded to AAC and incompatible or known legacy video to H.264 using the superfast preset and up to two video encoding threads, depending on detected CPU capacity. Audio-only conversion and filters remain single-threaded. No extra settings are required. Other target containers remain remux-only. Failed conversions retain the original; supported tracks are copied. DVD navigation packets are omitted when necessary for MP4; other unsupported tracks cause the original to be retained. MP4 alone does not guarantee playback. -ca may encode audio. Use -cv with Auto Cycle; -ca is not supported there."""
+-cv tries stream copy first. For MP4, automatic fallback works with every input video format: incompatible audio is encoded to AAC and incompatible or known legacy video to H.264 using the superfast preset and up to four video encoding threads and two video decoding threads, limited by detected CPU capacity. Audio-only conversion and filters remain single-threaded. No extra settings are required. Other target containers remain remux-only. Failed conversions retain the original; supported tracks are copied. DVD navigation packets are omitted when necessary for MP4; other unsupported tracks cause the original to be retained. MP4 alone does not guarantee playback. -ca may encode audio. Use -cv with Auto Cycle; -ca is not supported there."""
 
 force_start = """<b>Queue Priority · -f / -fd / -fu</b>
 

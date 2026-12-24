@@ -774,11 +774,16 @@ class FFMpeg:
                     BinConfig.FFMPEG_NAME, "-hide_banner", "-loglevel", "error",
                     "-progress", "pipe:1",
                 ]
+                video_indices = [i for i, encoder in plan.items() if encoder == "libx264"]
+                # Scale only a single video being transcoded. For multi-video
+                # files retain one encoder/decoder thread per video stream.
+                capacity = cpu_capacity() if len(video_indices) == 1 else 1
+                video_threads = min(4, capacity)
+                decode_threads = min(2, capacity)
                 if plan:
-                    # Keep decoder/filter/audio thread counts low and limit
-                    # H.264 encoding to two threads when the dyno has capacity.
-                    # The existing process gate and custom=True preserve these
-                    # bounded choices on all retries, including recovery.
+                    # Audio and filters keep the one-thread default. The
+                    # process gate and explicit options still apply to retries,
+                    # including the tolerant corrupt-frame recovery.
                     if recovery:
                         cmd[cmd.index("-loglevel") + 1] = "repeat+warning"
                         cmd += ["-max_error_rate", "0.01", "-abort_on", "empty_output_stream"]
@@ -787,12 +792,17 @@ class FFMpeg:
                         cmd += ["-xerror"]
                     cmd += ["-threads", "1", "-filter_threads", "1",
                             "-filter_complex_threads", "1"]
+                    if decode_threads > 1:
+                        # Decoder options precede -i and must use the original
+                        # input index, since omitted DVD data can shift output
+                        # indices. Copied streams and audio stay untouched.
+                        for i in video_indices:
+                            cmd += [f"-threads:{streams[i]['index']}", str(decode_threads)]
                 cmd += ["-i", video_file, *maps, "-c", "copy"]
                 if plan:
                     # Generic output defaults must precede stream overrides
                     # because FFmpeg uses the last matching option.
                     cmd += ["-threads", "1"]
-                video_threads = min(2, cpu_capacity()) if list(plan.values()).count("libx264") == 1 else 1
                 for index, encoder in sorted(plan.items()):
                     cmd += [f"-c:{index}", encoder]
                     if encoder == "aac":
@@ -822,7 +832,8 @@ class FFMpeg:
                              "audio only; video copied")
                     LOGGER.info("MP4 fallback (%s): %s", label, video_file)
                     if "libx264" in encoders:
-                        LOGGER.info("MP4 H.264 encoding: superfast, %s thread(s) per video stream", video_threads)
+                        LOGGER.info("MP4 H.264 encoding: superfast, %s encoder / %s decoder thread(s) per video stream",
+                                    video_threads, decode_threads)
                     if timestamp_repair:
                         LOGGER.info("MP4 audio timestamp repair (streams %s): %s",
                                     ", ".join(map(str, sorted(timestamp_repair))), video_file)

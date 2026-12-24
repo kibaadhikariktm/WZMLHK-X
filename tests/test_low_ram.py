@@ -211,7 +211,7 @@ if __name__ == "__main__":
                                 "-f","lavfi","-i","anullsrc=r=44100:cl=stereo","-t","2",
                                 "-map","1:a","-map","0:v","-c:v","wmv2","-threads","1","-c:a","wmav2",str(legacy)],check=True)
                 legacy_original=legacy.read_bytes()
-                for capacity, expected in [(1,"1"),(2,"2"),(16,"2")]:
+                for capacity, expected in [(1,"1"),(2,"2"),(3,"3"),(4,"4"),(8,"4"),(16,"4")]:
                     with patch.dict(env,cpu_capacity=lambda:capacity), patch.object(ffmpeg,"_run",wraps=ffmpeg._run) as runner:
                         video_fixed=await ffmpeg.convert_video(str(legacy),"mp4")
                         self.assertTrue(video_fixed)
@@ -220,11 +220,19 @@ if __name__ == "__main__":
                         self.assertIn("libx264",fallback)
                         self.assertIn("aac",fallback)
                         self.assertEqual(fallback[fallback.index("-preset:1")+1],"superfast")
-                        self.assertEqual(fallback[fallback.index("-threads:1")+1],expected)
                         self.assertEqual([fallback[i+1] for i,v in enumerate(fallback) if v=="-threads"],["1","1"])
                         actual=mrt.command_for_media(fallback,custom=True)
-                        self.assertEqual(actual[actual.index("-threads:1")+1],expected)
-                        self.assertLess(max(i for i,v in enumerate(actual) if v=="-threads"),actual.index("-threads:1"))
+                        input_opts=actual[:actual.index("-i")]
+                        output_opts=actual[actual.index("-i")+2:]
+                        # Input and output index 1 here is video, 0 is audio.
+                        if capacity==1:
+                            self.assertNotIn("-threads:1",input_opts)
+                        else:
+                            self.assertEqual(input_opts[input_opts.index("-threads:1")+1],"2")
+                            self.assertLess(input_opts.index("-threads"),input_opts.index("-threads:1"))
+                        self.assertNotIn("-threads:0",actual)
+                        self.assertEqual(output_opts[output_opts.index("-threads:1")+1],expected)
+                        self.assertLess(output_opts.index("-threads"),output_opts.index("-threads:1"))
                     if capacity!=16:
                         Path(video_fixed).unlink()
                 self.assertEqual(video_fixed,str(legacy.with_suffix(".mp4")))
@@ -240,13 +248,19 @@ if __name__ == "__main__":
                                 "-c:v","mpeg2video","-threads","1","-c:a","ac3","-f","dvd",str(vob)],check=True)
                 vob_original=vob.read_bytes()
                 self.assertIn("dvd_nav_packet",[x["codec_name"] for x in (await mrt.probe(vob))["streams"]])
-                with patch.object(ffmpeg,"_run",wraps=ffmpeg._run) as runner:
+                with patch.dict(env,cpu_capacity=lambda:8), patch.object(ffmpeg,"_run",wraps=ffmpeg._run) as runner:
                     vob_fixed=await ffmpeg.convert_video(str(vob),"mp4")
                     self.assertEqual(runner.await_count,2)
                     fallback=runner.call_args.args[0]
                     self.assertIn("-0:0",fallback)
                     self.assertIn("-c:0",fallback)
                     self.assertIn("libx264",fallback)
+                    input_opts=fallback[:fallback.index("-i")]
+                    output_opts=fallback[fallback.index("-i")+2:]
+                    self.assertEqual(input_opts[input_opts.index("-threads:1")+1],"2")
+                    self.assertEqual(output_opts[output_opts.index("-threads:0")+1],"4")
+                    self.assertNotIn("-threads:0",input_opts)
+                    self.assertNotIn("-threads:1",output_opts)
                 self.assertEqual(vob_fixed,str(vob.with_suffix(".mp4")))
                 self.assertCountEqual([x["codec_name"] for x in (await mrt.probe(vob_fixed))["streams"]],["h264","ac3"])
                 self.assertEqual(vob.read_bytes(),vob_original)
@@ -319,14 +333,17 @@ if __name__ == "__main__":
                     f.seek(int(packet_positions[1])+900)
                     f.write(random.Random(0).randbytes(600))
                 before=damaged.read_bytes()
-                with patch.dict(env,cpu_capacity=lambda:2), patch.object(ffmpeg,"_run",wraps=ffmpeg._run) as runner:
+                with patch.dict(env,cpu_capacity=lambda:8), patch.object(ffmpeg,"_run",wraps=ffmpeg._run) as runner:
                     recovered=await ffmpeg.convert_video(str(damaged),"mp4")
                     self.assertTrue(recovered)
                     self.assertEqual(runner.await_count,3)
                     cmd=runner.call_args.args[0]
                     self.assertNotIn("-xerror",cmd)
                     self.assertIn("-max_error_rate",cmd)
-                    self.assertEqual(cmd[cmd.index("-threads:1")+1],"2")
+                    input_opts=cmd[:cmd.index("-i")]
+                    output_opts=cmd[cmd.index("-i")+2:]
+                    self.assertEqual(input_opts[input_opts.index("-threads:1")+1],"2")
+                    self.assertEqual(output_opts[output_opts.index("-threads:1")+1],"4")
                     self.assertEqual(cmd[cmd.index("-preset:1")+1],"superfast")
                     self.assertIn("aresample=async=1:min_hard_comp=0.01",cmd)
                 self.assertEqual(damaged.read_bytes(),before)
@@ -368,6 +385,22 @@ if __name__ == "__main__":
                         self.assertEqual(damaged.read_bytes(),before)
                         self.assertFalse(damaged.with_suffix(".mp4").exists())
                 listener.is_cancelled=False
+
+                # Multiple encoded video streams remain single threaded each,
+                # even when the dyno exposes eight logical CPUs.
+                multiple_video=Path(d,"multiple-video.mkv")
+                subprocess.run(["ffmpeg","-v","error","-i",str(legacy),
+                                "-map","0:v","-map","0:v","-map","0:a","-c","copy",str(multiple_video)],check=True)
+                with patch.dict(env,cpu_capacity=lambda:8), patch.object(ffmpeg,"_run",wraps=ffmpeg._run) as runner:
+                    multiple_fixed=await ffmpeg.convert_video(str(multiple_video),"mp4")
+                    self.assertTrue(multiple_fixed)
+                    cmd=runner.call_args.args[0]
+                    input_opts=cmd[:cmd.index("-i")]
+                    output_opts=cmd[cmd.index("-i")+2:]
+                    self.assertFalse(any(v.startswith("-threads:") for v in input_opts))
+                    for i in (0,1):
+                        self.assertEqual(output_opts[output_opts.index(f"-threads:{i}")+1],"1")
+                    self.assertNotIn("-threads:2",output_opts)
 
                 # Real overlapping WMV audio timestamps: the old AAC/H.264
                 # fallback aborts with the same FFmpeg 7.x non-monotonic DTS

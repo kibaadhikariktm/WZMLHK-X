@@ -90,7 +90,7 @@ async def get_buttons(key=None, edit_type=None, edit_mode=False):
         buttons.data_button("Sabnzbd Settings", "botset nzb")
         buttons.data_button("JDownloader Sync", "botset syncjd")
         buttons.data_button("Close", "botset close", style=ButtonStyle.DANGER)
-        msg = "Bot Settings:"
+        msg = "<b>[ MONARCH // CLOUD ]</b>\n<b>BOT SETTINGS</b>"
     elif edit_type is not None:
         if edit_type == "botvar":
             msg = ""
@@ -156,7 +156,7 @@ async def get_buttons(key=None, edit_type=None, edit_mode=False):
             buttons.data_button(
                 f"{int(x / 10)}", f"botset start var {x}", position="footer"
             )
-        msg = f"Config Variables | Page: {int(start / 10)} | State: {state}"
+        msg = f"<b>[ MONARCH // CLOUD ]</b>\n<b>CONFIG VARIABLES</b>\n├ <b>Page</b>  {int(start / 10)}\n└ <b>State</b>  {state}"
     elif key == "private":
         if edit_mode:
             buttons.data_button("Stop Invoke File", "botset private stop", "header")
@@ -167,7 +167,7 @@ async def get_buttons(key=None, edit_type=None, edit_mode=False):
         buttons.data_button(
             "Close", "botset close", position="footer", style=ButtonStyle.DANGER
         )
-        txt = "\n┠ ".join(
+        txt = "\n├ ".join(
             [
                 f"<code>{fn}</code> → <b>{'Exists' if await aiopath.isfile(fn) else 'Not Exists'}</b>"
                 for fn in [
@@ -183,14 +183,11 @@ async def get_buttons(key=None, edit_type=None, edit_mode=False):
                 ]
             ]
         )
-        msg = f"""⌬ <b>Private File Settings</b>
-┠ <b>Dashboard :</b> 
-┃
-┠ {txt}
-┃
-┠ <b>Delete File</b> → Send the file name as text message, Like <code>rclone.conf</code>.
-┃
-┖ <b>Note:</b> Changing .netrc will not take effect for aria2c until restart."""
+        msg = f"""<b>[ MONARCH // CLOUD ]</b>\n<b>PRIVATE FILE SETTINGS</b>
+├ <b>Dashboard :</b> 
+├ {txt}
+├ <b>Delete File</b>  Send the file name as text message, Like <code>rclone.conf</code>.
+└ <b>Note:</b> Changing .netrc will not take effect for aria2c until restart."""
         if edit_mode:
             msg += "\n\n<i>Send the file name to delete the file, file to save the file & for new file create, follow below format.</i> \n\n<b>Format:</b> \nfile_name\n\ncontents of file</i>\n\n<b>Time Left :</b> <code>60 sec</code>"
     elif key == "aria":
@@ -208,7 +205,7 @@ async def get_buttons(key=None, edit_type=None, edit_mode=False):
             buttons.data_button(
                 f"{int(x / 10)}", f"botset start aria {x}", position="footer"
             )
-        msg = f"Aria2c Options | Page: {int(start / 10)} | State: {state}"
+        msg = f"<b>[ MONARCH // CLOUD ]</b>\n<b>ARIA2C OPTIONS</b>\n├ <b>Page</b>  {int(start / 10)}\n└ <b>State</b>  {state}"
     elif key == "qbit":
         for k in list(qbit_options.keys())[start : 10 + start]:
             buttons.data_button(k, f"botset qbitvar {k}")
@@ -223,7 +220,7 @@ async def get_buttons(key=None, edit_type=None, edit_mode=False):
             buttons.data_button(
                 f"{int(x / 10)}", f"botset start qbit {x}", position="footer"
             )
-        msg = f"Qbittorrent Options | Page: {int(start / 10)} | State: {state}"
+        msg = f"<b>[ MONARCH // CLOUD ]</b>\n<b>QBITTORRENT OPTIONS</b>\n├ <b>Page</b>  {int(start / 10)}\n└ <b>State</b>  {state}"
     elif key == "nzb":
         for k in list(nzb_options.keys())[start : 10 + start]:
             buttons.data_button(k, f"botset nzbvar {k}")
@@ -239,7 +236,7 @@ async def get_buttons(key=None, edit_type=None, edit_mode=False):
             buttons.data_button(
                 f"{int(x / 10)}", f"botset start nzb {x}", position="footer"
             )
-        msg = f"Sabnzbd Options | Page: {int(start / 10)} | State: {state}"
+        msg = f"<b>[ MONARCH // CLOUD ]</b>\n<b>SABNZBD OPTIONS</b>\n├ <b>Page</b>  {int(start / 10)}\n└ <b>State</b>  {state}"
     elif key == "nzbserver":
         if len(Config.USENET_SERVERS) > 0:
             for index, k in enumerate(Config.USENET_SERVERS[start : 10 + start]):
@@ -252,7 +249,7 @@ async def get_buttons(key=None, edit_type=None, edit_mode=False):
                 buttons.data_button(
                     f"{int(x / 10)}", f"botset start nzbser {x}", position="footer"
                 )
-        msg = f"Usenet Servers | Page: {int(start / 10)} | State: {state}"
+        msg = f"<b>[ MONARCH // CLOUD ]</b>\n<b>USENET SERVERS</b>\n├ <b>Page</b>  {int(start / 10)}\n└ <b>State</b>  {state}"
     elif key.startswith("nzbser"):
         index = int(key.replace("nzbser", ""))
         LOGGER.info(f"Data: {key}, {index}")
@@ -272,8 +269,10 @@ async def get_buttons(key=None, edit_type=None, edit_mode=False):
                 buttons.data_button(
                     f"{int(x / 10)}", f"botset start {key} {x}", position="footer"
                 )
-        msg = f"Server Keys | Page: {int(start / 10)} | State: {state}"
+        msg = f"<b>[ MONARCH // CLOUD ]</b>\n<b>SERVER KEYS</b>\n├ <b>Page</b>  {int(start / 10)}\n└ <b>State</b>  {state}"
 
+    if edit_type is not None:
+        msg = "<b>[ MONARCH // CLOUD ]</b>\n<b>EDIT SETTING</b>\n" + msg
     return msg, buttons.build_menu(1 if key is None else 2)
 
 
@@ -649,7 +648,7 @@ async def event_handler(client, query, pfunc, rfunc, document=False):
             if time() - update_time > 6 and handler_dict[chat_id]:
                 update_time = time()
                 msg = await client.get_messages(chat_id, query.message.id)
-                text = msg.text.split("\n")
+                text = getattr(msg.text, "html", msg.text).split("\n")
                 text[-1] = (
                     f"<b>Time Left :</b> <code>{round(60 - (time() - start_time), 2)} sec</code>"
                 )

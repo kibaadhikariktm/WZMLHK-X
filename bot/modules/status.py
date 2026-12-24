@@ -36,7 +36,7 @@ async def task_status(_, message):
     async with task_dict_lock:
         count = len(task_dict)
     if count == 0:
-        msg = status_header() + "〶 <b><i>No Active Bot Tasks!</i></b>\n\n" + status_monitor()
+        msg = status_header() + "<b><i>No Active Bot Tasks!</i></b>\n\n" + status_monitor()
         msg += await stats_footer()
         reply_message = await send_message(message, msg)
         await auto_delete_message(message, reply_message)
@@ -187,19 +187,18 @@ async def status_pages(_, query):
                 case _:
                     tasks["Download"] += 1
 
-        msg = f"""㊂ <b>Tasks Overview</b> :
-        
-┎ <b>Download:</b> {tasks["Download"]} | <b>Upload:</b> {tasks["Upload"]}
-┠ <b>Seed:</b> {tasks["Seed"]} | <b>Archive:</b> {tasks["Archive"]}
-┠ <b>Extract:</b> {tasks["Extract"]} | <b>Split:</b> {tasks["Split"]}
-┠ <b>QueueDL:</b> {tasks["QueueDl"]} | <b>QueueUP:</b> {tasks["QueueUp"]}
-┠ <b>Clone:</b> {tasks["Clone"]} | <b>CheckUp:</b> {tasks["CheckUp"]}
-┠ <b>Paused:</b> {tasks["Pause"]} | <b>SamVideo:</b> {tasks["SamVid"]}
-┞ <b>Convert:</b> {tasks["ConvertMedia"]} | <b>FFmpeg:</b> {tasks["FFmpeg"]}
-│
-┟ <b>Total Download Speed:</b> {get_readable_file_size(dl_speed)}/s
-┠ <b>Total Upload Speed:</b> {get_readable_file_size(up_speed)}/s
-┖ <b>Total Seeding Speed:</b> {get_readable_file_size(seed_speed)}/s
+        msg = f"""<b>[ MONARCH // CLOUD ]</b>\n<b>TASKS OVERVIEW</b>
+├ <b>Download:</b> {tasks["Download"]} | <b>Upload:</b> {tasks["Upload"]}
+├ <b>Seed:</b> {tasks["Seed"]} | <b>Archive:</b> {tasks["Archive"]}
+├ <b>Extract:</b> {tasks["Extract"]} | <b>Split:</b> {tasks["Split"]}
+├ <b>QueueDL:</b> {tasks["QueueDl"]} | <b>QueueUP:</b> {tasks["QueueUp"]}
+├ <b>Clone:</b> {tasks["Clone"]} | <b>CheckUp:</b> {tasks["CheckUp"]}
+├ <b>Paused:</b> {tasks["Pause"]} | <b>SamVideo:</b> {tasks["SamVid"]}
+└ <b>Convert:</b> {tasks["ConvertMedia"]} | <b>FFmpeg:</b> {tasks["FFmpeg"]}
+
+├ <b>Total Download Speed:</b> {get_readable_file_size(dl_speed)}/s
+├ <b>Total Upload Speed:</b> {get_readable_file_size(up_speed)}/s
+└ <b>Total Seeding Speed:</b> {get_readable_file_size(seed_speed)}/s
 """
         button = ButtonMaker()
         button.data_button("Back", f"status {data[1]} ref")

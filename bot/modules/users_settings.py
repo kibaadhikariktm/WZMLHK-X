@@ -92,22 +92,22 @@ user_settings_text = {
     "THUMBNAIL": (
         "Photo or Doc",
         "Custom Thumbnail is used as the thumbnail for the files you upload to telegram in media or document mode.",
-        "<i>Send a photo to save it as custom thumbnail.</i> \n┖ <b>Time Left :</b> <code>60 sec</code>",
+        "<i>Send a photo to save it as custom thumbnail.</i> \n└ <b>Time Left :</b> <code>60 sec</code>",
     ),
     "RCLONE_CONFIG": (
         "",
         "",
-        "<i>Send your <code>rclone.conf</code> file to use as your Upload Dest to RClone.</i> \n┖ <b>Time Left :</b> <code>60 sec</code>",
+        "<i>Send your <code>rclone.conf</code> file to use as your Upload Dest to RClone.</i> \n└ <b>Time Left :</b> <code>60 sec</code>",
     ),
     "TOKEN_PICKLE": (
         "",
         "",
-        "<i>Send your <code>token.pickle</code> to use as your Upload Dest to GDrive</i> \n┖ <b>Time Left :</b> <code>60 sec</code>",
+        "<i>Send your <code>token.pickle</code> to use as your Upload Dest to GDrive</i> \n└ <b>Time Left :</b> <code>60 sec</code>",
     ),
     "LEECH_SPLIT_SIZE": (
         "",
         "",
-        f"Send Leech split size in bytes or use gb or mb. Example: 40000000 or 2.5gb or 1000mb. PREMIUM_USER: {TgClient.IS_PREMIUM_USER}.</i> \n┖ <b>Time Left :</b> <code>60 sec</code>",
+        f"Send Leech split size in bytes or use gb or mb. Example: 40000000 or 2.5gb or 1000mb. PREMIUM_USER: {TgClient.IS_PREMIUM_USER}.</i> \n└ <b>Time Left :</b> <code>60 sec</code>",
     ),
     "LEECH_DUMP_CHAT": (
         "",
@@ -117,32 +117,32 @@ user_settings_text = {
 * u:id/@username(u: means leech by user) This incase OWNER added USER_STRING_SESSION.
 * h:id/@username(hybrid leech) h: to upload files by bot and user based on file size.
 * id/@username|topic_id(leech in specific chat and topic) add | without space and write topic id after chat id or username.
-┖ <b>Time Left :</b> <code>60 sec</code>""",
+└ <b>Time Left :</b> <code>60 sec</code>""",
     ),
     "LEECH_PREFIX": (
         "",
         "",
-        "Send Leech Filename Prefix. You can add HTML tags. Example: <code>@mychannel</code>.</i> \n┖ <b>Time Left :</b> <code>60 sec</code>",
+        "Send Leech Filename Prefix. You can add HTML tags. Example: <code>@mychannel</code>.</i> \n└ <b>Time Left :</b> <code>60 sec</code>",
     ),
     "LEECH_SUFFIX": (
         "",
         "",
-        "Send Leech Filename Suffix. You can add HTML tags. Example: <code>@mychannel</code>.</i> \n┖ <b>Time Left :</b> <code>60 sec</code>",
+        "Send Leech Filename Suffix. You can add HTML tags. Example: <code>@mychannel</code>.</i> \n└ <b>Time Left :</b> <code>60 sec</code>",
     ),
     "LEECH_CAPTION": (
         "",
         "",
-        "Send Leech Caption. You can add HTML tags. Example: <code>@mychannel</code>.</i> \n┖ <b>Time Left :</b> <code>60 sec</code>",
+        "Send Leech Caption. You can add HTML tags. Example: <code>@mychannel</code>.</i> \n└ <b>Time Left :</b> <code>60 sec</code>",
     ),
     "THUMBNAIL_LAYOUT": (
         "",
         "",
-        "Send thumbnail layout (widthxheight, 2x2, 3x3, 2x4, 4x4, ...). Example: 3x3.</i> \n┖ <b>Time Left :</b> <code>60 sec</code>",
+        "Send thumbnail layout (widthxheight, 2x2, 3x3, 2x4, 4x4, ...). Example: 3x3.</i> \n└ <b>Time Left :</b> <code>60 sec</code>",
     ),
     "RCLONE_PATH": (
         "",
         "",
-        "Send Rclone Path. If you want to use your rclone config edit using owner/user config from usetting or add mrcc: before rclone path. Example mrcc:remote:folder. </i> \n┖ <b>Time Left :</b> <code>60 sec</code>",
+        "Send Rclone Path. If you want to use your rclone config edit using owner/user config from usetting or add mrcc: before rclone path. Example mrcc:remote:folder. </i> \n└ <b>Time Left :</b> <code>60 sec</code>",
     ),
     "RCLONE_FLAGS": (
         "",
@@ -152,27 +152,27 @@ user_settings_text = {
     "GDRIVE_ID": (
         "",
         "",
-        "Send Gdrive ID. If you want to use your token.pickle edit using owner/user token from usetting or add mtp: before the id. Example: mtp:F435RGGRDXXXXXX . </i> \n┖ <b>Time Left :</b> <code>60 sec</code>",
+        "Send Gdrive ID. If you want to use your token.pickle edit using owner/user token from usetting or add mtp: before the id. Example: mtp:F435RGGRDXXXXXX . </i> \n└ <b>Time Left :</b> <code>60 sec</code>",
     ),
     "INDEX_URL": (
         "",
         "",
-        "Send Index URL for your gdrive option. </i> \n┖ <b>Time Left :</b> <code>60 sec</code>",
+        "Send Index URL for your gdrive option. </i> \n└ <b>Time Left :</b> <code>60 sec</code>",
     ),
     "UPLOAD_PATHS": (
         "",
         "",
-        "Send Dict of keys that have path values. Example: {'path 1': 'remote:rclonefolder', 'path 2': 'gdrive1 id', 'path 3': 'tg chat id', 'path 4': 'mrcc:remote:', 'path 5': b:@username} . </i> \n┖ <b>Time Left :</b> <code>60 sec</code>",
+        "Send Dict of keys that have path values. Example: {'path 1': 'remote:rclonefolder', 'path 2': 'gdrive1 id', 'path 3': 'tg chat id', 'path 4': 'mrcc:remote:', 'path 5': b:@username} . </i> \n└ <b>Time Left :</b> <code>60 sec</code>",
     ),
     "EXCLUDED_EXTENSIONS": (
         "",
         "",
-        "Send additional excluded extensions separated by spaces or commas.\n\nExamples:\npdf nfo txt\n.pdf, .nfo, .txt\n\nNote: Global exclusions are mandatory and cannot be overridden.</i>\n┖ <b>Time Left :</b> <code>60 sec</code>",
+        "Send additional excluded extensions separated by spaces or commas.\n\nExamples:\npdf nfo txt\n.pdf, .nfo, .txt\n\nNote: Global exclusions are mandatory and cannot be overridden.</i>\n└ <b>Time Left :</b> <code>60 sec</code>",
     ),
     "BLACKLISTED_KEYWORDS": (
         "",
         "",
-        "Send blacklisted keywords separated by space (e.g. hdcam camrip hdtc). </i> \n┖ <b>Time Left :</b> <code>60 sec</code>",
+        "Send blacklisted keywords separated by space (e.g. hdcam camrip hdtc). </i> \n└ <b>Time Left :</b> <code>60 sec</code>",
     ),
     "FILE_BLACKLIST_KEYWORDS": ("", "", "Send literal filename keywords separated by spaces or commas. Matching files are skipped, not the whole task."),
     "FILE_BLACKLIST_REGEX": ("", "", "Send one case-insensitive filename regex per line. Global rules still apply."),
@@ -181,7 +181,7 @@ user_settings_text = {
         "",
         """<i>Send your Name Swap. You can add pattern instead of normal text according to the format.</i>
 <b>Full Documentation Guide</b> <a href="https://t.me/WZML_X/77">Click Here</a>
-┖ <b>Time Left :</b> <code>60 sec</code>
+└ <b>Time Left :</b> <code>60 sec</code>
 """,
     ),
     "YT_DLP_OPTIONS": (
@@ -191,7 +191,7 @@ user_settings_text = {
 Example: {"format": "bv*+mergeall[vcodec=none]", "nocheckcertificate": True, "playliststart": 10, "fragment_retries": float("inf"), "matchtitle": "S13", "writesubtitles": True, "live_from_start": True, "postprocessor_args": {"ffmpeg": ["-threads", "4"]}, "wait_for_video": (5, 100), "download_ranges": [{"start_time": 0, "end_time": 10}]}
 Check all yt-dlp api options from this <a href='https://github.com/yt-dlp/yt-dlp/blob/master/yt_dlp/YoutubeDL.py#L184'>FILE</a> or use this <a href='https://t.me/mltb_official_channel/177'>script</a> to convert cli arguments to api options.
 
-<i>Send dict of YT-DLP Options according to format.</i> \n┖ <b>Time Left :</b> <code>60 sec</code>""",
+<i>Send dict of YT-DLP Options according to format.</i> \n└ <b>Time Left :</b> <code>60 sec</code>""",
     ),
     "FFMPEG_CMDS": (
         "",
@@ -207,7 +207,7 @@ Here I will explain how to use mltb.* which is reference to files you want to wo
 3. Third cmd: the input in mltb.m4a so this cmd will work only on m4a audios and the output is mltb.mp3 so the output extension is mp3.
 4. Fourth cmd: the input is mltb.audio so this cmd will work on all audios and the output is mltb.mp3 so the output extension is mp3.
 
-<i>Send dict of FFMPEG_CMDS Options according to format.</i> \n┖ <b>Time Left :</b> <code>60 sec</code>
+<i>Send dict of FFMPEG_CMDS Options according to format.</i> \n└ <b>Time Left :</b> <code>60 sec</code>
 """,
     ),
     "METADATA_CMDS": (
@@ -215,7 +215,7 @@ Here I will explain how to use mltb.* which is reference to files you want to wo
         "",
         """<i>Send your Meta data. You can according to the format title="Join @WZML_X".</i>
 <b>Full Documentation Guide</b> <a href="https://t.me/WZML_X/">Click Here</a>
-┖ <b>Time Left :</b> <code>60 sec</code>
+└ <b>Time Left :</b> <code>60 sec</code>
 """,
     ),
     "METADATA": (
@@ -287,62 +287,62 @@ Here I will explain how to use mltb.* which is reference to files you want to wo
     "USER_COOKIE_FILE": (
         "File",
         "User's YT-DLP Cookie File to authenticate access to websites and youtube.",
-        "<i>Send your cookie file (e.g., cookies.txt or abc.txt).</i> \n┖ <b>Time Left :</b> <code>60 sec</code>",
+        "<i>Send your cookie file (e.g., cookies.txt or abc.txt).</i> \n└ <b>Time Left :</b> <code>60 sec</code>",
     ),
     "GOFILE_TOKEN": (
         "String",
         "Gofile API Token",
-        "<i>Send your Gofile API Token.</i> \n┖ <b>Time Left :</b> <code>60 sec</code>",
+        "<i>Send your Gofile API Token.</i> \n└ <b>Time Left :</b> <code>60 sec</code>",
     ),
     "GOFILE_FOLDER_ID": (
         "String",
         "Gofile Folder ID",
-        "<i>Send your Gofile Folder ID. If empty, uploads to Root.</i> \n┖ <b>Time Left :</b> <code>60 sec</code>",
+        "<i>Send your Gofile Folder ID. If empty, uploads to Root.</i> \n└ <b>Time Left :</b> <code>60 sec</code>",
     ),
     "BUZZHEAVIER_TOKEN": (
         "String",
         "BuzzHeavier API Token",
-        "<i>Send your BuzzHeavier API Token (Account ID).</i> \n┖ <b>Time Left :</b> <code>60 sec</code>",
+        "<i>Send your BuzzHeavier API Token (Account ID).</i> \n└ <b>Time Left :</b> <code>60 sec</code>",
     ),
     "BUZZHEAVIER_FOLDER_ID": (
         "String",
         "BuzzHeavier Folder ID",
-        "<i>Send your BuzzHeavier Folder ID.</i> \n┖ <b>Time Left :</b> <code>60 sec</code>",
+        "<i>Send your BuzzHeavier Folder ID.</i> \n└ <b>Time Left :</b> <code>60 sec</code>",
     ),
     "PIXELDRAIN_KEY": (
         "String",
         "PixelDrain API Key",
-        "<i>Send your PixelDrain API Key.</i> \n┖ <b>Time Left :</b> <code>60 sec</code>",
+        "<i>Send your PixelDrain API Key.</i> \n└ <b>Time Left :</b> <code>60 sec</code>",
     ),
     "DEVUPLOADS_KEY": (
         "String",
         "DevUploads API Key",
-        "<i>Send your DevUploads API Key.</i> \n┖ <b>Time Left :</b> <code>60 sec</code>",
+        "<i>Send your DevUploads API Key.</i> \n└ <b>Time Left :</b> <code>60 sec</code>",
     ),
     "DEVUPLOADS_FOLDER": (
         "String",
         "DevUploads Folder ID",
-        "<i>Send your DevUploads Folder ID. Leave empty to upload to root.</i> \n┖ <b>Time Left :</b> <code>60 sec</code>",
+        "<i>Send your DevUploads Folder ID. Leave empty to upload to root.</i> \n└ <b>Time Left :</b> <code>60 sec</code>",
     ),
     "VIKINGFILE_HASH": (
         "String",
         "VikingFile Hash",
-        "<i>Send your VikingFile User Hash.</i> \n┖ <b>Time Left :</b> <code>60 sec</code>",
+        "<i>Send your VikingFile User Hash.</i> \n└ <b>Time Left :</b> <code>60 sec</code>",
     ),
     "VIKINGFILE_FOLDER": (
         "String",
         "VikingFile Folder Name",
-        "<i>Send your VikingFile folder name/path. Leave empty to upload to root.</i> \n┖ <b>Time Left :</b> <code>60 sec</code>",
+        "<i>Send your VikingFile folder name/path. Leave empty to upload to root.</i> \n└ <b>Time Left :</b> <code>60 sec</code>",
     ),
     "SEEDR_EMAIL": (
         "String",
         "Your Seedr.cc account email for personal magnet downloads.",
-        "<i>Send your Seedr.cc email address.</i> \n┖ <b>Time Left :</b> <code>60 sec</code>",
+        "<i>Send your Seedr.cc email address.</i> \n└ <b>Time Left :</b> <code>60 sec</code>",
     ),
     "SEEDR_PASSWORD": (
         "String",
         "Your Seedr.cc account password for personal magnet downloads.",
-        "<i>Send your Seedr.cc account password.</i> \n┖ <b>Time Left :</b> <code>60 sec</code>",
+        "<i>Send your Seedr.cc account password.</i> \n└ <b>Time Left :</b> <code>60 sec</code>",
     ),
     "USER_AUTO_LEECH": (
         "Boolean",
@@ -352,12 +352,12 @@ Here I will explain how to use mltb.* which is reference to files you want to wo
     "AUTO_LEECH_MAX_LINKS": (
         "Number",
         "Maximum direct media links to auto-leech per message for your requests.",
-        "<i>Send the maximum number of direct media links to auto-leech per message (e.g. 5, 10, 20).</i> \n┖ <b>Time Left :</b> <code>60 sec</code>",
+        "<i>Send the maximum number of direct media links to auto-leech per message (e.g. 5, 10, 20).</i> \n└ <b>Time Left :</b> <code>60 sec</code>",
     ),
     "AUTO_LEECH_EXT": (
         "Space or comma-separated extensions/domains",
         "Custom extensions or domain keywords to auto-leech for your requests.",
-        "<i>Send custom extensions or domain keywords to auto-leech (e.g. zip, rar, 7z or video-downloads.googleusercontent.com).</i> \n┖ <b>Time Left :</b> <code>60 sec</code>",
+        "<i>Send custom extensions or domain keywords to auto-leech (e.g. zip, rar, 7z or video-downloads.googleusercontent.com).</i> \n└ <b>Time Left :</b> <code>60 sec</code>",
     ),
 }
 
@@ -408,13 +408,12 @@ async def get_user_settings(from_user, stype="main"):
             style=ButtonStyle.DANGER,
         )
 
-        text = f"""⌬ <b>User Settings :</b>
-│
-┟ <b>Name</b> → {user_name}
-┠ <b>UserID</b> → #ID{user_id}
-┠ <b>Username</b> → @{from_user.username}
-┠ <b>Telegram DC</b> → {from_user.dc_id}
-┖ <b>Telegram Lang</b> → {Language.get(lc).display_name() if (lc := from_user.language_code) else "N/A"}"""
+        text = f"""<b>[ MONARCH // CLOUD ]</b>\n<b>USER SETTINGS</b>
+├ <b>Name</b>  {user_name}
+├ <b>UserID</b>  #ID{user_id}
+├ <b>Username</b>  @{from_user.username}
+├ <b>Telegram DC</b>  {from_user.dc_id}
+└ <b>Telegram Lang</b>  {Language.get(lc).display_name() if (lc := from_user.language_code) else "N/A"}"""
 
         btns = buttons.build_menu(2)
 
@@ -450,12 +449,11 @@ async def get_user_settings(from_user, stype="main"):
         )
         btns = buttons.build_menu(1)
 
-        text = f"""⌬ <b>General Settings :</b>
-┟ <b>Name</b> → {user_name}
-┃
-┠ <b>Default Upload Package</b> → <b>{du}</b>
-┠ <b>Default Usage Mode</b> → <b>{tr}'s</b> token/config
-┖ <b>yt Cookies Mode</b> → <b>{cookie_mode}</b>
+        text = f"""<b>[ MONARCH // CLOUD ]</b>\n<b>GENERAL SETTINGS</b>
+├ <b>Name</b>  {user_name}
+├ <b>Default Upload Package</b>  <b>{du}</b>
+├ <b>Default Usage Mode</b>  <b>{tr}'s</b> token/config
+└ <b>yt Cookies Mode</b>  <b>{cookie_mode}</b>
 """
 
     elif stype == "leech":
@@ -665,27 +663,26 @@ async def get_user_settings(from_user, stype="main"):
         )
         btns = buttons.build_menu(2)
 
-        text = f"""⌬ <b>Leech Settings :</b>
-┟ <b>Name</b> → {user_name}
-┃
-┠ Leech Type → <b>{ltype}</b>
-┠ Custom Thumbnail → <b>{thumbmsg}</b>
-┠ Leech Split Size → <b>{get_readable_file_size(split_size)}</b>
-┠ Equal Splits → <b>{equal_splits}</b>
-┠ Media Split → <b>{media_split}</b>
-┠ Media Group → <b>{media_group}</b>
-┠ Leech Prefix → <code>{escape(lprefix)}</code>
-┠ Leech Suffix → <code>{escape(lsuffix)}</code>
-┠ Leech Caption → <code>{escape(lcap)}</code>
-┠ Leech Destination → <code>{leech_dest}</code>
-┠ Leech by <b>{leech_method}</b> session
-┠ Mixed Leech → <b>{hybrid_leech}</b>
-┠ Thumbnail Layout → <b>{thumb_layout}</b>
-┠ Smart Autorename → <b>{smart_autorename}</b>
-┠ Auto Thumbnail → <b>{auto_thumbnail}</b>
-┠ User Auto-Leech → <b>{user_auto_leech}</b>
-┠ Auto-Leech Max Links → <b>{auto_leech_max_links}</b>
-┖ Auto-Leech Custom Ext → <code>{escape(auto_leech_ext)}</code>
+        text = f"""<b>[ MONARCH // CLOUD ]</b>\n<b>LEECH SETTINGS</b>
+├ <b>Name</b>  {user_name}
+├ Leech Type → <b>{ltype}</b>
+├ Custom Thumbnail → <b>{thumbmsg}</b>
+├ Leech Split Size → <b>{get_readable_file_size(split_size)}</b>
+├ Equal Splits → <b>{equal_splits}</b>
+├ Media Split → <b>{media_split}</b>
+├ Media Group → <b>{media_group}</b>
+├ Leech Prefix → <code>{escape(lprefix)}</code>
+├ Leech Suffix → <code>{escape(lsuffix)}</code>
+├ Leech Caption → <code>{escape(lcap)}</code>
+├ Leech Destination → <code>{leech_dest}</code>
+├ Leech by <b>{leech_method}</b> session
+├ Mixed Leech → <b>{hybrid_leech}</b>
+├ Thumbnail Layout → <b>{thumb_layout}</b>
+├ Smart Autorename → <b>{smart_autorename}</b>
+├ Auto Thumbnail → <b>{auto_thumbnail}</b>
+├ User Auto-Leech → <b>{user_auto_leech}</b>
+├ Auto-Leech Max Links → <b>{auto_leech_max_links}</b>
+└ Auto-Leech Custom Ext → <code>{escape(auto_leech_ext)}</code>
 """
 
     elif stype == "uphoster":
@@ -706,10 +703,9 @@ async def get_user_settings(from_user, stype="main"):
         btns = buttons.build_menu(1)
 
         destinations = [s.capitalize() for s in uphoster_service.split(",")]
-        text = f"""⌬ <b>Uphoster Settings :</b>
-┟ <b>Name</b> → {user_name}
-┃
-┖ <b>Current Destination</b> → {", ".join(destinations)}"""
+        text = f"""<b>[ MONARCH // CLOUD ]</b>\n<b>UPHOSTER SETTINGS</b>
+├ <b>Name</b>  {user_name}
+└ <b>Current Destination</b>  {", ".join(destinations)}"""
 
     elif stype == "pixeldrain":
         buttons.data_button("PixelDrain Key", f"userset {user_id} menu PIXELDRAIN_KEY")
@@ -726,10 +722,9 @@ async def get_user_settings(from_user, stype="main"):
         else:
             pdtoken = "None"
 
-        text = f"""⌬ <b>PixelDrain Settings :</b>
-┟ <b>Name</b> → {user_name}
-┃
-┖ <b>PixelDrain Key</b> → <code>{pdtoken}</code>"""
+        text = f"""<b>[ MONARCH // CLOUD ]</b>\n<b>PIXELDRAIN SETTINGS</b>
+├ <b>Name</b>  {user_name}
+└ <b>PixelDrain Key</b>  <code>{pdtoken}</code>"""
 
     elif stype == "buzzheavier":
         buttons.data_button(
@@ -756,11 +751,10 @@ async def get_user_settings(from_user, stype="main"):
         else:
             bzfolder = "None"
 
-        text = f"""⌬ <b>BuzzHeavier Settings :</b>
-┟ <b>Name</b> → {user_name}
-┃
-┠ <b>BuzzHeavier Token</b> → <code>{bztoken}</code>
-┖ <b>BuzzHeavier Folder ID</b> → <code>{bzfolder}</code>"""
+        text = f"""<b>[ MONARCH // CLOUD ]</b>\n<b>BUZZHEAVIER SETTINGS</b>
+├ <b>Name</b>  {user_name}
+├ <b>BuzzHeavier Token</b>  <code>{bztoken}</code>
+└ <b>BuzzHeavier Folder ID</b>  <code>{bzfolder}</code>"""
 
     elif stype == "devuploads":
         buttons.data_button(
@@ -781,11 +775,10 @@ async def get_user_settings(from_user, stype="main"):
             or Config.DEVUPLOADS_FOLDER
             or "None (Root)"
         )
-        text = f"""⌬ <b>DevUploads Settings :</b>
-┟ <b>Name</b> → {user_name}
-┃
-┠ <b>DevUploads Key</b> → <code>{dukey}</code>
-┖ <b>DevUploads Folder ID</b> → <code>{dufolder}</code>"""
+        text = f"""<b>[ MONARCH // CLOUD ]</b>\n<b>DEVUPLOADS SETTINGS</b>
+├ <b>Name</b>  {user_name}
+├ <b>DevUploads Key</b>  <code>{dukey}</code>
+└ <b>DevUploads Folder ID</b>  <code>{dufolder}</code>"""
 
     elif stype == "vikingfile":
         buttons.data_button(
@@ -806,11 +799,10 @@ async def get_user_settings(from_user, stype="main"):
             or Config.VIKINGFILE_FOLDER
             or "None (Root)"
         )
-        text = f"""⌬ <b>VikingFile Settings :</b>
-┟ <b>Name</b> → {user_name}
-┃
-┠ <b>VikingFile Hash</b> → <code>{vfkey}</code>
-┖ <b>VikingFile Folder</b> → <code>{vffolder}</code>"""
+        text = f"""<b>[ MONARCH // CLOUD ]</b>\n<b>VIKINGFILE SETTINGS</b>
+├ <b>Name</b>  {user_name}
+├ <b>VikingFile Hash</b>  <code>{vfkey}</code>
+└ <b>VikingFile Folder</b>  <code>{vffolder}</code>"""
 
     elif stype == "gofile":
         buttons.data_button("Gofile Token", f"userset {user_id} menu GOFILE_TOKEN")
@@ -837,11 +829,10 @@ async def get_user_settings(from_user, stype="main"):
         else:
             gffolder = "None (Uploads to Root)"
 
-        text = f"""⌬ <b>Gofile Settings :</b>
-┟ <b>Name</b> → {user_name}
-┃
-┠ <b>Gofile Token</b> → <code>{gftoken}</code>
-┖ <b>Gofile Folder ID</b> → <code>{gffolder}</code>"""
+        text = f"""<b>[ MONARCH // CLOUD ]</b>\n<b>GOFILE SETTINGS</b>
+├ <b>Name</b>  {user_name}
+├ <b>Gofile Token</b>  <code>{gftoken}</code>
+└ <b>Gofile Folder ID</b>  <code>{gffolder}</code>"""
 
     elif stype == "rclone":
         buttons.data_button("Rclone Config", f"userset {user_id} menu RCLONE_CONFIG")
@@ -871,12 +862,11 @@ async def get_user_settings(from_user, stype="main"):
         else:
             rcflags = "None"
 
-        text = f"""⌬ <b>RClone Settings :</b>
-┟ <b>Name</b> → {user_name}
-┃
-┠ <b>Rclone Config</b> → <b>{rccmsg}</b>
-┠ <b>Rclone Flags</b> → <code>{rcflags}</code>
-┖ <b>Rclone Path</b> → <code>{rccpath}</code>"""
+        text = f"""<b>[ MONARCH // CLOUD ]</b>\n<b>RCLONE SETTINGS</b>
+├ <b>Name</b>  {user_name}
+├ <b>Rclone Config</b>  <b>{rccmsg}</b>
+├ <b>Rclone Flags</b>  <code>{rcflags}</code>
+└ <b>Rclone Path</b>  <code>{rccpath}</code>"""
 
     elif stype == "gdrive":
         buttons.data_button("token.pickle", f"userset {user_id} menu TOKEN_PICKLE")
@@ -913,13 +903,12 @@ async def get_user_settings(from_user, stype="main"):
         index = user_dict["INDEX_URL"] if user_dict.get("INDEX_URL", False) else "None"
         btns = buttons.build_menu(2)
 
-        text = f"""⌬ <b>GDrive Tools Settings :</b>
-┟ <b>Name</b> → {user_name}
-┃
-┠ <b>Gdrive Token</b> → <b>{tokenmsg}</b>
-┠ <b>Gdrive ID</b> → <code>{gdrive_id}</code>
-┠ <b>Index URL</b> → <code>{index}</code>
-┖ <b>Stop Duplicate</b> → <b>{sd_msg}</b>"""
+        text = f"""<b>[ MONARCH // CLOUD ]</b>\n<b>GDRIVE TOOLS SETTINGS</b>
+├ <b>Name</b>  {user_name}
+├ <b>Gdrive Token</b>  <b>{tokenmsg}</b>
+├ <b>Gdrive ID</b>  <code>{gdrive_id}</code>
+├ <b>Index URL</b>  <code>{index}</code>
+└ <b>Stop Duplicate</b>  <b>{sd_msg}</b>"""
     elif stype == "mirror":
         buttons.data_button("RClone Tools", f"userset {user_id} rclone")
         rccmsg = "Exists" if await aiopath.exists(rclone_conf) else "Not Exists"
@@ -957,15 +946,14 @@ async def get_user_settings(from_user, stype="main"):
         )
         btns = buttons.build_menu(1)
 
-        text = f"""⌬ <b>Mirror Settings :</b>
-┟ <b>Name</b> → {user_name}
-┃
-┠ <b>Rclone Config</b> → <b>{rccmsg}</b>
-┠ <b>Rclone Path</b> → <code>{rccpath}</code>
-┠ <b>Gdrive Token</b> → <b>{tokenmsg}</b>
-┠ <b>Gdrive ID</b> → <code>{gdrive_id}</code>
-┠ <b>Index Link</b> → <code>{index}</code>
-┖ <b>Stop Duplicate</b> → <b>{sd_msg}</b>
+        text = f"""<b>[ MONARCH // CLOUD ]</b>\n<b>MIRROR SETTINGS</b>
+├ <b>Name</b>  {user_name}
+├ <b>Rclone Config</b>  <b>{rccmsg}</b>
+├ <b>Rclone Path</b>  <code>{rccpath}</code>
+├ <b>Gdrive Token</b>  <b>{tokenmsg}</b>
+├ <b>Gdrive ID</b>  <code>{gdrive_id}</code>
+├ <b>Index Link</b>  <code>{index}</code>
+└ <b>Stop Duplicate</b>  <b>{sd_msg}</b>
 """
 
     elif stype == "seedr":
@@ -1042,13 +1030,12 @@ async def get_user_settings(from_user, stype="main"):
         )
         delete_disp = "Enabled" if seedr_delete else "Disabled"
 
-        text = f"""⌬ <b>Seedr Tools :</b>
-┟ <b>Name</b> → {user_name}
-┃
-┠ <b>Seedr Email</b> → {email_disp}
-┠ <b>Seedr Password</b> → {pass_disp}
-┠ <b>Storage Space</b> → {space_disp}
-┖ <b>Auto-Delete Cloud Folder</b> → <b>{delete_disp}</b>"""
+        text = f"""<b>[ MONARCH // CLOUD ]</b>\n<b>SEEDR TOOLS</b>
+├ <b>Name</b>  {user_name}
+├ <b>Seedr Email</b>  {email_disp}
+├ <b>Seedr Password</b>  {pass_disp}
+├ <b>Storage Space</b>  {space_disp}
+└ <b>Auto-Delete Cloud Folder</b>  <b>{delete_disp}</b>"""
 
     elif stype == "ffset":
         buttons.data_button(
@@ -1117,15 +1104,13 @@ async def get_user_settings(from_user, stype="main"):
         )
         btns = buttons.build_menu(2)
 
-        text = f"""⌬ <b>FF Settings :</b>
-┟ <b>Name</b> → {user_name}
-┃
-┠ <b>FFmpeg CLI Commands</b> → {ffc}
-┃
-┠ <b>Default Metadata</b> → {display_meta_val}
-┠ <b>Audio Metadata</b> → {display_audio_meta}
-┠ <b>Video Metadata</b> → {display_video_meta}
-┖ <b>Subtitle Metadata</b> → {display_subtitle_meta}"""
+        text = f"""<b>[ MONARCH // CLOUD ]</b>\n<b>FF SETTINGS</b>
+├ <b>Name</b>  {user_name}
+├ <b>FFmpeg CLI Commands</b>  {ffc}
+├ <b>Default Metadata</b>  {display_meta_val}
+├ <b>Audio Metadata</b>  {display_audio_meta}
+├ <b>Video Metadata</b>  {display_video_meta}
+└ <b>Subtitle Metadata</b>  {display_subtitle_meta}"""
 
     elif stype == "advanced":
         buttons.data_button(
@@ -1190,16 +1175,15 @@ async def get_user_settings(from_user, stype="main"):
         )
         btns = buttons.build_menu(1)
 
-        text = f"""⌬ <b>Advanced Settings :</b>
-┟ <b>Name</b> → {user_name}
-┃
-┠ <b>Name Swaps</b> → {ns_msg}
-┠ <b>Global Exclusions</b> → <code>{escape(str(global_ex))}</code>
-┠ <b>Your Exclusions</b> → <code>{escape(str(user_ex))}</code>
-┠ <b>Blacklisted Keywords</b> → <code>{escape(str(bl_kw))}</code>
-┠ <b>Upload Paths</b> → <code>{escape(str(upload_paths))}</code>
-┠ <b>YT-DLP Options</b> → <code>{escape(str(ytopt))}</code>
-┖ <b>YT User Cookie File</b> → <b>{user_cookie_msg}</b>"""
+        text = f"""<b>[ MONARCH // CLOUD ]</b>\n<b>ADVANCED SETTINGS</b>
+├ <b>Name</b>  {user_name}
+├ <b>Name Swaps</b>  {ns_msg}
+├ <b>Global Exclusions</b>  <code>{escape(str(global_ex))}</code>
+├ <b>Your Exclusions</b>  <code>{escape(str(user_ex))}</code>
+├ <b>Blacklisted Keywords</b>  <code>{escape(str(bl_kw))}</code>
+├ <b>Upload Paths</b>  <code>{escape(str(upload_paths))}</code>
+├ <b>YT-DLP Options</b>  <code>{escape(str(ytopt))}</code>
+└ <b>YT User Cookie File</b>  <b>{user_cookie_msg}</b>"""
     elif stype == "yttools":
         buttons.data_button("YT Description", f"userset {user_id} menu YT_DESP")
         yt_desp_val = user_dict.get(
@@ -1243,13 +1227,12 @@ async def get_user_settings(from_user, stype="main"):
         )
         btns = buttons.build_menu(2)
 
-        text = f"""⌬ <b>YouTube Tools Settings:</b>
-┟ <b>Name</b> → {user_name}
-┃
-┠ <b>YT Description</b> → <code>{escape(str(yt_desp_val))}</code>
-┠ <b>YT Tags</b> → <code>{escape(str(yt_tags_val))}</code>
-┠ <b>YT Category ID</b> → <code>{escape(str(yt_cat_id_val))}</code>
-┖ <b>YT Privacy Status</b> → <code>{escape(str(yt_privacy_val))}</code>"""
+        text = f"""<b>[ MONARCH // CLOUD ]</b>\n<b>YOUTUBE TOOLS SETTINGS</b>
+├ <b>Name</b>  {user_name}
+├ <b>YT Description</b>  <code>{escape(str(yt_desp_val))}</code>
+├ <b>YT Tags</b>  <code>{escape(str(yt_tags_val))}</code>
+├ <b>YT Category ID</b>  <code>{escape(str(yt_cat_id_val))}</code>
+└ <b>YT Privacy Status</b>  <code>{escape(str(yt_privacy_val))}</code>"""
 
     return text, btns
 
@@ -1544,32 +1527,24 @@ async def get_menu(option, message, user_id):
             val = "<b>Not Exists</b>"
 
     if option == "METADATA":
-        text = f"""⌬ <b><u>Menu Settings :</u></b>
-│
-┟ <b>Option</b> → {option}
-┃
-┠ <b>Option's Value</b> → {val if val else "<b>Not Exists</b>"}
-┃
-┠ <b>Default Input Type</b> → {user_settings_text[option][0]}
-┠ <b>Description</b> → {user_settings_text[option][1]}
-┃
-┠ <b>Dynamic Variables:</b>
-┠ • <code>{{filename}}</code> - Full filename
-┠ • <code>{{basename}}</code> - Filename without extension  
-┠ • <code>{{extension}}</code> - File extension
-┃
-┠ • <code>{{audiolang}}</code> - Audio language
-┖ • <code>{{sublang}}</code> - Subtitle language
+        text = f"""<b>[ MONARCH // CLOUD ]</b>\n<b>MENU SETTINGS</b>
+├ <b>Option</b>  {option}
+├ <b>Option's Value</b>  {val if val else "<b>Not Exists</b>"}
+├ <b>Default Input Type</b>  {user_settings_text[option][0]}
+├ <b>Description</b>  {user_settings_text[option][1]}
+├ <b>Dynamic Variables:</b>
+├ • <code>{{filename}}</code> - Full filename
+├ • <code>{{basename}}</code> - Filename without extension  
+├ • <code>{{extension}}</code> - File extension
+├ • <code>{{audiolang}}</code> - Audio language
+└ • <code>{{sublang}}</code> - Subtitle language
 """
     else:
-        text = f"""⌬ <b><u>Menu Settings :</u></b>
-│
-┟ <b>Option</b> → {option}
-┃
-┠ <b>Option's Value</b> → {val if val else "<b>Not Exists</b>"}
-┃
-┠ <b>Default Input Type</b> → {user_settings_text[option][0]}
-┖ <b>Description</b> → {user_settings_text[option][1]}
+        text = f"""<b>[ MONARCH // CLOUD ]</b>\n<b>MENU SETTINGS</b>
+├ <b>Option</b>  {option}
+├ <b>Option's Value</b>  {val if val else "<b>Not Exists</b>"}
+├ <b>Default Input Type</b>  {user_settings_text[option][0]}
+└ <b>Description</b>  {user_settings_text[option][1]}
 """
     await edit_message(message, text, buttons.build_menu(2))
 
@@ -1603,9 +1578,9 @@ async def event_handler(client, query, pfunc, rfunc, photo=False, document=False
         elif time() - update_time > 8 and handler_dict[user_id]:
             update_time = time()
             msg = await client.get_messages(query.message.chat.id, query.message.id)
-            text = msg.text.split("\n")
+            text = getattr(msg.text, "html", msg.text).split("\n")
             text[-1] = (
-                f"┖ <b>Time Left :</b> <code>{round(60 - (time() - start_time), 2)} sec</code>"
+                f"└ <b>Time Left :</b> <code>{round(60 - (time() - start_time), 2)} sec</code>"
             )
             await edit_message(msg, "\n".join(text), msg.reply_markup)
     client.remove_handler(*handler)
@@ -1713,7 +1688,7 @@ async def edit_user_settings(client, query):
             "Close", f"userset {user_id} close", "footer", style=ButtonStyle.DANGER
         )
 
-        text = """⌬ <b>Select Uphoster Destinations :</b>"""
+        text = """<b>[ MONARCH // CLOUD ]</b>\n<b>SELECT UPHOSTER DESTINATIONS</b>"""
         await edit_message(message, text, buttons.build_menu(1))
     elif data[2] == "menu":
         await query.answer()
@@ -1741,7 +1716,7 @@ async def edit_user_settings(client, query):
             "Close", f"userset {user_id} close", "footer", style=ButtonStyle.DANGER
         )
         prompt_title = data[3].replace("_", " ").title()
-        new_message_text = f"⌬ <b>Set {prompt_title}</b>\n\n{text}"
+        new_message_text = f"<b>[ MONARCH // CLOUD ]</b>\n<b>Set {prompt_title}</b>\n\n{text}"
         await edit_message(message, new_message_text, buttons.build_menu(1))
         rfunc = partial(get_menu, data[3], message, user_id)
         pfunc = partial(add_file, ftype=data[3], rfunc=rfunc)

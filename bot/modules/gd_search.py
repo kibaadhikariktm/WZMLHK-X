@@ -76,12 +76,12 @@ async def select_type(_, query):
         await query.answer()
         is_recursive = not bool(eval(data[3]))
         buttons = await list_buttons(user_id, is_recursive, eval(data[4]))
-        return await edit_message(message, "Choose list options:", buttons)
+        return await edit_message(message, "<b>[ MONARCH // CLOUD ]</b>\n<b>DRIVE SEARCH</b>\nChoose list options:", buttons)
     elif data[2] == "ut":
         await query.answer()
         user_token = not bool(eval(data[4]))
         buttons = await list_buttons(user_id, eval(data[3]), user_token)
-        return await edit_message(message, "Choose list options:", buttons)
+        return await edit_message(message, "<b>[ MONARCH // CLOUD ]</b>\n<b>DRIVE SEARCH</b>\nChoose list options:", buttons)
     elif data[2] == "cancel":
         await query.answer()
         return await edit_message(message, "<i>List has been canceled!</i>")
@@ -109,7 +109,7 @@ async def select_dest(client, query):
     if dest == "gdrive":
         await query.answer()
         buttons = await list_buttons(user_id)
-        return await edit_message(message, "Choose list options:", buttons)
+        return await edit_message(message, "<b>[ MONARCH // CLOUD ]</b>\n<b>DRIVE SEARCH</b>\nChoose list options:", buttons)
 
     if dest == "rclone":
         await query.answer()
@@ -132,4 +132,4 @@ async def gdrive_search(_, message):
     buttons.data_button("Google Drive", f"list_dest {user_id} gdrive")
     buttons.data_button("Rclone", f"list_dest {user_id} rclone")
     buttons.data_button("Cancel", f"list_dest {user_id} cancel")
-    await send_message(message, "Choose search destination:", buttons.build_menu(2))
+    await send_message(message, "<b>[ MONARCH // CLOUD ]</b>\n<b>SEARCH</b>\nChoose search destination:", buttons.build_menu(2))

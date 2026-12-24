@@ -225,7 +225,7 @@ async def start_cycle(listener, args):
             await jobs.insert_one(job)
     except Exception as exc:
         LOGGER.warning("Auto Cycle admission failed: %s", type(exc).__name__)
-        await send_message(msg, f"<b>Auto Cycle not started:</b> {escape(str(exc)[:350])}")
+        await send_message(msg, f"<b>[ MONARCH // CLOUD ]</b>\n<b>AUTO CYCLE NOT STARTED</b>\n{escape(str(exc)[:350])}")
         return
     # Keep queued IDs accessible in /status without holding torrent bytes.
     async with task_dict_lock:
@@ -370,7 +370,7 @@ class CycleStatus:
             async with task_dict_lock:
                 if task_dict.get(self.mid) is self:
                     task_dict.pop(self.mid, None)
-            await notice(self.job, f"🛑 Auto Cycle cancelled · <code>{self.gid()[:8]}</code>")
+            await notice(self.job, f"<b>[ MONARCH // CLOUD ]</b>\n<b>AUTO CYCLE CANCELLED</b>\n<code>{self.gid()[:8]}</code>")
 
 
 @asynccontextmanager
@@ -772,7 +772,7 @@ async def process(job, jobs, receipts):
             except ValueError as exc:
                 await save(status, status="waiting", error=str(exc)[:500])
                 if job.get("last_warning") != str(exc)[:500]:
-                    await notice(job, f"⚠️ Auto Cycle waiting · {escape(str(exc)[:300])}")
+                    await notice(job, f"<b>[ MONARCH // CLOUD ]</b>\n<b>AUTO CYCLE WAITING</b>\n{escape(str(exc)[:300])}")
                     await save(status, last_warning=str(exc)[:500])
                 await asyncio.sleep(RETRY_SECONDS)
                 return
@@ -788,7 +788,7 @@ async def process(job, jobs, receipts):
                     raise
                 except (PermanentError, ValueError) as exc:
                     await save(status, status="failed", error=str(exc)[:500])
-                    await notice(job, f"❌ <b>Auto Cycle stopped</b> · {escape(str(exc)[:300])}")
+                    await notice(job, f"<b>[ MONARCH // CLOUD ]</b>\n<b>AUTO CYCLE STOPPED</b>\n{escape(str(exc)[:300])}")
                     return
                 except Exception as exc:
                     if status.listener.is_cancelled or asyncio.current_task().cancelling():
@@ -807,7 +807,7 @@ async def process(job, jobs, receipts):
                     job.update(fresh)
                     await save(status, status="waiting", error=str(exc)[:500])
                     status.phase = MirrorStatus.STATUS_PAUSED
-                    await notice(job, f"⚠️ Auto Cycle waiting · <code>{job['_id'][:8]}</code>\n"
+                    await notice(job, f"<b>[ MONARCH // CLOUD ]</b>\n<b>AUTO CYCLE WAITING</b>\n<code>{job['_id'][:8]}</code>\n"
                                       f"{escape(str(exc)[:240])}\nRetrying in {RETRY_SECONDS} seconds.")
                     await asyncio.sleep(RETRY_SECONDS)
                     await save(status, status="running")
@@ -816,7 +816,7 @@ async def process(job, jobs, receipts):
         previous_warning = job.get("last_warning")
         await save(status, status="waiting", retry_dump_at=time() + RETRY_SECONDS, last_warning=str(exc))
         if previous_warning != str(exc):
-            await notice(job, f"⚠️ Auto Cycle paused · <code>{job['_id'][:8]}</code>\n{escape(str(exc))}")
+            await notice(job, f"<b>[ MONARCH // CLOUD ]</b>\n<b>AUTO CYCLE PAUSED</b>\n<code>{job['_id'][:8]}</code>\n{escape(str(exc))}")
     except Cancelled:
         status.listener.is_cancelled = True
     except asyncio.CancelledError:
@@ -836,7 +836,7 @@ async def process(job, jobs, receipts):
             with suppress(OSError):
                 await asyncio.to_thread(rmtree, folder_for(job))
         if status.listener.is_cancelled:
-            await notice(job, f"🛑 Auto Cycle cancelled · <code>{job['_id'][:8]}</code>")
+            await notice(job, f"<b>[ MONARCH // CLOUD ]</b>\n<b>AUTO CYCLE CANCELLED</b>\n<code>{job['_id'][:8]}</code>")
         async with task_dict_lock:
             task_dict.pop(status.mid, None)
             last_task = not task_dict

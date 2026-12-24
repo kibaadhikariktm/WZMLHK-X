@@ -166,7 +166,7 @@ async def add_qb_torrent(listener, path, ratio, seed_time):
             if not add_to_queue:
                 await TorrentManager.qbittorrent.torrents.stop([ext_hash])
             SBUTTONS = bt_selection_buttons(ext_hash, listener)
-            msg = "Your download paused. Choose files then press Done Selecting button to start downloading."
+            msg = "<b>[ MONARCH // CLOUD ]</b>\n<b>FILE SELECTION</b>\nYour download paused. Choose files then press Done Selecting button to start downloading."
             await send_message(listener.message, msg, SBUTTONS)
         elif listener.multi <= 1 and not listener.is_rss:
             await send_status_message(listener.message)
@@ -310,7 +310,7 @@ async def _add_filtered_qb(listener, path, ratio, seed_time):
         await on_download_start(tag)
         if Config.BASE_URL and listener.select:
             await send_message(listener.message,
-                "Choose and save files in the web selector, then press Done Selecting.",
+                "<b>[ MONARCH // CLOUD ]</b>\n<b>FILE SELECTION</b>\nChoose and save files in the web selector, then press Done Selecting.",
                 bt_selection_buttons(hash_, listener))
         else:
             await api.start([hash_])

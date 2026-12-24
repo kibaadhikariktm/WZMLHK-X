@@ -21,7 +21,7 @@ async def hydra_search(_, message):
         return
 
     query = " ".join(key[1:]).strip()
-    message = await send_message(message, f"Searching for '{query}'...")
+    message = await send_message(message, f"<b>[ MONARCH // CLOUD ]</b>\n<b>NZB SEARCH</b>\nSearching for '{query}'...")
     try:
         items = await search_nzbhydra(query)
         if not items:
@@ -35,7 +35,7 @@ async def hydra_search(_, message):
         button = buttons.build_menu()
         await edit_message(
             message,
-            f"Search results for '{query}' are available here",
+            f"<b>[ MONARCH // CLOUD ]</b>\n<b>NZB SEARCH</b>\nSearch results for '{query}' are available here",
             button,
         )
     except Exception as e:

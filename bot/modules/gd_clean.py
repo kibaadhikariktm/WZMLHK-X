@@ -134,7 +134,7 @@ async def confirm_drive_clean_cb(_, query):
     )
     await edit_message(
         query.message,
-        f"<b>Select Drive Category to Clean</b>\n\n"
+        f"<b>[ MONARCH // CLOUD ]</b>\n<b>DRIVE CLEANUP</b>\nSelect Drive Category to Clean\n\n"
         f"<b>Category:</b> <code>{cat_name}</code>\n\n"
         f"<b>Timeout:</b> 60 sec",
         buttons.build_menu(3),

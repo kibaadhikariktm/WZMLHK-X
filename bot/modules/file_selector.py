@@ -62,7 +62,7 @@ async def select(_, message):
         except Exception:
             LOGGER.exception('Could not pause torrent for selection')
             return await send_message(message, 'Could not pause this task. Retry after metadata is ready.')
-    await send_message(message, 'Download paused. Open the selector, save files, then press Done Selecting.', buttons)
+    await send_message(message, '<b>[ MONARCH // CLOUD ]</b>\n<b>FILE SELECTION</b>\nDownload paused. Open the selector, save files, then press Done Selecting.', buttons)
     await send_status_message(message)
 
 
@@ -106,7 +106,7 @@ async def confirm_selection(_, query):
     except Exception:
         LOGGER.exception('Selector engine operation failed')
         return await send_message(message, 'Could not verify or resume the selection. Check the task before retrying.')
-    await send_message(message, f'Selected {count} files · {get_readable_file_size(size)}. ' +
+    await send_message(message, f'<b>[ MONARCH // CLOUD ]</b>\n<b>SELECTION SAVED</b>\nSelected {count} files · {get_readable_file_size(size)}. ' +
                        ('Waiting in download queue.' if task.queued else 'Download resumed.'))
     await send_status_message(message)
     await delete_message(message)

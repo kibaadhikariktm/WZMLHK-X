@@ -76,7 +76,7 @@ async def search(key, site, message, method):
                     f"No result found for <i>{key}</i>\nTorrent Site:- <i>{SITES.get(site)}</i>",
                 )
                 return
-            msg = f"<b>Found {min(search_results['total'], TELEGRAPH_LIMIT)}</b>"
+            msg = f"<b>[ MONARCH // CLOUD ]</b>\n<b>TORRENT SEARCH</b>\n<b>Found {min(search_results['total'], TELEGRAPH_LIMIT)}</b>"
             if method == "apitrend":
                 msg += f" <b>trending result(s)\nTorrent Site:- <i>{SITES.get(site)}</i></b>"
             elif method == "apirecent":
@@ -111,7 +111,7 @@ async def search(key, site, message, method):
                 f"No result found for <i>{key}</i>\nTorrent Site:- <i>{site.capitalize()}</i>",
             )
             return
-        msg = f"<b>Found {min(total_results, TELEGRAPH_LIMIT)}</b>"
+        msg = f"<b>[ MONARCH // CLOUD ]</b>\n<b>TORRENT SEARCH</b>\n<b>Found {min(total_results, TELEGRAPH_LIMIT)}</b>"
         msg += f" <b>result(s) for <i>{key}</i>\nTorrent Site:- <i>{site.capitalize()}</i></b>"
         await TorrentManager.qbittorrent.search.delete(search_id)
     link = await get_result(search_results, key, message, method)
@@ -239,19 +239,19 @@ async def torrent_search(_, message):
         buttons.data_button("Recent", f"torser {user_id} apirecent")
         buttons.data_button("Cancel", f"torser {user_id} cancel")
         button = buttons.build_menu(2)
-        await send_message(message, "Send a search key along with command", button)
+        await send_message(message, "<b>[ MONARCH // CLOUD ]</b>\n<b>TORRENT SEARCH</b>\nSend a search key along with command", button)
     elif SITES is not None and Config.SEARCH_PLUGINS:
         buttons.data_button("Api", f"torser {user_id} apisearch")
         buttons.data_button("Plugins", f"torser {user_id} plugin")
         buttons.data_button("Cancel", f"torser {user_id} cancel")
         button = buttons.build_menu(2)
-        await send_message(message, "Choose tool to search:", button)
+        await send_message(message, "<b>[ MONARCH // CLOUD ]</b>\n<b>TORRENT SEARCH</b>\nChoose tool to search:", button)
     elif SITES is not None:
         button = api_buttons(user_id, "apisearch")
-        await send_message(message, "Choose site to search | API:", button)
+        await send_message(message, "<b>[ MONARCH // CLOUD ]</b>\n<b>TORRENT SEARCH</b>\nChoose site to search | API:", button)
     else:
         button = await plugin_buttons(user_id)
-        await send_message(message, "Choose site to search | Plugins:", button)
+        await send_message(message, "<b>[ MONARCH // CLOUD ]</b>\n<b>TORRENT SEARCH</b>\nChoose site to search | Plugins:", button)
 
 
 @new_task

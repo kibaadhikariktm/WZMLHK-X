@@ -781,12 +781,12 @@ async def seedr_link(client, message):
                 prog_card = (
                     f"<b><u>Seedr Cloud Download...</u></b>\n\n"
                     f"<b><i>{escape(name_str)}</i></b>\n"
-                    f"┟ {p_bar} <i>{prog:.2f}%</i>\n"
-                    f"┠ <b>Downloaded:</b> <i>{get_readable_file_size(downloaded_bytes)} of {get_readable_file_size(total_bytes)}</i>\n"
-                    f"┠ <b>Status:</b> <b>Seedr Cloud Download</b>\n"
-                    f"┠ <b>Speed:</b> <i>{get_readable_file_size(speed)}/s</i>\n"
-                    f"┠ <b>Time:</b> <i>{get_readable_time(eta) if eta > 0 else '0s'}</i>\n"
-                    f"┖ <b>Engine:</b> <i>Seedr</i>"
+                    f"├ {p_bar} <i>{prog:.2f}%</i>\n"
+                    f"├ <b>Downloaded:</b> <i>{get_readable_file_size(downloaded_bytes)} of {get_readable_file_size(total_bytes)}</i>\n"
+                    f"├ <b>Status:</b> <b>Seedr Cloud Download</b>\n"
+                    f"├ <b>Speed:</b> <i>{get_readable_file_size(speed)}/s</i>\n"
+                    f"├ <b>Time:</b> <i>{get_readable_time(eta) if eta > 0 else '0s'}</i>\n"
+                    f"└ <b>Engine:</b> <i>Seedr</i>"
                 )
 
                 if prog_card != last_progress:
@@ -943,19 +943,19 @@ async def get_seedr_clean_menu(user_id, message_or_query):
 
     account_type = "Global Shared Account" if is_global else "Personal User Account"
     text = (
-        f"⌬ <b><u>Seedr Cloud Storage Manager</u></b>\n"
+        f"<b>[ MONARCH // CLOUD ]</b>\n<b>SEEDR CLOUD STORAGE MANAGER</b>\n"
         f"│\n"
-        f"┟ <b>Account</b> → {account_type}\n"
-        f"┠ <b>Space Used</b> → <code>{get_readable_file_size(space_used)} / {get_readable_file_size(space_max)}</code>\n"
-        f"┠ <b>Torrents</b> → <code>{len(torrents)}</code>\n"
-        f"┖ <b>Folders</b> → <code>{len(folders)}</code>\n\n"
+        f"├ <b>Account</b>  {account_type}\n"
+        f"├ <b>Space Used</b>  <code>{get_readable_file_size(space_used)} / {get_readable_file_size(space_max)}</code>\n"
+        f"├ <b>Torrents</b>  <code>{len(torrents)}</code>\n"
+        f"└ <b>Folders</b>  <code>{len(folders)}</code>\n\n"
     )
 
     buttons = ButtonMaker()
     has_items = False
 
     if torrents:
-        text += "〶 <b>Torrents:</b>\n"
+        text += "// <b>Torrents:</b>\n"
         for t in torrents:
             t_id = t.get("id") or t.get("user_torrent_id")
             name = t.get("name") or t.get("title") or f"Torrent #{t_id}"
@@ -967,7 +967,7 @@ async def get_seedr_clean_menu(user_id, message_or_query):
     if folders:
         if torrents:
             text += "\n"
-        text += "〶 <b>Folders:</b>\n"
+        text += "// <b>Folders:</b>\n"
         for f in folders:
             f_id = f.get("id")
             name = f.get("name") or f"Folder #{f_id}"

@@ -168,7 +168,7 @@ async def rss_menu(event):
             chat_display = f"<code>{chat}</code>"
     else:
         chat_display = "<b>Not Set!</b>"
-    msg = f"Rss Menu | Users: {len(rss_dict)} | Running: {scheduler.running}\nRSS Chat: {chat_display}"
+    msg = f"<b>[ MONARCH // CLOUD ]</b>\n<b>RSS MENU</b>\n├ <b>Users</b>  {len(rss_dict)}\n├ <b>Running</b>  {scheduler.running}\n└ <b>RSS Chat</b>  {chat_display}"
     return msg, button
 
 
@@ -264,7 +264,7 @@ async def rss_sub(_, message, pre_event):
                     last_link = rss_d.entries[0]["links"][1]["href"]
                 except IndexError:
                     last_link = rss_d.entries[0]["link"]
-            msg += "<b>Subscribed!</b>"
+            msg += "<b>// Subscribed!</b>"
             msg += f"\n<b>Title: </b><code>{title}</code>\n<b>Feed Url: </b>{feed_link}"
             if rss_d.entries:
                 msg += f"\n<b>latest record for </b>{feed_title}:"

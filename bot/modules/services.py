@@ -114,23 +114,20 @@ async def start(_, message):
                 "Activate Access Token", f"start pass {input_token}", "header"
             )
             reply_markup = buttons.build_menu(2)
-            msg = f"""⌬ Access Login Token : 
-    │
-    ┟ <b>Status</b> → <code>Generated Successfully</code>
-    ┟ <b>Access Token</b> → <code>{input_token}</code>
-    ┃
-    ┖ <b>Validity:</b> {get_readable_time(int(Config.VERIFY_TIMEOUT))}"""
+            msg = f"""<b>[ MONARCH // CLOUD ]</b>\n<b>ACCESS LOGIN TOKEN</b>\n├ <b>Status</b>  <code>Generated Successfully</code>
+├ <b>Access Token</b>  <code>{input_token}</code>
+└ <b>Validity:</b> {get_readable_time(int(Config.VERIFY_TIMEOUT))}"""
             return await send_message(message, msg, reply_markup)
 
     if await CustomFilters.authorized(_, message):
         start_string = lang.START_MSG.format(
             cmd=BotCommands.HelpCommand[0],
         )
-        await send_message(message, start_string, reply_markup)
+        await send_message(message, "<b>[ MONARCH // CLOUD ]</b>\n" + start_string.lstrip(), reply_markup)
     elif Config.BOT_PM or Config.PRIVATE_OUTPUT:
         await send_message(
             message,
-            "<i>Now, Bot will send you all your files and links here. Start Using Now...</i>",
+            "<b>[ MONARCH // CLOUD ]</b>\n<b>PRIVATE OUTPUT</b>\n<i>Now, Bot will send you all your files and links here. Start Using Now...</i>",
             reply_markup,
         )
     else:

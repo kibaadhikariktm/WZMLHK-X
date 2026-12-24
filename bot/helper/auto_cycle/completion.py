@@ -9,12 +9,12 @@ def summary(job):
     user = "@" + job["username"] if job.get("username") else str(job["user_id"])
     mode = {"telegram": "Leech", "rclone": "RClone", "gdrive": "GDrive"}[job["kind"]]
     return (
-        f"<b><i>{escape(job['name'][:200])}</i></b>\n│"
-        f"\n┟ <b>Task Size</b> → {get_readable_file_size(job['completed_bytes'])}"
-        f"\n┠ <b>Time Taken</b> → {get_readable_time(time() - job['created'])}"
-        f"\n┠ <b>In / Out Mode</b> → #qBit | #{mode} · #AutoCycle"
-        f"\n┠ <b>Total Files</b> → {len(job['done'])}/{job['total_files']}"
-        f"\n┖ <b>Task By</b> → {escape(user)}"
+        f"<b>[ MONARCH // CLOUD ]</b>\n<b>AUTO CYCLE COMPLETE</b>\n<b>{escape(job['name'][:200])}</b>"
+        f"\n├ <b>SIZE</b>  {get_readable_file_size(job['completed_bytes'])}"
+        f"\n├ <b>RUN</b>  {get_readable_time(time() - job['created'])}"
+        f"\n├ <b>MODE</b>  #qBit → #{mode} · #AutoCycle"
+        f"\n├ <b>FILES</b>  {len(job['done'])}/{job['total_files']}"
+        f"\n└ <b>Task By</b>  {escape(user)}"
     )
 
 
@@ -38,7 +38,7 @@ def file_line(job, row, number):
 
 
 async def completion_pages(job, receipts):
-    page = summary(job) + "\n\n〶 <b>Files List</b>"
+    page = summary(job) + "\n\n// <b>FILES LIST</b>"
     count = page_count = 0
     cursor = receipts.find({"job": job["_id"], "state": "confirmed",
                             "_id": {"$regex": "^" + job["_id"] + ":"}}).sort(
@@ -51,7 +51,7 @@ async def completion_pages(job, receipts):
         if len((page + line).encode()) > 3900 or page_count >= 40:
             yield page
             page_count = 0
-            page = "〶 <b>Files List (continued)</b>"
+            page = "<b>[ MONARCH // CLOUD ]</b>\n<b>FILES LIST · CONTINUED</b>"
         page += line
         count += 1
         page_count += 1

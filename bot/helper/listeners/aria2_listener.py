@@ -132,7 +132,7 @@ async def _on_download_complete(api, data):
             if Config.BASE_URL and task.listener.select:
                 await api.forcePause(new_gid)
                 SBUTTONS = bt_selection_buttons(new_gid, task.listener)
-                msg = "Download paused. Choose files then press Done Selecting button to start downloading."
+                msg = "<b>[ MONARCH // CLOUD ]</b>\n<b>FILE SELECTION</b>\nDownload paused. Choose files then press Done Selecting button to start downloading."
                 await send_message(task.listener.message, msg, SBUTTONS)
     elif "bittorrent" in download:
         if task := await get_task_by_gid(gid):

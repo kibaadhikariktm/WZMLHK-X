@@ -17,14 +17,14 @@ def render_help(text):
         ):
             commands[name] = value
 
-    return sub(
+    return "<b>[ MONARCH // CLOUD ]</b>\n" + sub(
         r"(?<![\w/:<])/(\w+)(?![\w/])",
         lambda match: "/" + escape(commands.get(match[1], match[1])),
         text,
     )
 
 
-HELP_HOME = """<b>⌬ Bot Help</b>
+HELP_HOME = """<b>BOT HELP</b>
 
 Choose a category to view command flags, examples and settings.
 

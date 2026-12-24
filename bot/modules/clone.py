@@ -176,10 +176,9 @@ class Clone(TaskListener):
             if limit_exceeded := await limit_checker(self):
                 await send_message(
                     self.message,
-                    f"""〶 <b><i><u>Limit Breached:</u></i></b>
-│
-┟ <b>Task Size</b> → {get_readable_file_size(self.size)}
-┠ <b>In / Out Mode</b> → {self.mode[0]} | {self.mode[1]}
+                    f"""<b>[ MONARCH // CLOUD ]</b>\n<b>LIMIT BREACHED</b>
+├ <b>Task Size</b>  {get_readable_file_size(self.size)}
+├ <b>In / Out Mode</b>  {self.mode[0]} | {self.mode[1]}
 {limit_exceeded}""",
                 )
                 return

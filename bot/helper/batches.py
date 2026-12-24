@@ -260,15 +260,15 @@ class Batch:
         ok = sum(v == "done" for v in results.values())
         failed = len(results) - ok
         state = "Cancelled" if self.stopped else "Finished" if final else "Running"
-        text = (f"<b>{self.doc['kind'].title()} · {state}</b> · <code>{self.id}</code>\n"
-                f"Completed {ok}/{len(self.items)} · Failed {failed} · Duplicates {self.doc['duplicates']}")
+        text = (f"<b>[ MONARCH // CLOUD ]</b>\n<b>{self.doc['kind'].title()} · {state}</b> · <code>{self.id}</code>\n"
+                f"├ Completed {ok}/{len(self.items)} · Failed {failed} · Duplicates {self.doc['duplicates']}")
         if not final:
-            text += (f"\nActive {len(self.running)} · Remaining {len(self.items)-len(results)}"
-                     f"\nStop batch /{BotCommands.CancelTaskCommand[1]}_{self.id}")
+            text += (f"\n├ Active {len(self.running)} · Remaining {len(self.items)-len(results)}"
+                     f"\n└ <b>STOP</b>  /{BotCommands.CancelTaskCommand[1]}_{self.id}")
         if final and self.retry_available:
-            text += f"\nRetry failed items · <code>/{BotCommands.BatchRetryCommand} {self.id}</code>"
+            text += f"\n├ Retry failed items · <code>/{BotCommands.BatchRetryCommand} {self.id}</code>"
         if final:
-            text += self.failed_note + f"\nTask By · {self.requester()}"
+            text += self.failed_note + f"\n└ Task By · {self.requester()}"
         if text != self.last_text:
             if final and self.panel is not None:
                 old = self.panel

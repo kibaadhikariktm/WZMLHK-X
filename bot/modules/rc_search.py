@@ -409,13 +409,13 @@ def create_result_text(matched_files, page, query, filters_applied):
     start_idx = page * RESULTS_PER_PAGE
     end_idx = min(start_idx + RESULTS_PER_PAGE, total_results)
 
-    header = f"🔎 **Search Results for:** {query}\n"
+    header = f"**[ MONARCH // CLOUD ]**\n**Search Results for:** {query}\n"
 
     # Show active filters
     if filters_applied:
-        header += "🔧 **Filters:** " + ", ".join(filters_applied) + "\n"
+        header += "├ **Filters:** " + ", ".join(filters_applied) + "\n"
 
-    header += f"📊 **Total:** {total_results} | **Page:** {page + 1}/{total_pages}\n\n"
+    header += f"└ **Total:** {total_results} | **Page:** {page + 1}/{total_pages}\n\n"
 
     reply = header
 
@@ -458,8 +458,8 @@ def create_result_text(matched_files, page, query, filters_applied):
 
         reply += (
             f"**{i + 1}.** {icon} {escaped_name}\n"
-            f"💾 **Size:** {size}\n"
-            f"[🔗 Open Link]({public_link})\n\n"
+            f"├ **Size:** {size}\n"
+            f"└ [Open Link]({public_link})\n\n"
         )
 
     return reply, total_pages
@@ -798,7 +798,7 @@ async def rclstorage_command(client: Client, message: Message):
         f"💽 **Rclone Storage Info**\n\n"
         f"📦 **Used:** {format_size(used)}\n"
         f"🆓 **Free:** {format_size(free)}\n"
-        f"📊 **Total:** {format_size(total)}\n\n"
+        f"└ **Total:** {format_size(total)}\n\n"
         f"📈 **Usage:** `{bar}` **{percent:.2f}%**",
         parse_mode=ParseMode.MARKDOWN,
     )

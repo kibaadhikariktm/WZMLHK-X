@@ -174,7 +174,7 @@ async def add_nzb(listener, path):
                         raise ValueError("Could not verify NZB file exclusions; job left paused.")
             if Config.BASE_URL and listener.select:
                 await send_message(listener.message,
-                    "Excluded files have been deselected. Choose additional files, then press Done Selecting.",
+                    "<b>[ MONARCH // CLOUD ]</b>\n<b>FILE SELECTION</b>\nExcluded files have been deselected. Choose additional files, then press Done Selecting.",
                     bt_selection_buttons(job_id, listener))
                 if listener.multi <= 1:
                     await send_status_message(listener.message)
@@ -203,7 +203,7 @@ async def add_nzb(listener, path):
             if not add_to_queue:
                 await sabnzbd_client.pause_job(job_id)
             SBUTTONS = bt_selection_buttons(job_id, listener)
-            msg = "Your download paused. Choose files then press Done Selecting button to start downloading."
+            msg = "<b>[ MONARCH // CLOUD ]</b>\n<b>FILE SELECTION</b>\nYour download paused. Choose files then press Done Selecting button to start downloading."
             await send_message(listener.message, msg, SBUTTONS)
             if listener.multi <= 1:
                 await send_status_message(listener.message)

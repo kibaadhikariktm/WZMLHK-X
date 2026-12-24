@@ -200,10 +200,9 @@ class TelegramUploader:
             msg_link = (
                 self._listener.message.link if self._listener.is_super_chat else ""
             )
-            msg = f"""➲ <b><u>Leech Started :</u></b>
-┃
-┠ <b>User :</b> {self._listener.user.mention} ( #ID{self._listener.user_id} ){f"\n┠ <b>Message Link :</b> <a href='{msg_link}'>Click Here</a>" if msg_link else ""}
-┖ <b>Source :</b> <a href='{self._listener.source_url}'>Click Here</a>"""
+            msg = f"""<b>[ MONARCH // CLOUD ]</b>\n<b>LEECH STARTED</b>
+├ <b>User :</b> {self._listener.user.mention} ( #ID{self._listener.user_id} ){f"\n├ <b>Message Link :</b> <a href='{msg_link}'>Click Here</a>" if msg_link else ""}
+└ <b>Source :</b> <a href='{self._listener.source_url}'>Click Here</a>"""
             await self._flood_retry(TgClient.bot.resolve_peer, self._listener.up_dest)
             self._log_msg = await self._flood_retry(TgClient.bot.send_message,
                 chat_id=self._listener.up_dest,
@@ -843,22 +842,22 @@ class TelegramUploader:
             await self._listener.on_upload_error(
                 "🚫 No Eligible Files Found\n\n"
                 "Your files may contain restricted extensions.\n\n"
-                "┎ Global Exclusions\n"
-                f"┠ {global_exts}\n"
-                "┖ Restricted by administrator\n\n"
-                "┎ Your Exclusions\n"
-                f"┖ {user_exts}\n\n"
+                "├ Global Exclusions\n"
+                f"├ {global_exts}\n"
+                "└ Restricted by administrator\n\n"
+                "├ Your Exclusions\n"
+                f"└ {user_exts}\n\n"
                 "💡 Please submit files with permitted extensions."
             )
             return
         if self._total_files <= self._corrupted:
             await self._listener.on_upload_error(
                 "No files were uploaded successfully.\n\n"
-                "┎ Upload Summary\n"
-                f"┠ Total Files → {self._total_files}\n"
-                f"┖ Failed Files → {self._corrupted}\n\n"
-                "┎ Failure Reason\n"
-                f"┖ {self._error or 'Telegram did not confirm the upload.'}\n\n"
+                "├ Upload Summary\n"
+                f"├ Total Files → {self._total_files}\n"
+                f"└ Failed Files → {self._corrupted}\n\n"
+                "├ Failure Reason\n"
+                f"└ {self._error or 'Telegram did not confirm the upload.'}\n\n"
                 "Check the bot log before retrying."
             )
             return

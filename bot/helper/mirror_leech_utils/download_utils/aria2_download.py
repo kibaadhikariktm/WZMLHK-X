@@ -146,7 +146,7 @@ async def add_aria2_download(listener, dpath, header, ratio, seed_time):
         if not add_to_queue:
             await TorrentManager.aria2.forcePause(gid)
         SBUTTONS = bt_selection_buttons(gid, listener)
-        msg = "Your download paused. Choose files then press Done Selecting button to start downloading."
+        msg = "<b>[ MONARCH // CLOUD ]</b>\n<b>FILE SELECTION</b>\nYour download paused. Choose files then press Done Selecting button to start downloading."
         await send_message(listener.message, msg, SBUTTONS)
 
     if add_to_queue:
@@ -249,7 +249,7 @@ async def _add_filtered_torrent(listener, dpath, options):
         listener.filter_preparing = False
         if Config.BASE_URL and listener.select:
             await send_message(listener.message,
-                "Choose and save files in the web selector, then press Done Selecting.",
+                "<b>[ MONARCH // CLOUD ]</b>\n<b>FILE SELECTION</b>\nChoose and save files in the web selector, then press Done Selecting.",
                 bt_selection_buttons(current, listener))
         else:
             await api.unpause(current)

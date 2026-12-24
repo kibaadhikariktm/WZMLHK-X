@@ -2,7 +2,7 @@
 <html lang="en" data-theme="dark">
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="referrer" content="no-referrer">
-<title>Monarch Cloud · File Selector</title>
+<title>Monarch Cloud // File Selector</title>
 <style>
 :root{color-scheme:dark;--bg:#0e1420;--panel:#151e2c;--raised:#1b2636;--line:#2a384b;--text:#eaf0fa;--muted:#a6b5ca;--accent:#6e9bff;--action:#376ce8;--green:#69daa5;--orange:#ffcc82;--red:#ff9b9b;--shadow:0 12px 32px #0003;font:14px/1.5 system-ui,-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif}
 :root[data-theme=light]{color-scheme:light;--bg:#f4f6fa;--panel:#fff;--raised:#edf2f8;--line:#d7e0ec;--text:#18263b;--muted:#526379;--accent:#2456cb;--action:#285bd2;--green:#08794c;--orange:#996100;--red:#b52938;--shadow:0 12px 32px #1528450c}
@@ -152,11 +152,24 @@ html{scroll-padding-bottom:calc(var(--selector-footer-height, 100px) + 16px)}
 }
 @media(pointer:coarse){ #mobileNotice:not([hidden]){display:block;max-height:64px;overflow:auto;padding:5px 7px;margin:5px 0 0;font-size:12px}}
 @media(max-height:420px){ #mobileNotice:not([hidden]){max-height:40px}}
+/* Cyber Terminal skin: presentation only. Keep selector layout and touch targets intact. */
+:root{--bg:#090f17;--panel:#101b26;--raised:#172735;--line:#2a4050;--text:#e8f4f4;--muted:#a0b5bf;--accent:#66e0c2;--action:#087c70;--green:#66e0c2;--orange:#f0c47a;--red:#ff9b9b;--shadow:0 10px 28px #0004}
+:root[data-theme=light]{--bg:#eff5f5;--panel:#fff;--raised:#e8f1f0;--line:#c7d9da;--text:#142e37;--muted:#48636b;--accent:#086b61;--action:#08796d;--green:#08796d;--orange:#85500a;--red:#af2838;--shadow:0 8px 24px #17363f0d}
+.brand-copy h1,.brand-subtitle,.stat strong,.meter-label span:last-child,.bottominner .summary strong,.pill,.pagination{font-family:ui-monospace,SFMono-Regular,Consolas,"Liberation Mono",monospace;letter-spacing:0}
+.brand-copy h1{font-size:clamp(14px,3.2vw,20px);font-weight:750}
+.brand-mark{background:linear-gradient(145deg,#137b70,#12423f);box-shadow:inset 0 0 0 1px #ffffff30}
+.panel,dialog{border-radius:8px}
+.stat{border-radius:6px}
+.meter{border-radius:2px}
+.meter span{background:repeating-linear-gradient(90deg,var(--green) 0,var(--green) 10px,transparent 10px,transparent 12px)}
+.meter.over span{background:var(--red)}
+button:not(.primary),input:not([type=checkbox]),select{border-radius:6px}
+details.tool-section>summary{font-family:ui-monospace,SFMono-Regular,Consolas,monospace}
 </style>
 </head>
 <body>
 <div class="wrap">
-<header class="top"><div class="brand"><span class="brand-mark" aria-hidden="true"></span><div class="brand-copy"><h1>Monarch Cloud</h1><p class="brand-subtitle">File Selector</p></div></div><button id="theme" aria-label="Switch color theme">☀ Light</button></header>
+<header class="top"><div class="brand"><span class="brand-mark" aria-hidden="true"></span><div class="brand-copy"><h1>[ MONARCH // CLOUD ]</h1><p class="brand-subtitle">File Selector</p></div></div><button id="theme" aria-label="Switch color theme">☀ Light</button></header>
 <section id="auth" class="panel auth"><h2>Open your selection</h2><p class="muted">Enter the PIN from your Telegram task, if required.</p><form id="authForm"><label for="pin">PIN</label><input id="pin" inputmode="numeric" maxlength="6" autocomplete="off" placeholder="6-digit PIN"><button class="primary wide" style="margin-top:12px">Open files</button></form><div id="authMsg" class="message" role="alert" hidden></div></section>
 <main id="main" hidden>
 <section class="panel"><div class="taskhead"><div><div class="live"><span class="dot"></span> Waiting for selection · <span id="engine"></span></div><h2 id="taskName"></h2></div><button id="refresh">↻ Refresh</button></div>

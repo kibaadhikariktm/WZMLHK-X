@@ -276,12 +276,12 @@ def compact_status_task(task, index, tstatus):
     status = escape(short_status_text(tstatus, 64))
     try:
         gid = escape(str(task.gid())[:8])
-        stop = f"┖ <b>Stop</b> → <i>/{BotCommands.CancelTaskCommand[1]}_{gid}</i>"
+        stop = f"└ <b>STOP</b>  /{BotCommands.CancelTaskCommand[1]}_{gid}"
     except Exception:
-        stop = "┖ Task details temporarily unavailable"
+        stop = "└ Task details temporarily unavailable"
     return (
-        f"<b>{index}.</b> <b><i>{title}</i></b>\n"
-        f"┠ <b>Status</b> → <b>{status}</b>\n"
+        f"<code>{index:02d}</code> ┃ <b>{title}</b>\n"
+        f"├ <b>STATUS</b>  {status}\n"
         f"{stop}\n\n"
     )
 

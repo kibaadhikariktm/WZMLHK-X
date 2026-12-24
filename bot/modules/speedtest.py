@@ -189,9 +189,9 @@ async def measure():
                         isinstance(exc, ProbeError) and reason == "HTTP 429"
                     ):
                         break
-    lines = ["<b>Server Speed Test</b>"]
-    for label, stage in zip("┟┠┖", ("Download", "Upload", "HTTPS latency")):
-        lines.append(f"{label} <b>{stage}</b> → {results.get(stage, 'Unavailable')}")
+    lines = ["<b>[ MONARCH // CLOUD ]</b>\n<b>Server Speed Test</b>"]
+    for label, stage in zip("├├└", ("Download", "Upload", "HTTPS latency")):
+        lines.append(f"{label} <b>{stage}</b>  {results.get(stage, 'Unavailable')}")
     if len(results) < len(stages):
         lines.extend(["", *errors])
     return "\n".join(lines)
@@ -206,7 +206,7 @@ async def speedtest(_, message):
     if remaining > 0:
         return await send_message(message, f"Please wait {remaining}s before the next speed test.")
     async with _lock:
-        panel = await send_message(message, "<i>Testing server download and upload speed (multiple samples)…</i>")
+        panel = await send_message(message, "<b>[ MONARCH // CLOUD ]</b>\n<b>SPEED TEST</b>\n<i>Testing server download and upload speed (multiple samples)…</i>")
         if not panel or isinstance(panel, str):
             return
         try:

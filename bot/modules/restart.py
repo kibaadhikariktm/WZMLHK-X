@@ -51,7 +51,7 @@ async def restart_sessions(_, message):
 
 async def send_incomplete_task_message(cid, msg_id, msg):
     try:
-        if msg.startswith("⌬ <b><i>Restarted Successfully!</i></b>"):
+        if msg.startswith("<b>[ MONARCH // CLOUD ]</b>\n<b>Restarted Successfully!</b>"):
             await TgClient.bot.edit_message_text(
                 chat_id=cid,
                 message_id=msg_id,
@@ -96,11 +96,11 @@ async def restart_notification():
         notifier_dict, task_docs = await database.get_incomplete_tasks()
         if Config.INCOMPLETE_TASK_NOTIFIER and notifier_dict:
             for cid, data in notifier_dict.items():
-                msg = f"""⌬ <b><i>{"Restarted Successfully!" if cid == chat_id else "Bot Restarted!"}</i></b>
-┟ <b>Date:</b> {now.strftime("%d/%m/%y")}
-┠ <b>Time:</b> {now.strftime("%I:%M:%S %p")}
-┠ <b>TimeZone:</b> Asia/Kolkata
-┖ <b>Version:</b> {get_version()} (<code>{commit_hash}</code>)"""
+                msg = f"""<b>[ MONARCH // CLOUD ]</b>\n<b>{"Restarted Successfully!" if cid == chat_id else "Bot Restarted!"}</b>
+├ <b>Date:</b> {now.strftime("%d/%m/%y")}
+├ <b>Time:</b> {now.strftime("%I:%M:%S %p")}
+├ <b>TimeZone:</b> Asia/Kolkata
+└ <b>Version:</b> {get_version()} (<code>{commit_hash}</code>)"""
                 for tag, links in data.items():
                     msg += f"\n\n{tag}: "
                     for index, link in enumerate(links, start=1):
@@ -143,11 +143,11 @@ async def restart_notification():
             await TgClient.bot.edit_message_text(
                 chat_id=chat_id,
                 message_id=msg_id,
-                text=f"""⌬ <b><i>Restarted Successfully!</i></b>
-┟ <b>Date:</b> {now.strftime("%d/%m/%y")}
-┠ <b>Time:</b> {now.strftime("%I:%M:%S %p")}
-┠ <b>TimeZone:</b> Asia/Kolkata
-┖ <b>Version:</b> {get_version()} (<code>{commit_hash}</code>)""",
+                text=f"""<b>[ MONARCH // CLOUD ]</b>\n<b>Restarted Successfully!</b>
+├ <b>Date:</b> {now.strftime("%d/%m/%y")}
+├ <b>Time:</b> {now.strftime("%I:%M:%S %p")}
+├ <b>TimeZone:</b> Asia/Kolkata
+└ <b>Version:</b> {get_version()} (<code>{commit_hash}</code>)""",
             )
         except Exception as e:
             LOGGER.error(e)
@@ -163,7 +163,7 @@ async def confirm_restart(_, query):
     await delete_message(message)
     if data[1] == "confirm":
         intervals["stopAll"] = True
-        restart_message = await send_message(reply_to, "<i>Restarting...</i>")
+        restart_message = await send_message(reply_to, "<b>[ MONARCH // CLOUD ]</b>\n<b>RESTART</b>\n<i>Restarting…</i>")
         await delete_message(message)
         from ..helper.auto_cycle import shutdown
 

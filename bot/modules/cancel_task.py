@@ -216,7 +216,7 @@ async def cancel_all_buttons(_, message):
         or await CustomFilters.sudo("", message)
     )
     button = create_cancel_buttons(is_sudo, message.from_user.id)
-    can_msg = await send_message(message, "Choose tasks to cancel!", button)
+    can_msg = await send_message(message, "<b>[ MONARCH // CLOUD ]</b>\n<b>TASK CONTROL</b>\nChoose tasks to cancel!", button)
     await auto_delete_message(message, can_msg)
 
 
@@ -239,13 +239,13 @@ async def cancel_all_update(_, query):
         await delete_message(reply_to, message)
     elif data[1] == "back":
         button = create_cancel_buttons(is_sudo, user_id)
-        await edit_message(message, "Choose tasks to cancel!", button)
+        await edit_message(message, "<b>[ MONARCH // CLOUD ]</b>\n<b>TASK CONTROL</b>\nChoose tasks to cancel!", button)
     elif data[1] == "bot":
         button = create_cancel_buttons(is_sudo, "")
-        await edit_message(message, "Choose tasks to cancel!", button)
+        await edit_message(message, "<b>[ MONARCH // CLOUD ]</b>\n<b>TASK CONTROL</b>\nChoose tasks to cancel!", button)
     elif data[1] == "user":
         button = create_cancel_buttons(is_sudo, query.from_user.id)
-        await edit_message(message, "Choose tasks to cancel!", button)
+        await edit_message(message, "<b>[ MONARCH // CLOUD ]</b>\n<b>TASK CONTROL</b>\nChoose tasks to cancel!", button)
     elif data[1] == "ms":
         buttons = button_build.ButtonMaker()
         buttons.data_button("Yes!", f"canall {data[2]} confirm {user_id}")
@@ -259,7 +259,7 @@ async def cancel_all_update(_, query):
         )
     else:
         button = create_cancel_buttons(is_sudo, user_id)
-        await edit_message(message, "Choose tasks to cancel.", button)
+        await edit_message(message, "<b>[ MONARCH // CLOUD ]</b>\n<b>TASK CONTROL</b>\nChoose tasks to cancel.", button)
         res = await cancel_all(
             data[1],
             user_id,

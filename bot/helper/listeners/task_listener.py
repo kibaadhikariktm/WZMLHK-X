@@ -125,9 +125,8 @@ class TaskListener(TaskConfig):
         ):
             self.pm_msg = await send_message(
                 self.user_id,
-                f"""➲ <b><u>Task Started :</u></b>
-┃
-┖ <b>Link:</b> <a href='{self.source_url}'>Click Here</a>
+                f"""<b>[ MONARCH // CLOUD ]</b>\n<b>TASK STARTED</b>
+└ <b>Link:</b> <a href='{self.source_url}'>Click Here</a>
 """,
             )
         if Config.LINKS_LOG_ID:
@@ -168,12 +167,11 @@ class TaskListener(TaskConfig):
             if message_link else "Not available"
         )
         header = (
-            f"➲ <b><u>{mode_name} Started:</u></b>\n"
-            f"┃\n"
-            f"┠ <b>User:</b> {escape(name)}\n"
-            f"┠ <b>User ID:</b> <code>{self.user_id}</code>\n"
-            f"┖ <b>Message:</b> {message_ref}\n\n"
-            f"🔗 <b>Source Link:</b>"
+            f"<b>[ MONARCH // CLOUD ]</b>\n<b>{mode_name} STARTED</b>\n"
+            f"├ <b>User:</b> {escape(name)}\n"
+            f"├ <b>User ID:</b> <code>{self.user_id}</code>\n"
+            f"└ <b>Message:</b> {message_ref}\n\n"
+            f"<b>// SOURCE LINK</b>"
         )
 
         # This is the input captured by the command, not source_url (a
@@ -632,25 +630,25 @@ class TaskListener(TaskConfig):
             if not hasattr(self, "batch"):
                 await database.rm_complete_task(self.message.link)
         msg = (
-            f"<b><i>{escape(self.name)}</i></b>\n│"
-            f"\n┟ <b>Task Size</b> → {get_readable_file_size(self.size)}"
-            f"\n┠ <b>Time Taken</b> → {get_readable_time(time() - self.message.date.timestamp())}"
-            f"\n┠ <b>In / Out Mode</b> → {self.mode[0]} | {self.mode[1]}"
+            f"<b>[ MONARCH // CLOUD ]</b>\n<b>{'TRANSFER COMPLETE' if fully_uploaded else 'TRANSFER FINISHED'}</b>\n<b>{escape(self.name)}</b>"
+            f"\n├ <b>SIZE</b>  {get_readable_file_size(self.size)}"
+            f"\n├ <b>RUN</b>  {get_readable_time(time() - self.message.date.timestamp())}"
+            f"\n├ <b>MODE</b>  {self.mode[0]} → {self.mode[1]}"
         )
 
         LOGGER.info(f"Task Done: {self.name}")
         if self.is_yt:
             buttons = ButtonMaker()
             if mime_type == "Folder/Playlist":
-                msg += "\n┠ <b>Type</b> → Playlist"
-                msg += f"\n┖ <b>Total Videos</b> → {files}"
+                msg += "\n├ <b>Type</b>  Playlist"
+                msg += f"\n└ <b>Total Videos</b>  {files}"
                 if link:
                     buttons.url_button(
                         "🔗 View Playlist", link, style=ButtonStyle.PRIMARY
                     )
                 user_message = f"{self.tag}\nYour playlist ({files} videos) has been uploaded to YouTube successfully!"
             else:
-                msg += "\n┖ <b>Type</b> → Video"
+                msg += "\n└ <b>Type</b>  Video"
                 if link:
                     buttons.url_button("🔗 View Video", link, style=ButtonStyle.PRIMARY)
                 user_message = (
@@ -667,10 +665,10 @@ class TaskListener(TaskConfig):
             await send_message(self.message, user_message, button)
 
         elif self.is_leech:
-            msg += f"\n┠ <b>Total Files</b> → {folders}"
+            msg += f"\n├ <b>FILES</b>  {folders}"
             if mime_type != 0:
-                msg += f"\n┠ <b>Corrupted Files</b> → {mime_type}"
-            msg += f"\n┖ <b>Task By</b> → {self.tag}\n\n"
+                msg += f"\n├ <b>FAILED FILES</b>  {mime_type}"
+            msg += f"\n└ <b>Task By</b>  {self.tag}\n\n"
 
             custom_chat = getattr(self, "custom_chat_id", None)
             custom_thread = getattr(self, "custom_thread_id", None)
@@ -700,9 +698,9 @@ class TaskListener(TaskConfig):
                             if parts[0].isdigit() and parts[-1].isdigit():
                                 token = encode_slink("file-100" + parts[0] + "&&" + parts[-1])
                                 flink = f"https://t.me/{TgClient.BNAME}?start={token}"
-                                entry += f"┖ <b>Get Media</b> → <a href='{flink}'>Store Link</a> | <a href='https://t.me/share/url?url={flink}'>Share Link</a>\n"
+                                entry += f"└ <b>Get Media</b>  <a href='{flink}'>Store Link</a> | <a href='https://t.me/share/url?url={flink}'>Share Link</a>\n"
                         dump_entries.append(entry)
-                    await send_file_list(self.message, dump_entries, msg + "〶 <b><u>Files List :</u></b>\n", pm_button.build_menu(1))
+                    await send_file_list(self.message, dump_entries, msg + "// <b>FILES LIST</b>\n", pm_button.build_menu(1))
 
                 pm_entries = []
                 for index, (file_id, name) in enumerate(self.pm_msgs_dict.items(), 1):
@@ -713,7 +711,7 @@ class TaskListener(TaskConfig):
                 if self.pm_copy_failures:
                     pm_header += f"<b>Failed PM copies:</b> {self.pm_copy_failures}\n\n"
                 if pm_entries:
-                    pm_header += "〶 <b><u>Files List :</u></b>\n<i>Tap a filename, then the reply preview to open the file.</i>\n"
+                    pm_header += "// <b>FILES LIST</b>\n<i>Tap a filename, then the reply preview to open the file.</i>\n"
                 else:
                     pm_header += "No files were delivered to Bot PM.\n"
                 await send_file_list(self.user_id, pm_entries, pm_header)
@@ -758,7 +756,7 @@ class TaskListener(TaskConfig):
                     elif not self.is_super_chat:
                         await send_message(self.message, msg)
                 else:
-                    msg += "〶 <b><u>Files List :</u></b>\n"
+                    msg += "// <b>FILES LIST</b>\n"
                     fmsg = ""
                     for index, (link, name) in enumerate(files.items(), start=1):
                         clean_link = str(link).split("?", 1)[0].split("#", 1)[0]
@@ -778,7 +776,7 @@ class TaskListener(TaskConfig):
                             # numeric chat ID and numeric Telegram message ID.
                             if chat_id.lstrip("-").isdigit() and msg_id.isdigit():
                                 flink = f"https://t.me/{TgClient.BNAME}?start={encode_slink('file' + chat_id + '&&' + msg_id)}"
-                                entry += f"\n┖ <b>Get Media</b> → <a href='{flink}'>Store Link</a> | <a href='https://t.me/share/url?url={flink}'>Share Link</a>"
+                                entry += f"\n└ <b>Get Media</b>  <a href='{flink}'>Store Link</a> | <a href='https://t.me/share/url?url={flink}'>Share Link</a>"
 
                         entry += "\n"
 
@@ -791,10 +789,10 @@ class TaskListener(TaskConfig):
                     if fmsg != "":
                         await send_summary(msg + fmsg)
         else:
-            msg += f"\n│\n┟ <b>Type</b> → {mime_type}"
+            msg += f"\n├ <b>Type</b>  {mime_type}"
             if mime_type == "Folder":
-                msg += f"\n┠ <b>SubFolders</b> → {folders}"
-                msg += f"\n┠ <b>Files</b> → {files}"
+                msg += f"\n├ <b>SubFolders</b>  {folders}"
+                msg += f"\n├ <b>Files</b>  {files}"
 
             multi_link_msg = ""
             multi_links = []
@@ -861,12 +859,12 @@ class TaskListener(TaskConfig):
                 button = buttons.build_menu(2)
             else:
                 if not multi_link_msg:
-                    msg += f"\n┃\n┠ Path: <code>{rclone_path}</code>"
+                    msg += f"\n├ Path: <code>{rclone_path}</code>"
                 button = None
-            msg += f"\n┃\n┖ <b>Task By</b> → {self.tag}\n\n"
+            msg += f"\n└ <b>Task By</b>  {self.tag}\n\n"
             group_msg = (
                 msg
-                # msg + "〶 <b><u>Action Performed :</u></b>\n"
+                # msg + "// <b><u>Action Performed :</u></b>\n"
                 # "⋗ <i>Cloud link(s) have been sent to User PM</i>\n\n"
             )
 
@@ -947,18 +945,18 @@ class TaskListener(TaskConfig):
                 else self.link
             )
         )
-        name_info = f"<b><i>{escape(str(task_ref))}</i></b>\n│\n" if task_ref else ""
+        name_info = f"<b>{escape(str(task_ref))}</b>\n" if task_ref else ""
 
         cancellation = getattr(self, "cancellation_info", None)
         if cancellation and not is_limit:
             msg = (
-                f"{name_info}<b>🛑 Download Cancelled!</b>\n\n"
-                f"┎ <b>Cancelled by</b> → {escape(str(cancellation.get('actor', 'Unknown')))}\n"
-                f"┠ <b>Method</b> → {escape(str(cancellation.get('method', 'Not recorded')))}\n"
-                f"┠ <b>Task Size</b> → {get_readable_file_size(self.size)}\n"
-                f"┠ <b>Time Taken</b> → {get_readable_time(time() - self.message.date.timestamp())}\n"
-                f"┠ <b>In / Out Mode</b> → {self.mode[0]} | {self.mode[1]}\n"
-                f"┖ <b>Task By</b> → {self.tag}"
+                f"<b>[ MONARCH // CLOUD ]</b>\n<b>DOWNLOAD CANCELLED</b>\n{name_info}"
+                f"├ <b>Cancelled by</b>  {escape(str(cancellation.get('actor', 'Unknown')))}\n"
+                f"├ <b>Method</b>  {escape(str(cancellation.get('method', 'Not recorded')))}\n"
+                f"├ <b>SIZE</b>  {get_readable_file_size(self.size)}\n"
+                f"├ <b>RUN</b>  {get_readable_time(time() - self.message.date.timestamp())}\n"
+                f"├ <b>MODE</b>  {self.mode[0]} → {self.mode[1]}\n"
+                f"└ <b>Task By</b>  {self.tag}"
             )
             LOGGER.info(
                 "Download cancelled: %s | By: %s | Via: %s",
@@ -968,19 +966,17 @@ class TaskListener(TaskConfig):
             )
         else:
             msg = (
-                f"""〶 <b><i><u>Limit Breached:</u></i></b>
+                f"""<b>[ MONARCH // CLOUD ]</b>\n<b>LIMIT BREACHED</b>
 
-{name_info}┎ <b>Task Size</b> → {get_readable_file_size(self.size)}
-┠ <b>In / Out Mode</b> → {self.mode[0]} | {self.mode[1]}
+{name_info}├ <b>SIZE</b>  {get_readable_file_size(self.size)}
+├ <b>MODE</b>  {self.mode[0]} → {self.mode[1]}
 {error}"""
                 if is_limit
-                else f"""{name_info}<i><b>〶 Download Stopped!</b></i>
-
-┎ <b>Due To</b> → {error_msg}
-┠ <b>Task Size</b> → {get_readable_file_size(self.size)}
-┠ <b>Time Taken</b> → {get_readable_time(time() - self.message.date.timestamp())}
-┠ <b>In / Out Mode</b> → {self.mode[0]} | {self.mode[1]}
-┖ <b>Task By</b> → {self.tag}"""
+                else f"""<b>[ MONARCH // CLOUD ]</b>\n<b>DOWNLOAD STOPPED</b>\n{name_info}├ <b>Due To</b>  {error_msg}
+├ <b>SIZE</b>  {get_readable_file_size(self.size)}
+├ <b>RUN</b>  {get_readable_time(time() - self.message.date.timestamp())}
+├ <b>MODE</b>  {self.mode[0]} → {self.mode[1]}
+└ <b>Task By</b>  {self.tag}"""
             )
 
         await send_message(self.message, msg, button)
@@ -1039,20 +1035,20 @@ class TaskListener(TaskConfig):
                 else self.link
             )
         )
-        task_info = f"<b><i>{escape(str(task_ref))}</i></b>\n│\n" if task_ref else ""
+        task_info = f"<b>{escape(str(task_ref))}</b>\n" if task_ref else ""
         cancellation = getattr(self, "cancellation_info", None)
         if cancellation:
             msg = (
-                f"{task_info}<b>🛑 Upload Cancelled!</b>\n\n"
-                f"┎ <b>Cancelled by</b> → {escape(str(cancellation.get('actor', 'Unknown')))}\n"
-                f"┠ <b>Method</b> → {escape(str(cancellation.get('method', 'Not recorded')))}\n"
-                f"┖ <b>Task By</b> → {self.tag}"
+                f"<b>[ MONARCH // CLOUD ]</b>\n<b>UPLOAD CANCELLED</b>\n{task_info}"
+                f"├ <b>Cancelled by</b>  {escape(str(cancellation.get('actor', 'Unknown')))}\n"
+                f"├ <b>Method</b>  {escape(str(cancellation.get('method', 'Not recorded')))}\n"
+                f"└ <b>Task By</b>  {self.tag}"
             )
         else:
             msg = (
-                f"{task_info}<b>❌ Upload Failed!</b>\n\n"
-                f"┎ <b>Reason</b> → {escape(str(error))}\n"
-                f"┖ <b>Task By</b> → {self.tag}"
+                f"<b>[ MONARCH // CLOUD ]</b>\n<b>UPLOAD FAILED</b>\n{task_info}"
+                f"├ <b>Reason</b>  {escape(str(error))}\n"
+                f"└ <b>Task By</b>  {self.tag}"
             )
         if not getattr(self, "batch_merged", False):
             await send_message(self.message, msg)

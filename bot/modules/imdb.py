@@ -52,7 +52,7 @@ LIST_ITEMS = 4
 
 async def imdb_search(_, message):
     if " " in message.text:
-        k = await send_message(message, "<i>Searching IMDB ...</i>")
+        k = await send_message(message, "<b>[ MONARCH // CLOUD ]</b>\n<b>IMDb SEARCH</b>\n<i>Searching IMDb…</i>")
         title = message.text.split(" ", 1)[1]
         user_id = message.from_user.id
         buttons = ButtonMaker()
@@ -80,7 +80,7 @@ async def imdb_search(_, message):
             "🚫 Close 🚫", f"imdb {user_id} close", style=ButtonStyle.DANGER
         )
         await edit_message(
-            k, "<b><i>Search Results found on IMDb.com</i></b>", buttons.build_menu(1)
+            k, "<b>[ MONARCH // CLOUD ]</b>\n<b>IMDb SEARCH</b>\nSearch Results found on IMDb.com", buttons.build_menu(1)
         )
     else:
         await send_message(

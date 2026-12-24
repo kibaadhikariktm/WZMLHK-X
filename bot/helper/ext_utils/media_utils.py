@@ -14,7 +14,7 @@ from langcodes import Language
 from ... import LOGGER, DOWNLOAD_DIR, threads, cores
 from ...core.config_manager import BinConfig
 from .bot_utils import sync_to_async
-from .media_runtime import run_media, probe, setting
+from .media_runtime import run_media, probe, setting, cpu_capacity
 from .files_utils import get_mime_type, is_archive, is_archive_split
 from .status_utils import time_to_seconds
 
@@ -775,10 +775,10 @@ class FFMpeg:
                     "-progress", "pipe:1",
                 ]
                 if plan:
-                    # Explicit input/output and filter limits. The existing
-                    # process gate is still used; custom=True below solely
-                    # preserves these stricter limits instead of replacing them
-                    # with a larger configured FFmpeg thread count.
+                    # Keep decoder/filter/audio thread counts low and limit
+                    # H.264 encoding to two threads when the dyno has capacity.
+                    # The existing process gate and custom=True preserve these
+                    # bounded choices on all retries, including recovery.
                     if recovery:
                         cmd[cmd.index("-loglevel") + 1] = "repeat+warning"
                         cmd += ["-max_error_rate", "0.01", "-abort_on", "empty_output_stream"]
@@ -788,6 +788,11 @@ class FFMpeg:
                     cmd += ["-threads", "1", "-filter_threads", "1",
                             "-filter_complex_threads", "1"]
                 cmd += ["-i", video_file, *maps, "-c", "copy"]
+                if plan:
+                    # Generic output defaults must precede stream overrides
+                    # because FFmpeg uses the last matching option.
+                    cmd += ["-threads", "1"]
+                video_threads = min(2, cpu_capacity()) if list(plan.values()).count("libx264") == 1 else 1
                 for index, encoder in sorted(plan.items()):
                     cmd += [f"-c:{index}", encoder]
                     if encoder == "aac":
@@ -800,14 +805,13 @@ class FFMpeg:
                             cmd += [f"-filter:{index}", "aresample=async=1:min_hard_comp=0.01"]
                     else:
                         cmd += [
-                            f"-preset:{index}", "veryfast", f"-crf:{index}", "23",
+                            f"-threads:{index}", str(video_threads),
+                            f"-preset:{index}", "superfast", f"-crf:{index}", "23",
                             f"-pix_fmt:{index}", "yuv420p",
                             # Pad only odd dimensions, no resolution reduction.
                             f"-filter:{index}", "pad=ceil(iw/2)*2:ceil(ih/2)*2",
                             f"-tune:{index}", "zerolatency",
                         ]
-                if plan:
-                    cmd += ["-threads", "1"]
                 if ext in ("mp4", "m4v", "mov"):
                     cmd += ["-movflags", "+faststart"]
                 cmd.append(staged)
@@ -817,6 +821,8 @@ class FFMpeg:
                              "video only; audio copied" if "libx264" in encoders else
                              "audio only; video copied")
                     LOGGER.info("MP4 fallback (%s): %s", label, video_file)
+                    if "libx264" in encoders:
+                        LOGGER.info("MP4 H.264 encoding: superfast, %s thread(s) per video stream", video_threads)
                     if timestamp_repair:
                         LOGGER.info("MP4 audio timestamp repair (streams %s): %s",
                                     ", ".join(map(str, sorted(timestamp_repair))), video_file)

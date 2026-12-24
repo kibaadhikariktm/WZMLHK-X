@@ -130,7 +130,7 @@ if __name__ == "__main__":
                 data=await mrt.probe(path)
                 return (round(float(data["format"]["duration"])),None,None)
             env=dict(run_media=mrt.run_media,ospath=os.path,time=time,
-                     get_media_info=info, probe=mrt.probe, re=__import__("re"),
+                     get_media_info=info, probe=mrt.probe, cpu_capacity=mrt.cpu_capacity, re=__import__("re"),
                      is_video_split=lambda _:False, _duration=lambda val:round(float(val or 0)), BinConfig=types.SimpleNamespace(FFMPEG_NAME="ffmpeg"),
                      LOGGER=__import__("logging").getLogger(__name__),
                      aiopath=types.SimpleNamespace(exists=AsyncMock(side_effect=os.path.exists)),
@@ -182,6 +182,7 @@ if __name__ == "__main__":
                     fallback=runner.call_args.args[0]
                     self.assertIn("aac",fallback)
                     self.assertNotIn("libx264",fallback)
+                    self.assertFalse(any(v.startswith("-threads:") for v in fallback))
                     self.assertTrue(runner.call_args.kwargs["custom"])
                     self.assertEqual([fallback[i+1] for i,v in enumerate(fallback) if v=="-threads"],["1","1"])
                 self.assertEqual(audio_fixed,str(mixed.with_suffix(".mp4")))
@@ -210,12 +211,22 @@ if __name__ == "__main__":
                                 "-f","lavfi","-i","anullsrc=r=44100:cl=stereo","-t","2",
                                 "-map","1:a","-map","0:v","-c:v","wmv2","-threads","1","-c:a","wmav2",str(legacy)],check=True)
                 legacy_original=legacy.read_bytes()
-                with patch.object(ffmpeg,"_run",wraps=ffmpeg._run) as runner:
-                    video_fixed=await ffmpeg.convert_video(str(legacy),"mp4")
-                    self.assertEqual(runner.await_count,2)
-                    fallback=runner.call_args.args[0]
-                    self.assertIn("libx264",fallback)
-                    self.assertIn("aac",fallback)
+                for capacity, expected in [(1,"1"),(2,"2"),(16,"2")]:
+                    with patch.dict(env,cpu_capacity=lambda:capacity), patch.object(ffmpeg,"_run",wraps=ffmpeg._run) as runner:
+                        video_fixed=await ffmpeg.convert_video(str(legacy),"mp4")
+                        self.assertTrue(video_fixed)
+                        self.assertEqual(runner.await_count,2)
+                        fallback=runner.call_args.args[0]
+                        self.assertIn("libx264",fallback)
+                        self.assertIn("aac",fallback)
+                        self.assertEqual(fallback[fallback.index("-preset:1")+1],"superfast")
+                        self.assertEqual(fallback[fallback.index("-threads:1")+1],expected)
+                        self.assertEqual([fallback[i+1] for i,v in enumerate(fallback) if v=="-threads"],["1","1"])
+                        actual=mrt.command_for_media(fallback,custom=True)
+                        self.assertEqual(actual[actual.index("-threads:1")+1],expected)
+                        self.assertLess(max(i for i,v in enumerate(actual) if v=="-threads"),actual.index("-threads:1"))
+                    if capacity!=16:
+                        Path(video_fixed).unlink()
                 self.assertEqual(video_fixed,str(legacy.with_suffix(".mp4")))
                 self.assertCountEqual([x["codec_name"] for x in (await mrt.probe(video_fixed))["streams"]],["h264","aac"])
                 self.assertEqual(legacy.read_bytes(),legacy_original)
@@ -308,13 +319,15 @@ if __name__ == "__main__":
                     f.seek(int(packet_positions[1])+900)
                     f.write(random.Random(0).randbytes(600))
                 before=damaged.read_bytes()
-                with patch.object(ffmpeg,"_run",wraps=ffmpeg._run) as runner:
+                with patch.dict(env,cpu_capacity=lambda:2), patch.object(ffmpeg,"_run",wraps=ffmpeg._run) as runner:
                     recovered=await ffmpeg.convert_video(str(damaged),"mp4")
                     self.assertTrue(recovered)
                     self.assertEqual(runner.await_count,3)
                     cmd=runner.call_args.args[0]
                     self.assertNotIn("-xerror",cmd)
                     self.assertIn("-max_error_rate",cmd)
+                    self.assertEqual(cmd[cmd.index("-threads:1")+1],"2")
+                    self.assertEqual(cmd[cmd.index("-preset:1")+1],"superfast")
                     self.assertIn("aresample=async=1:min_hard_comp=0.01",cmd)
                 self.assertEqual(damaged.read_bytes(),before)
                 subprocess.run(["ffmpeg","-v","error","-xerror","-i",recovered,"-f","null","-"],check=True)

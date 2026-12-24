@@ -712,9 +712,9 @@ class ConversionTests(unittest.IsolatedAsyncioTestCase):
             self.skipTest("Requires Linux and FFmpeg")
         src=ROOT/"bot/helper/ext_utils/media_utils.py"
         cls=next(n for n in ast.parse(src.read_text()).body if isinstance(n,ast.ClassDef) and n.name=="FFMpeg")
-        from bot.helper.ext_utils.media_runtime import run_media, probe, cpu_capacity
+        from bot.helper.ext_utils.media_runtime import run_media, probe, cpu_capacity, setting
         import re
-        env=dict(run_media=run_media, probe=probe, cpu_capacity=cpu_capacity,
+        env=dict(run_media=run_media, probe=probe, cpu_capacity=cpu_capacity, setting=setting,
             re=re, is_video_split=lambda _:False, _duration=lambda val:round(float(val or 0)),
             ospath=os.path, time=time, get_media_info=AsyncMock(return_value=(2,None,None)),
             cores=min(os.sched_getaffinity(0)), threads=1, BinConfig=types.SimpleNamespace(FFMPEG_NAME="ffmpeg"),

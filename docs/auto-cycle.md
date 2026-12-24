@@ -88,9 +88,10 @@ formats pass through unchanged. The regular FFmpeg helper tries stream copy firs
 For an MP4 target, automatic fallback applies to all input video formats (MKV,
 VOB, WMV, AVI, MOV, etc.) without any extra configuration: incompatible audio is
 converted to AAC and incompatible/known legacy video to H.264 using the
-superfast preset, up to four video encoding threads and up to two video decoding
-threads (limited by detected CPU capacity). Audio and filter thread limits stay
-at one. Multiple video streams use one encoding/decoding thread each. If FFmpeg
+superfast preset. Video encoding and decoding default to four and two threads;
+set FFMPEG_VIDEO_ENCODER_THREADS and FFMPEG_VIDEO_DECODER_THREADS to adjust
+these limits (1–64, capped by detected CPU capacity). Audio and filter thread
+limits stay at one. Multiple video streams use one encoding/decoding thread each. If FFmpeg
 rejects backward timestamps during AAC encoding,
 retry with audio timestamp compensation on the affected stream only. DVD
 navigation packets are omitted to allow standalone

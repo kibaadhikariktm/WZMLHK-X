@@ -12,6 +12,11 @@ dependency upgrades, but install new requirements when updating the code.
 - FFMPEG_THREADS=1, FFMPEG_FILTER_THREADS=1: regular FFmpeg commands use
   low thread counts. Explicit custom FFmpeg thread arguments keep their meaning.
   Increase to 2 if conversions are too slow and the dyno has CPU/RAM headroom.
+- FFMPEG_VIDEO_ENCODER_THREADS=4, FFMPEG_VIDEO_DECODER_THREADS=2: explicit MP4
+  conversion uses these only when H.264 video encoding is necessary. Both are
+  bounded to 1–64 and detected CPU capacity; multiple encoded video streams
+  remain single-threaded per stream. Try 6/2 or 8/2 only with RAM headroom.
+  Remux and audio-only conversion are unaffected.
 - FFMPEG_MAX_PARALLEL=1: shared FFmpeg worker limit for built-in media
   operations, not for unrelated torrent or Telegram transfers.
 - FFPROBE_MAX_PARALLEL=1, FFPROBE_CACHE_SIZE=32: independent probe lane and

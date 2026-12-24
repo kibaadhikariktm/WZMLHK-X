@@ -778,8 +778,8 @@ class FFMpeg:
                 # Scale only a single video being transcoded. For multi-video
                 # files retain one encoder/decoder thread per video stream.
                 capacity = cpu_capacity() if len(video_indices) == 1 else 1
-                video_threads = min(4, capacity)
-                decode_threads = min(2, capacity)
+                video_threads = min(setting("FFMPEG_VIDEO_ENCODER_THREADS", 4), capacity)
+                decode_threads = min(setting("FFMPEG_VIDEO_DECODER_THREADS", 2), capacity)
                 if plan:
                     # Audio and filters keep the one-thread default. The
                     # process gate and explicit options still apply to retries,

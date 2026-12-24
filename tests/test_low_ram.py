@@ -130,7 +130,7 @@ if __name__ == "__main__":
                 data=await mrt.probe(path)
                 return (round(float(data["format"]["duration"])),None,None)
             env=dict(run_media=mrt.run_media,ospath=os.path,time=time,
-                     get_media_info=info, probe=mrt.probe, cpu_capacity=mrt.cpu_capacity, re=__import__("re"),
+                     get_media_info=info, probe=mrt.probe, setting=mrt.setting, cpu_capacity=mrt.cpu_capacity, re=__import__("re"),
                      is_video_split=lambda _:False, _duration=lambda val:round(float(val or 0)), BinConfig=types.SimpleNamespace(FFMPEG_NAME="ffmpeg"),
                      LOGGER=__import__("logging").getLogger(__name__),
                      aiopath=types.SimpleNamespace(exists=AsyncMock(side_effect=os.path.exists)),
@@ -211,8 +211,17 @@ if __name__ == "__main__":
                                 "-f","lavfi","-i","anullsrc=r=44100:cl=stereo","-t","2",
                                 "-map","1:a","-map","0:v","-c:v","wmv2","-threads","1","-c:a","wmav2",str(legacy)],check=True)
                 legacy_original=legacy.read_bytes()
-                for capacity, expected in [(1,"1"),(2,"2"),(3,"3"),(4,"4"),(8,"4"),(16,"4")]:
-                    with patch.dict(env,cpu_capacity=lambda:capacity), patch.object(ffmpeg,"_run",wraps=ffmpeg._run) as runner:
+                thread_cases = [
+                    (1, {}, 1, 1), (2, {}, 2, 2), (3, {}, 3, 2),
+                    (4, {}, 4, 2), (8, {}, 4, 2),
+                    (8, {"FFMPEG_VIDEO_ENCODER_THREADS": 6, "FFMPEG_VIDEO_DECODER_THREADS": 3}, 6, 3),
+                    (8, {"FFMPEG_VIDEO_ENCODER_THREADS": 16, "FFMPEG_VIDEO_DECODER_THREADS": 16}, 8, 8),
+                    (8, {"FFMPEG_VIDEO_ENCODER_THREADS": 0, "FFMPEG_VIDEO_DECODER_THREADS": -2}, 1, 1),
+                    (8, {"FFMPEG_VIDEO_ENCODER_THREADS": "invalid", "FFMPEG_VIDEO_DECODER_THREADS": None}, 4, 2),
+                    (16, {}, 4, 2),
+                ]
+                for case_idx, (capacity, settings, expected_enc, expected_dec) in enumerate(thread_cases):
+                    with patch.dict(config.Config.__dict__, settings), patch.dict(env,cpu_capacity=lambda:capacity), patch.object(ffmpeg,"_run",wraps=ffmpeg._run) as runner:
                         video_fixed=await ffmpeg.convert_video(str(legacy),"mp4")
                         self.assertTrue(video_fixed)
                         self.assertEqual(runner.await_count,2)
@@ -225,15 +234,15 @@ if __name__ == "__main__":
                         input_opts=actual[:actual.index("-i")]
                         output_opts=actual[actual.index("-i")+2:]
                         # Input and output index 1 here is video, 0 is audio.
-                        if capacity==1:
+                        if expected_dec==1:
                             self.assertNotIn("-threads:1",input_opts)
                         else:
-                            self.assertEqual(input_opts[input_opts.index("-threads:1")+1],"2")
+                            self.assertEqual(input_opts[input_opts.index("-threads:1")+1],str(expected_dec))
                             self.assertLess(input_opts.index("-threads"),input_opts.index("-threads:1"))
                         self.assertNotIn("-threads:0",actual)
-                        self.assertEqual(output_opts[output_opts.index("-threads:1")+1],expected)
+                        self.assertEqual(output_opts[output_opts.index("-threads:1")+1],str(expected_enc))
                         self.assertLess(output_opts.index("-threads"),output_opts.index("-threads:1"))
-                    if capacity!=16:
+                    if case_idx!=len(thread_cases)-1:
                         Path(video_fixed).unlink()
                 self.assertEqual(video_fixed,str(legacy.with_suffix(".mp4")))
                 self.assertCountEqual([x["codec_name"] for x in (await mrt.probe(video_fixed))["streams"]],["h264","aac"])
@@ -391,7 +400,7 @@ if __name__ == "__main__":
                 multiple_video=Path(d,"multiple-video.mkv")
                 subprocess.run(["ffmpeg","-v","error","-i",str(legacy),
                                 "-map","0:v","-map","0:v","-map","0:a","-c","copy",str(multiple_video)],check=True)
-                with patch.dict(env,cpu_capacity=lambda:8), patch.object(ffmpeg,"_run",wraps=ffmpeg._run) as runner:
+                with patch.dict(config.Config.__dict__, FFMPEG_VIDEO_ENCODER_THREADS=8, FFMPEG_VIDEO_DECODER_THREADS=8), patch.dict(env,cpu_capacity=lambda:8), patch.object(ffmpeg,"_run",wraps=ffmpeg._run) as runner:
                     multiple_fixed=await ffmpeg.convert_video(str(multiple_video),"mp4")
                     self.assertTrue(multiple_fixed)
                     cmd=runner.call_args.args[0]

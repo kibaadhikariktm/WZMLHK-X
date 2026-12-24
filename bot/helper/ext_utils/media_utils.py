@@ -660,6 +660,55 @@ class FFMpeg:
                 return False
         return True
 
+    @staticmethod
+    def _recovered_mp4_valid(source, result, streams, stderr):
+        """Extra safeguards for the single tolerant video retry only."""
+        from math import isfinite
+        # FFmpeg counts failed decodes separately from flagged output frames.
+        # repeat+warning prevents repeated messages from being collapsed.
+        if (len(stderr.encode()) >= 60 * 1024
+                or stderr.lower().count("corrupt decoded frame") > 3
+                or re.search(r"non[- ]monoton|error muxing|error writing|"
+                             r"input/output error|no space left|disk quota|"
+                             r"permission denied|read-only file system|truncat"
+                             r"|error during demuxing|error submitting a packet to the muxer",
+                             stderr, re.I)):
+            return False
+
+        def av_tracks(items):
+            return [t for t in items if t.get("codec_type") in ("video", "audio")
+                    and not (t.get("disposition") or {}).get("attached_pic")]
+
+        before = av_tracks(streams)
+        after = av_tracks(result.get("streams", []))
+        if not before or len(before) != len(after):
+            return False
+        try:
+            total = float(source["format"]["duration"])
+            if not isfinite(total) or total <= 0:
+                return False
+            # Compare individual tracks, since a complete video can mask
+            # truncated audio (and vice versa) in the container duration.
+            offsets = []
+            for old, new in zip(before, after):
+                if old["codec_type"] != new["codec_type"]:
+                    return False
+                expected = float(old.get("duration") or total)
+                actual = float(new["duration"])
+                if not all(isfinite(n) and n > 0 for n in (expected, actual)):
+                    return False
+                if abs(actual - expected) > min(1.5, max(0.25, expected * 0.01)):
+                    return False
+                if int(new["nb_frames"]) <= 0:
+                    return False
+                offset = float(new["start_time"]) - float(old.get("start_time", 0))
+                if not isfinite(offset):
+                    return False
+                offsets.append(offset)
+            return max(offsets) - min(offsets) <= 0.25
+        except (KeyError, ValueError, TypeError, OverflowError):
+            return False
+
     async def convert_video(self, video_file, ext, retry=False):
         """Remux first; automatically repair incompatible codecs for any MP4 target."""
         from os import link, unlink
@@ -705,9 +754,9 @@ class FFMpeg:
         timestamp_repair = set()
         codec_retries = 0
         stderr = ""
-        # Keep the existing two codec-plan retries, with room for a targeted
-        # audio timestamp repair. Bound total attempts to four per MP4.
-        max_attempts = 4 if ext == "mp4" else 1
+        # Reserve the last slot exclusively for one video recovery attempt.
+        recovery = False
+        max_attempts = 5 if ext == "mp4" else 1
         with TemporaryDirectory(prefix=".remux-", dir=ospath.dirname(video_file) or ".") as temp:
             staged = ospath.join(temp, f"output.{ext}")
             for attempt in range(max_attempts):
@@ -730,7 +779,13 @@ class FFMpeg:
                     # process gate is still used; custom=True below solely
                     # preserves these stricter limits instead of replacing them
                     # with a larger configured FFmpeg thread count.
-                    cmd += ["-xerror", "-threads", "1", "-filter_threads", "1",
+                    if recovery:
+                        cmd[cmd.index("-loglevel") + 1] = "repeat+warning"
+                        cmd += ["-max_error_rate", "0.01", "-abort_on", "empty_output_stream"]
+                        LOGGER.warning("MP4 video recovery: retrying after a corrupt frame: %s", video_file)
+                    else:
+                        cmd += ["-xerror"]
+                    cmd += ["-threads", "1", "-filter_threads", "1",
                             "-filter_complex_threads", "1"]
                 cmd += ["-i", video_file, *maps, "-c", "copy"]
                 for index, encoder in sorted(plan.items()):
@@ -782,14 +837,19 @@ class FFMpeg:
                         legacy = {i: "libx264" for i, stream in enumerate(streams)
                                   if self._mp4_legacy_video(stream) and i not in plan}
                         if legacy:
-                            if attempt == max_attempts - 1 or codec_retries >= 2:
+                            if recovery or attempt >= 3 or codec_retries >= 2:
                                 stderr = "Legacy video still requires conversion."
                                 break
                             plan.update(legacy)
                             codec_retries += 1
                             continue
-                        if not self._mp4_validate(source_meta, await probe(staged), streams, plan):
+                        result_meta = await probe(staged)
+                        if not self._mp4_validate(source_meta, result_meta, streams, plan):
                             stderr = "Output stream/duration validation failed."
+                            break
+                        if recovery and not self._recovered_mp4_valid(
+                                source_meta, result_meta, streams, stderr):
+                            stderr = "Recovered MP4 failed damage or track timing checks."
                             break
                         if self._listener.is_cancelled:
                             return False
@@ -798,13 +858,29 @@ class FFMpeg:
                     except OSError as exc:
                         LOGGER.warning(f"Could not publish remux: {output}: {exc}")
                         return False
-                    if plan:
+                    if recovery:
+                        LOGGER.warning("MP4 recovery succeeded, possible visual artifacts: %s", output)
+                    elif plan:
                         LOGGER.info("MP4 codec fallback succeeded: %s", output)
                     return output
-                if ext != "mp4" or attempt == max_attempts - 1:
+                if ext != "mp4" or recovery or code <= 0:
                     break
                 if re.search(r"No space left on device|Disk quota exceeded|Input/output error|Permission denied|Read-only file system",
                              stderr, re.I):
+                    break
+                # Only relax strict decoding after a confirmed corrupt frame
+                # from a video stream already selected for H.264 encoding.
+                damaged = re.search(r"\[vist#0:(\d+)\b[^\n]*?corrupt decoded frame", stderr, re.I)
+                if damaged and any(
+                    enc == "libx264" and streams[i].get("index") == int(damaged[1])
+                    for i, enc in plan.items()
+                ):
+                    recovery = True
+                    # Keep previously repaired audio and handle DTS errors
+                    # that an early decoder failure might have hidden.
+                    timestamp_repair.update(i for i, enc in plan.items() if enc == "aac")
+                    continue
+                if attempt >= 3:
                     break
                 # An explicit backward-DTS error from a re-encoded AAC stream
                 # warrants one repair for that stream, not a relaxed -xerror

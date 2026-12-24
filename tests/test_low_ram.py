@@ -294,6 +294,68 @@ if __name__ == "__main__":
                 await selector_env["convert_media"](normal,d,"test")
                 selected.assert_awaited_once_with(str(vob),"mp4")
 
+                # FFmpeg 7.1 WMV fixture with one damaged packet, audio first.
+                import random
+                from copy import deepcopy
+                damaged=Path(d,"damaged.wmv")
+                subprocess.run(["ffmpeg","-v","error","-f","lavfi","-i","testsrc2=s=320x240:d=6",
+                                "-f","lavfi","-i","anullsrc=r=44100:cl=stereo","-t","6",
+                                "-map","1:a","-map","0:v","-c:a","wmav2","-c:v","wmv2",
+                                "-threads","1",str(damaged)],check=True)
+                packet_positions=subprocess.check_output(["ffprobe","-v","error","-select_streams","v",
+                    "-show_entries","packet=pos","-of","csv=p=0",str(damaged)],text=True).splitlines()
+                with damaged.open("r+b") as f:
+                    f.seek(int(packet_positions[1])+900)
+                    f.write(random.Random(0).randbytes(600))
+                before=damaged.read_bytes()
+                with patch.object(ffmpeg,"_run",wraps=ffmpeg._run) as runner:
+                    recovered=await ffmpeg.convert_video(str(damaged),"mp4")
+                    self.assertTrue(recovered)
+                    self.assertEqual(runner.await_count,3)
+                    cmd=runner.call_args.args[0]
+                    self.assertNotIn("-xerror",cmd)
+                    self.assertIn("-max_error_rate",cmd)
+                    self.assertIn("aresample=async=1:min_hard_comp=0.01",cmd)
+                self.assertEqual(damaged.read_bytes(),before)
+                subprocess.run(["ffmpeg","-v","error","-xerror","-i",recovered,"-f","null","-"],check=True)
+                old=await mrt.probe(damaged)
+                new=await mrt.probe(recovered)
+                check=ffmpeg._recovered_mp4_valid
+                self.assertTrue(check(old,new,old["streams"],"corrupt decoded frame"))
+                self.assertFalse(check(old,new,old["streams"],"corrupt decoded frame\n"*4))
+                for index,key,value in [(0,"duration","3.0"),(1,"duration","2.5"),
+                                         (0,"start_time","1.2"),(1,"nb_frames","0")]:
+                    altered=deepcopy(new)
+                    altered["streams"][index][key]=value
+                    self.assertFalse(check(old,altered,old["streams"],""))
+                Path(recovered).unlink()
+                # Production WMV3 log order: codec, audio time, video decode.
+                failures=[(1,b"Could not find tag for codec wmav2 in stream #0"),
+                          (1,b"[aost#0:0/aac @ 0x1] Non-monotonic DTS; previous: 7173, current: 6130"),
+                          (183,b"[vist#0:1/wmv3 @ 0x1] [dec:wmv3 @ 0x2] corrupt decoded frame")]
+                async def staged_errors(cmd, **kwargs):
+                    if failures:
+                        return failures.pop(0)
+                    return await real_convert(cmd,**kwargs)
+                real_convert=ffmpeg._run
+                with patch.object(ffmpeg,"_run",side_effect=staged_errors) as runner:
+                    recovered=await ffmpeg.convert_video(str(damaged),"mp4")
+                    self.assertTrue(recovered)
+                    self.assertEqual(runner.await_count,4)
+                    self.assertIn("aresample=async=1:min_hard_comp=0.01",runner.call_args.args[0])
+                Path(recovered).unlink()
+                for failure in [(69,b"Decode error rate exceeded"),(-9,b"Cancelled")]:
+                    listener.is_cancelled=False
+                    with patch.object(ffmpeg,"_run",side_effect=[
+                            (1,b"Could not find tag for codec wmav2 in stream #0"),
+                            (183,b"[vist#0:1/wmv3 @ 0x1] [dec:wmv3 @ 0x2] corrupt decoded frame"),
+                            failure]) as runner:
+                        self.assertFalse(await ffmpeg.convert_video(str(damaged),"mp4"))
+                        self.assertEqual(runner.await_count,3)
+                        self.assertEqual(damaged.read_bytes(),before)
+                        self.assertFalse(damaged.with_suffix(".mp4").exists())
+                listener.is_cancelled=False
+
                 # Real overlapping WMV audio timestamps: the old AAC/H.264
                 # fallback aborts with the same FFmpeg 7.x non-monotonic DTS
                 # error reported in production. The third attempt repairs only

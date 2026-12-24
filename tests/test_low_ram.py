@@ -120,7 +120,7 @@ if __name__ == "__main__":
                 self.assertTrue(p.is_file())
                 self.assertFalse(any(x.name.startswith(".sample-") for x in Path(d).iterdir()))
 
-        async def test_remux_only(self):
+        async def test_smart_mp4_conversion(self):
             if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
                 self.skipTest("FFmpeg unavailable")
             src=ROOT/"bot/helper/ext_utils/media_utils.py"
@@ -130,7 +130,8 @@ if __name__ == "__main__":
                 data=await mrt.probe(path)
                 return (round(float(data["format"]["duration"])),None,None)
             env=dict(run_media=mrt.run_media,ospath=os.path,time=time,
-                     get_media_info=info, BinConfig=types.SimpleNamespace(FFMPEG_NAME="ffmpeg"),
+                     get_media_info=info, probe=mrt.probe, re=__import__("re"),
+                     is_video_split=lambda _:False, _duration=lambda val:round(float(val or 0)), BinConfig=types.SimpleNamespace(FFMPEG_NAME="ffmpeg"),
                      LOGGER=__import__("logging").getLogger(__name__),
                      aiopath=types.SimpleNamespace(exists=AsyncMock(side_effect=os.path.exists)),
                      time_to_seconds=lambda t:float(t.split(":")[-1]))
@@ -169,6 +170,175 @@ if __name__ == "__main__":
                     self.assertEqual(runner.await_count,1)
                 self.assertEqual(unsupported.read_bytes(),data)
                 self.assertFalse(unsupported.with_suffix(".mp4").exists())
+                # H.264 + WMA: repair only the audio, and keep the video stream.
+                mixed = Path(d, "mixed.mkv")
+                subprocess.run(["ffmpeg","-v","error","-f","lavfi","-i","testsrc2=s=160x120:d=2",
+                                "-f","lavfi","-i","anullsrc=r=44100:cl=stereo","-t","2",
+                                "-c:v","libx264","-threads","1","-c:a","wmav2",str(mixed)],check=True)
+                mixed_original = mixed.read_bytes()
+                with patch.object(ffmpeg,"_run",wraps=ffmpeg._run) as runner:
+                    audio_fixed = await ffmpeg.convert_video(str(mixed),"mp4")
+                    self.assertEqual(runner.await_count,2)
+                    fallback=runner.call_args.args[0]
+                    self.assertIn("aac",fallback)
+                    self.assertNotIn("libx264",fallback)
+                    self.assertTrue(runner.call_args.kwargs["custom"])
+                    self.assertEqual([fallback[i+1] for i,v in enumerate(fallback) if v=="-threads"],["1","1"])
+                self.assertEqual(audio_fixed,str(mixed.with_suffix(".mp4")))
+                self.assertEqual([x["codec_name"] for x in (await mrt.probe(audio_fixed))["streams"]],["h264","aac"])
+                self.assertEqual(mixed.read_bytes(),mixed_original)
+                # Mixed tracks: the pre-existing AAC and H.264 streams must still
+                # use packet copy even when another audio track needs conversion.
+                multi = Path(d, "multi.mkv")
+                subprocess.run(["ffmpeg","-v","error","-i",str(source),"-i",str(mixed),
+                                "-map","0:v","-map","0:a","-map","1:a","-c","copy",str(multi)],check=True)
+                with patch.object(config.Config,"FFMPEG_THREADS",8):
+                    with patch.object(ffmpeg,"_run",wraps=ffmpeg._run) as runner:
+                        mult_fixed=await ffmpeg.convert_video(str(multi),"mp4")
+                        fallback=runner.call_args.args[0]
+                        self.assertIn("-c:2",fallback)
+                        self.assertNotIn("-c:0",fallback)
+                        self.assertNotIn("-c:1",fallback)
+                        actual=mrt.command_for_media(fallback,custom=True)
+                        self.assertEqual([actual[i+1] for i,a in enumerate(actual) if a=="-threads"],["1","1"])
+                self.assertTrue(mult_fixed)
+                self.assertEqual([x["codec_name"] for x in (await mrt.probe(mult_fixed))["streams"]],["h264","aac","aac"])
+
+                # Real WMV: verify the H.264/AAC fallback and original preservation.
+                legacy=Path(d,"legacy.wmv")
+                subprocess.run(["ffmpeg","-v","error","-f","lavfi","-i","testsrc2=s=160x120:d=2",
+                                "-f","lavfi","-i","anullsrc=r=44100:cl=stereo","-t","2",
+                                "-map","1:a","-map","0:v","-c:v","wmv2","-threads","1","-c:a","wmav2",str(legacy)],check=True)
+                legacy_original=legacy.read_bytes()
+                with patch.object(ffmpeg,"_run",wraps=ffmpeg._run) as runner:
+                    video_fixed=await ffmpeg.convert_video(str(legacy),"mp4")
+                    self.assertEqual(runner.await_count,2)
+                    fallback=runner.call_args.args[0]
+                    self.assertIn("libx264",fallback)
+                    self.assertIn("aac",fallback)
+                self.assertEqual(video_fixed,str(legacy.with_suffix(".mp4")))
+                self.assertCountEqual([x["codec_name"] for x in (await mrt.probe(video_fixed))["streams"]],["h264","aac"])
+                self.assertEqual(legacy.read_bytes(),legacy_original)
+
+                # Actual DVD VOB: DVD navigation data must not prevent MP4
+                # conversion, and MPEG-2 video becomes H.264 even though the
+                # MP4 muxer accepts it. Retain audio and the source VOB.
+                vob=Path(d,"dvd.vob")
+                subprocess.run(["ffmpeg","-v","error","-f","lavfi","-i","testsrc2=s=160x120:d=2",
+                                "-f","lavfi","-i","anullsrc=r=48000:cl=stereo","-t","2",
+                                "-c:v","mpeg2video","-threads","1","-c:a","ac3","-f","dvd",str(vob)],check=True)
+                vob_original=vob.read_bytes()
+                self.assertIn("dvd_nav_packet",[x["codec_name"] for x in (await mrt.probe(vob))["streams"]])
+                with patch.object(ffmpeg,"_run",wraps=ffmpeg._run) as runner:
+                    vob_fixed=await ffmpeg.convert_video(str(vob),"mp4")
+                    self.assertEqual(runner.await_count,2)
+                    fallback=runner.call_args.args[0]
+                    self.assertIn("-0:0",fallback)
+                    self.assertIn("-c:0",fallback)
+                    self.assertIn("libx264",fallback)
+                self.assertEqual(vob_fixed,str(vob.with_suffix(".mp4")))
+                self.assertCountEqual([x["codec_name"] for x in (await mrt.probe(vob_fixed))["streams"]],["h264","ac3"])
+                self.assertEqual(vob.read_bytes(),vob_original)
+
+                # Compatible MOV and incompatible FLV demonstrate that the
+                # behavior depends on codecs, not the source extension.
+                mov=Path(d,"clip-mov.mov")
+                subprocess.run(["ffmpeg","-v","error","-i",str(source),"-map","0","-c","copy",str(mov)],check=True)
+                with patch.object(ffmpeg,"_run",wraps=ffmpeg._run) as runner:
+                    mov_fixed=await ffmpeg.convert_video(str(mov),"mp4")
+                    self.assertEqual(runner.await_count,1)
+                self.assertTrue(mov_fixed)
+                flv=Path(d,"flash.flv")
+                subprocess.run(["ffmpeg","-v","error","-f","lavfi","-i","testsrc2=s=160x120:d=2",
+                                "-f","lavfi","-i","anullsrc=r=44100:cl=stereo","-t","2",
+                                "-c:v","flv1","-threads","1","-c:a","mp3",str(flv)],check=True)
+                with patch.object(ffmpeg,"_run",wraps=ffmpeg._run) as runner:
+                    flv_fixed=await ffmpeg.convert_video(str(flv),"mp4")
+                    self.assertEqual(runner.await_count,2)
+                    self.assertIn("libx264",runner.call_args.args[0])
+                self.assertTrue(flv_fixed)
+                self.assertCountEqual([x["codec_name"] for x in (await mrt.probe(flv_fixed))["streams"]],["h264","mp3"])
+
+                # Exercise the actual normal-task conversion selector with
+                # real FFprobe data (even for files identified as generic binary
+                # by libmagic). All non-MP4 video formats must be considered,
+                # not only the old WMV extension; existing MP4s are skipped.
+                async def call(func,*args,**kwargs):
+                    return func(*args,**kwargs)
+                media_tree=ast.parse(src.read_text())
+                document_type=next(n for n in media_tree.body
+                                   if isinstance(n,ast.AsyncFunctionDef) and n.name=="get_document_type")
+                env.update(is_archive=lambda _:False,is_archive_split=lambda _:False,
+                           re_search=__import__("re").search, sync_to_async=call,
+                           get_mime_type=lambda _:"application/octet-stream")
+                exec(compile(ast.Module(body=[document_type],type_ignores=[]),str(src),"exec"),env)
+                common=ROOT/"bot/helper/common.py"
+                convert_media=next(n for n in ast.walk(ast.parse(common.read_text()))
+                                   if isinstance(n,ast.AsyncFunctionDef) and n.name=="convert_media")
+                selected=AsyncMock(return_value=False)
+                selector_env=dict(ospath=os.path,walk=os.walk,sync_to_async=call,
+                                  get_document_type=env["get_document_type"],
+                                  FFMpeg=lambda _:types.SimpleNamespace(convert_video=selected),
+                                  task_dict={},task_dict_lock=asyncio.Lock(),cpu_eater_lock=asyncio.Lock(),
+                                  FFmpegStatus=lambda *args:None,LOGGER=env["LOGGER"],
+                                  get_path_size=AsyncMock(return_value=1))
+                exec(compile(ast.Module(body=[convert_media],type_ignores=[]),str(common),"exec"),selector_env)
+                normal=types.SimpleNamespace(convert_video="mp4",convert_audio=False,is_file=False,
+                                             mid=1,proceed_count=0,size=1)
+                await selector_env["convert_media"](normal,d,"test")
+                self.assertCountEqual([Path(c.args[0]).suffix for c in selected.call_args_list],
+                                      [".mkv",".mkv",".mkv",".mkv",".wmv",".vob",".mov",".flv"])
+                self.assertTrue(all(c.args[1]=="mp4" for c in selected.call_args_list))
+                selected.reset_mock()
+                normal.convert_video="mp4 + vob"
+                await selector_env["convert_media"](normal,d,"test")
+                selected.assert_awaited_once_with(str(vob),"mp4")
+
+                Path(audio_fixed).unlink()
+
+                # Never trigger fallback for disk errors or a cancelled command.
+                for message,code in [(b"No space left on device",1),(b"Cancelled",-9)]:
+                    listener.is_cancelled=False
+                    with patch.object(ffmpeg,"_run",new=AsyncMock(return_value=(code,message))) as runner:
+                        self.assertFalse(await ffmpeg.convert_video(str(mixed),"mp4"))
+                        self.assertEqual(runner.await_count,1)
+                    self.assertFalse(mixed.with_suffix(".mp4").exists())
+                    self.assertEqual(mixed.read_bytes(),mixed_original)
+                self.assertTrue(listener.is_cancelled)
+                # Cancel during fallback, even when it has written a partial staged file.
+                listener.is_cancelled=False
+                def failed_then_cancel():
+                    count=0
+                    async def run(cmd, **kwargs):
+                        nonlocal count
+                        count+=1
+                        if count==1:
+                            return 1,b"Could not find tag for codec wmav2 in stream #1, codec not currently supported in container"
+                        Path(cmd[-1]).write_bytes(b"partial")
+                        listener.is_cancelled=True
+                        return -9,b"Cancelled"
+                    return run
+                with patch.object(ffmpeg,"_run",new=AsyncMock(side_effect=failed_then_cancel())) as runner:
+                    self.assertFalse(await ffmpeg.convert_video(str(mixed),"mp4"))
+                    self.assertEqual(runner.await_count,2)
+                self.assertFalse(mixed.with_suffix(".mp4").exists())
+                self.assertEqual(mixed.read_bytes(),mixed_original)
+                listener.is_cancelled=False
+                # A supposedly successful but unreadable/truncated MP4 cannot replace the source.
+                async def fake_success(cmd, **kwargs):
+                    Path(cmd[-1]).write_bytes(b"not an mp4")
+                    return 0,b""
+                with patch.object(ffmpeg,"_run",new=AsyncMock(side_effect=fake_success)):
+                    self.assertFalse(await ffmpeg.convert_video(str(mixed),"mp4"))
+                self.assertFalse(mixed.with_suffix(".mp4").exists())
+                self.assertEqual(mixed.read_bytes(),mixed_original)
+                # Other containers keep the original stream-copy-only behavior.
+                with patch.object(ffmpeg,"_run",wraps=ffmpeg._run) as runner:
+                    non_mp4=await ffmpeg.convert_video(str(legacy),"mkv")
+                    self.assertEqual(runner.await_count,1)
+                    self.assertEqual(runner.call_args.args[0][runner.call_args.args[0].index("-c")+1],"copy")
+                self.assertTrue(non_mp4)
+                self.assertCountEqual([x["codec_name"] for x in (await mrt.probe(non_mp4))["streams"]],["wmv2","wmav2"])
                 self.assertFalse(any(p.name.startswith(".remux-") for p in Path(d).iterdir()))
 
     class CacheTests(unittest.IsolatedAsyncioTestCase):

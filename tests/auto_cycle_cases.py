@@ -693,6 +693,8 @@ class ConversionTests(unittest.IsolatedAsyncioTestCase):
             rule=parse_conversion(args["-cv"])
             self.assertEqual(conversion_target("sample.MKV",rule),"mp4")
             self.assertIsNone(conversion_target("sample.webm",rule))
+        for ext in ("mkv", "vob", "wmv", "mov", "avi", "flv", "webm", "mpeg", "ts", "m2ts"):
+            self.assertEqual(conversion_target(f"a.{ext.upper()}",parse_conversion("mp4")), "mp4")
         self.assertIsNone(conversion_target("a.mp4",parse_conversion("mp4")))
         self.assertIsNone(conversion_target("a.mov",parse_conversion("mp4 - mov avi")))
         for bad in ("../mp4","mp4 +","mp4 mkv"):
@@ -710,8 +712,11 @@ class ConversionTests(unittest.IsolatedAsyncioTestCase):
             self.skipTest("Requires Linux and FFmpeg")
         src=ROOT/"bot/helper/ext_utils/media_utils.py"
         cls=next(n for n in ast.parse(src.read_text()).body if isinstance(n,ast.ClassDef) and n.name=="FFMpeg")
-        from bot.helper.ext_utils.media_runtime import run_media
-        env=dict(run_media=run_media, ospath=os.path, time=time, get_media_info=AsyncMock(return_value=(2,None,None)),
+        from bot.helper.ext_utils.media_runtime import run_media, probe
+        import re
+        env=dict(run_media=run_media, probe=probe,
+            re=re, is_video_split=lambda _:False, _duration=lambda val:round(float(val or 0)),
+            ospath=os.path, time=time, get_media_info=AsyncMock(return_value=(2,None,None)),
             cores=min(os.sched_getaffinity(0)), threads=1, BinConfig=types.SimpleNamespace(FFMPEG_NAME="ffmpeg"),
             create_subprocess_exec=asyncio.create_subprocess_exec, PIPE=asyncio.subprocess.PIPE,
             sleep=asyncio.sleep, wait_for=asyncio.wait_for, time_to_seconds=lambda t: float(t.split(":")[-1]),
@@ -743,6 +748,33 @@ class ConversionTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(attempt,1)
                 self.assertEqual(source.read_bytes(),original)
                 self.assertEqual(list(scratch.iterdir()),[])
+            # Real WMV fallback inside the Auto Cycle scratch directory. The
+            # torrent payload remains unchanged and retry staging is removed.
+            legacy=Path(d,"legacy.wmv")
+            subprocess.run(["ffmpeg","-v","error","-f","lavfi","-i","color=s=160x120:d=2",
+                "-f","lavfi","-i","anullsrc=r=44100:cl=stereo","-t","2",
+                "-map","1:a","-map","0:v","-c:a","wmav2","-c:v","wmv2","-threads","1",
+                str(legacy)],check=True)
+            legacy_original=legacy.read_bytes()
+            legacy_entry=dict(name="dir/legacy.wmv",index=3,size=len(legacy_original))
+            async with prepare_video(legacy_entry,legacy,scratch,parse_conversion("mp4"),set(),0,status) as (result,path):
+                self.assertEqual(result["name"],"dir/legacy.mp4")
+                self.assertCountEqual([stream["codec_name"] for stream in (await probe(path))["streams"]],
+                                      ["h264","aac"])
+                self.assertEqual(legacy.read_bytes(),legacy_original)
+            self.assertEqual(list(scratch.iterdir()),[])
+            vob=Path(d,"dvd.vob")
+            subprocess.run(["ffmpeg","-v","error","-f","lavfi","-i","color=s=160x120:d=2",
+                "-f","lavfi","-i","anullsrc=r=48000:cl=stereo","-t","2",
+                "-c:v","mpeg2video","-threads","1","-c:a","ac3","-f","dvd",str(vob)],check=True)
+            original_vob=vob.read_bytes()
+            vob_entry=dict(name="dir/dvd.vob",index=4,size=len(original_vob))
+            async with prepare_video(vob_entry,vob,scratch,parse_conversion("mp4"),set(),0,status) as (result,path):
+                self.assertEqual(result["name"],"dir/dvd.mp4")
+                self.assertCountEqual([stream["codec_name"] for stream in (await probe(path))["streams"]],
+                                      ["h264","ac3"])
+                self.assertEqual(vob.read_bytes(),original_vob)
+            self.assertEqual(list(scratch.iterdir()),[])
             mod.get_document_type.return_value=(False,True,False)
             async with prepare_video(entry,source,scratch,parse_conversion("mp4"),set(),0,status) as pair:
                 self.assertEqual(pair,(entry,source))

@@ -36,6 +36,7 @@ FFMPEG_CMDS = {}
 FFMPEG_THREADS = 1
 FFMPEG_FILTER_THREADS = 1
 FFMPEG_MAX_PARALLEL = 1
+# Only used by explicit video conversion to MP4 when stream copy is incompatible.
 FFPROBE_CACHE_SIZE = 32
 FFPROBE_MAX_PARALLEL = 1
 MAX_SCREENSHOTS = 64

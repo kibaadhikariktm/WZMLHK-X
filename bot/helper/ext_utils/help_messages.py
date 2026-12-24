@@ -71,7 +71,7 @@ For large torrents that exceed local disk space. Download a batch, upload it, re
 <code>/qbleech MAGNET -ac</code> — default 50 GiB
 <code>/qbleech MAGNET -ac 20</code> — preferred 20 GiB batch
 <code>/qbleech MAGNET -ac 1f</code> — one file at a time
-<code>/qbleech MAGNET -ac 20 -cv mp4</code> — lossless remux
+<code>/qbleech MAGNET -ac 20 -cv mp4</code> — smart MP4 conversion
 
 Numeric batch sizes: 1–9999 GiB; at most 64 files per batch (1f limits it to one). Available storage, reserved space and individual file sizes determine the actual batch. Reserve space for conversions/splitting.
 
@@ -113,7 +113,7 @@ Reply to a message or UTF-8 .txt file (up to 4 MiB), one link per line.
 <code>/leech -b :10</code> — first 10
 <code>/leech -b 10</code> — skip first 10
 <code>/leech -b 5:10</code> — links 6–10
-<code>/leech -b -cv mp4</code> — apply remux to all
+<code>/leech -b -cv mp4</code> — apply MP4 conversion to all
 
 Indexes start at 0; end is exclusive; blank lines are ignored. Exact duplicate lines are skipped. Per-line flags are supported; command-wide options are applied to every item. Avoid specifying conflicting values for the same flag.
 
@@ -261,13 +261,13 @@ Use valid Python literal values: True, False, None, strings, numbers, lists and 
 
 convert_media = """<b>Convert Media · -cv / -ca</b>
 
-<code>/leech LINK -cv mp4</code> — remux videos to MP4
+<code>/leech LINK -cv mp4</code> — convert all non-MP4 videos to MP4 (remux first)
 <code>/leech LINK -cv mp4 + mkv mov</code> — only MKV/MOV
 <code>/leech LINK -cv mp4 - webm flv</code> — except WEBM/FLV
 <code>/leech LINK -ca mp3</code> — convert audio
 <code>/leech LINK -ca mp3 + flac ogg</code> — only FLAC/OGG
 
--cv uses stream copy only (no re-encoding). Incompatible files stay unchanged. MP4 does not guarantee compatible playback codecs. -ca may encode audio. Use -cv with Auto Cycle; -ca is not supported there."""
+-cv tries stream copy first. For MP4, automatic fallback works with every input video format: incompatible audio is encoded to AAC and incompatible or known legacy video to H.264 using one FFmpeg thread. No extra settings are required. Other target containers remain remux-only. Failed conversions retain the original; supported tracks are copied. DVD navigation packets are omitted when necessary for MP4; other unsupported tracks cause the original to be retained. MP4 alone does not guarantee playback. -ca may encode audio. Use -cv with Auto Cycle; -ca is not supported there."""
 
 force_start = """<b>Queue Priority · -f / -fd / -fu</b>
 
@@ -462,7 +462,7 @@ CLONE_HELP_DICT["Multi-Link"] = multi_link.replace(
     "/leech -i 10 -cv mp4", "/clone -i 10"
 )
 CLONE_HELP_DICT["Bulk"] = bulk.replace("/leech ", "/clone ").replace(
-    "<code>/clone -b -cv mp4</code> — apply remux to all\n", ""
+    "<code>/clone -b -cv mp4</code> — apply MP4 conversion to all\n", ""
 )
 CLONE_HELP_DICT["New-Name"] = """<b>Clone Name · -n</b>
 
@@ -579,7 +579,7 @@ DELETE_LINKS=True — delete source commands after successful completion, subjec
 INCOMPLETE_TASK_RESUME=True with MongoDB — attempt to resume supported incomplete normal tasks. Auto Cycle persists its own batch/file state in MongoDB. Recovery is not a guarantee of resuming every byte after an ephemeral disk reset.""",
     "Low-RAM": """<b>Low RAM Tips</b>
 
-Prefer -cv mp4 for stream-copy video remuxing. Avoid unnecessary -sv, -ss, custom encoding, extraction or large ZIP tasks. Keep queues and FFmpeg concurrency bounded. Use -ac for large torrents to reduce disk usage, not to increase upload speed. Photo albums use the configured bounded group size.""",
+Prefer -cv mp4 for remux-first conversion. Disable the MP4 video fallback if CPU/RAM is tight. Avoid unnecessary -sv, -ss, custom encoding, extraction or large ZIP tasks. Keep queues and FFmpeg concurrency bounded. Use -ac for large torrents to reduce disk usage, not to increase upload speed. Photo albums use the configured bounded group size.""",
 }
 
 REFERENCE_HELP_DICT = {

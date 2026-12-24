@@ -169,7 +169,7 @@ async def get_document_type(path):
     is_video = is_audio = False
     for stream in data["streams"]:
         if stream.get("codec_type") == "video":
-            if not stream.get("disposition", {}).get("attached_pic"):
+            if not (stream.get("disposition") or {}).get("attached_pic"):
                 if stream.get("codec_name", "").lower() not in {"mjpeg", "png", "bmp"} or mime_type.startswith("video"):
                     is_video = True
         elif stream.get("codec_type") == "audio":
@@ -552,9 +552,103 @@ class FFMpeg:
                     await remove(op)
             return False
 
+    @staticmethod
+    def _mp4_streams(metadata):
+        """The order of -map 0 is input stream order, including non-A/V tracks."""
+        streams = (metadata or {}).get("streams") or []
+        return sorted(streams, key=lambda stream: stream.get("index", 0))
+
+    @staticmethod
+    def _mp4_legacy_video(stream):
+        # Some legacy video codecs can fit in MP4 but are not reliably
+        # playable in Telegram (e.g. VC-1 and DVD MPEG-2). Keep modern video
+        # codecs untouched when the remux succeeds, regardless of extension.
+        return (
+            stream.get("codec_type") == "video"
+            and not (stream.get("disposition") or {}).get("attached_pic")
+            and stream.get("codec_name") in {
+                "wmv1", "wmv2", "wmv3", "vc1", "msmpeg4v1", "msmpeg4v2", "msmpeg4v3",
+                "mpeg1video", "mpeg2video", "h263", "h263p", "h263i", "flv1", "vp6", "vp6f", "vp6a", "theora",
+            }
+        )
+
+    def _mp4_fallback_plan(self, streams, plan, stderr):
+        """Retry only a diagnosed muxer incompatibility, never a generic I/O error."""
+        match = re.search(
+            r"Could not find tag for codec ([\w]+) in stream #(\d+)", stderr, re.I
+        )
+        if not match:
+            return None
+        number = int(match.group(2))
+        if number >= len(streams) or number in plan:
+            return None
+        stream = streams[number]
+        if str(stream.get("codec_name") or "").lower() != match.group(1).lower():
+            return None
+        kind = stream.get("codec_type")
+        if kind == "audio":
+            wanted = {number: "aac"}
+        elif (kind == "video"
+              and not (stream.get("disposition") or {}).get("attached_pic")):
+            wanted = {number: "libx264"}
+        else:
+            # Never silently drop or convert subtitles, cover art, or data.
+            return None
+
+        # Resolve known additional incompatibilities in the same attempt,
+        # rather than encoding the same file multiple times.
+        audio_copy = {"aac", "mp3", "ac3", "eac3", "alac", "opus", "flac", "dts", "mp2"}
+        wanted.update(plan)
+        for index, item in enumerate(streams):
+            if (item.get("codec_type") == "audio"
+                    and item.get("codec_name") not in audio_copy):
+                wanted.setdefault(index, "aac")
+            elif self._mp4_legacy_video(item):
+                wanted.setdefault(index, "libx264")
+        return wanted if wanted != plan else None
+
+    @staticmethod
+    def _mp4_validate(source_meta, result_meta, streams, plan):
+        """Check a completed mux without decoding the full output into memory."""
+        if not source_meta or not result_meta or not streams:
+            return False
+        result_streams = result_meta.get("streams") or []
+        result_format = result_meta.get("format") or {}
+        if "mp4" not in str(result_format.get("format_name", "")).split(","):
+            return False
+
+        def signature(stream, encoder=None):
+            codec = {"libx264": "h264", "aac": "aac"}.get(
+                encoder, stream.get("codec_name") or ""
+            )
+            return (
+                stream.get("codec_type") or "", codec,
+                bool((stream.get("disposition") or {}).get("attached_pic")),
+            )
+
+        expected = sorted(signature(stream, plan.get(i)) for i, stream in enumerate(streams))
+        observed = sorted(signature(stream) for stream in result_streams)
+        if expected != observed:
+            return False
+        if not any(kind == "video" and not attached for kind, _codec, attached in observed):
+            return False
+        try:
+            original = float((source_meta.get("format") or {}).get("duration"))
+        except (TypeError, ValueError):
+            original = 0
+        if original > 0:
+            try:
+                duration = float(result_format.get("duration"))
+            except (TypeError, ValueError):
+                return False
+            # Small ASF/MP4 timestamp and preroll differences are normal.
+            if not duration > 0 or duration < original - max(3, original * 0.02):
+                return False
+        return True
+
     async def convert_video(self, video_file, ext, retry=False):
-        """Remux only: never fall back to transcoding video, audio or subtitles."""
-        from os import link
+        """Remux first; automatically repair incompatible codecs for any MP4 target."""
+        from os import link, unlink
         from tempfile import TemporaryDirectory
         self.clear()
         ext = ext.lower().lstrip(".")
@@ -563,52 +657,134 @@ class FFMpeg:
             return False
         if self._listener.is_cancelled:
             return False
-        self._total_time = (await get_media_info(video_file))[0]
         base_name = ospath.splitext(video_file)[0]
         output = f"{base_name}.{ext}"
         if await aiopath.exists(output):
             LOGGER.warning(f"Remux skipped: output already exists: {output}")
             return False
 
-        # Publish only a complete remux; a failed/cancelled conversion must
-        # never delete the original or overwrite another file in a torrent.
+        # Probe MP4 candidates once for both duration and codec metadata.
+        # All probes use the existing bounded process gate and metadata cache.
+        if ext == "mp4":
+            source_meta = await probe(video_file)
+            self._total_time = (0 if is_video_split(video_file) else
+                _duration(((source_meta or {}).get("format") or {}).get("duration")))
+        else:
+            source_meta = None
+            self._total_time = (await get_media_info(video_file))[0]
+        streams = self._mp4_streams(source_meta)
+        # DVD VOB files can contain DVD menu/navigation packets that cannot
+        # be muxed into a standalone MP4. Omit only this explicit data codec,
+        # never audio, video, subtitles, attachments, or other data streams.
+        # Keep the filtered order identical to output -map order for retries.
+        maps = ["-map", "0"]
+        if ext == "mp4":
+            navigation = [stream["index"] for stream in streams
+                          if stream.get("codec_type") == "data"
+                          and stream.get("codec_name") == "dvd_nav_packet"]
+            if navigation:
+                for index in navigation:
+                    maps += ["-map", f"-0:{index}"]
+                streams = [stream for stream in streams if stream["index"] not in navigation]
+                LOGGER.info("MP4: omitting DVD navigation packets only: %s", video_file)
+        plan = {}
+        stderr = ""
+        # Staging preserves the source and any pre-existing output on failure.
+        # At most three attempts: copy, targeted fallback, and one further
+        # incompatible-stream repair (if the muxer identifies another codec).
         with TemporaryDirectory(prefix=".remux-", dir=ospath.dirname(video_file) or ".") as temp:
             staged = ospath.join(temp, f"output.{ext}")
-            cmd = [
-                BinConfig.FFMPEG_NAME,
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-progress",
-                "pipe:1",
-                "-i",
-                video_file,
-                "-map",
-                "0",
-                "-c",
-                "copy",
-            ]
-            if ext in ("mp4", "m4v", "mov"):
-                cmd += ["-movflags", "+faststart"]
-            cmd.append(staged)
-            code, stderr = await self._run(cmd)
-            if self._listener.is_cancelled:
-                return False
-            if code == -9:
-                self._listener.is_cancelled = True
-                return False
-            if code == 0 and ospath.isfile(staged) and ospath.getsize(staged) > 0:
-                try:
-                    link(staged, output)
-                except OSError as exc:
-                    LOGGER.warning(f"Could not publish remux: {output}: {exc}")
+            for attempt in range(3 if ext == "mp4" else 1):
+                if self._listener.is_cancelled:
                     return False
-                return output
+                if attempt:
+                    if ospath.exists(staged):
+                        try:
+                            unlink(staged)
+                        except OSError as exc:
+                            LOGGER.warning("Could not clear failed conversion: %s", exc)
+                            return False
+                    self.clear()
+                cmd = [
+                    BinConfig.FFMPEG_NAME, "-hide_banner", "-loglevel", "error",
+                    "-progress", "pipe:1",
+                ]
+                if plan:
+                    # Explicit input/output and filter limits. The existing
+                    # process gate is still used; custom=True below solely
+                    # preserves these stricter limits instead of replacing them
+                    # with a larger configured FFmpeg thread count.
+                    cmd += ["-xerror", "-threads", "1", "-filter_threads", "1",
+                            "-filter_complex_threads", "1"]
+                cmd += ["-i", video_file, *maps, "-c", "copy"]
+                for index, encoder in sorted(plan.items()):
+                    cmd += [f"-c:{index}", encoder]
+                    if encoder == "aac":
+                        channels = streams[index].get("channels") or 2
+                        cmd += [f"-b:{index}", "256k" if channels > 2 else "160k"]
+                    else:
+                        cmd += [
+                            f"-preset:{index}", "veryfast", f"-crf:{index}", "23",
+                            f"-pix_fmt:{index}", "yuv420p",
+                            # Pad only odd dimensions, no resolution reduction.
+                            f"-filter:{index}", "pad=ceil(iw/2)*2:ceil(ih/2)*2",
+                            f"-tune:{index}", "zerolatency",
+                        ]
+                if plan:
+                    cmd += ["-threads", "1"]
+                if ext in ("mp4", "m4v", "mov"):
+                    cmd += ["-movflags", "+faststart"]
+                cmd.append(staged)
+                if plan:
+                    encoders = set(plan.values())
+                    label = ("video + audio" if encoders == {"libx264", "aac"} else
+                             "video only; audio copied" if "libx264" in encoders else
+                             "audio only; video copied")
+                    LOGGER.info("MP4 fallback (%s): %s", label, video_file)
+                    code, stderr = await self._run(cmd, custom=True)
+                else:
+                    code, stderr = await self._run(cmd)
+                if self._listener.is_cancelled:
+                    return False
+                if code == -9:
+                    self._listener.is_cancelled = True
+                    return False
+                if isinstance(stderr, bytes):
+                    stderr = stderr.decode(errors="replace").strip()
+                if code == 0 and ospath.isfile(staged) and ospath.getsize(staged) > 0:
+                    if ext == "mp4":
+                        # Even a successful legacy-codec remux can be
+                        # unplayable in Telegram. Upgrade known legacy video.
+                        legacy = {i: "libx264" for i, stream in enumerate(streams)
+                                  if self._mp4_legacy_video(stream) and i not in plan}
+                        if legacy:
+                            if attempt == 2:
+                                stderr = "Legacy video still requires conversion."
+                                break
+                            plan.update(legacy)
+                            continue
+                        if not self._mp4_validate(source_meta, await probe(staged), streams, plan):
+                            stderr = "Output stream/duration validation failed."
+                            break
+                        if self._listener.is_cancelled:
+                            return False
+                    try:
+                        link(staged, output)
+                    except OSError as exc:
+                        LOGGER.warning(f"Could not publish remux: {output}: {exc}")
+                        return False
+                    if plan:
+                        LOGGER.info("MP4 codec fallback succeeded: %s", output)
+                    return output
+                if ext != "mp4" or attempt == 2:
+                    break
+                next_plan = self._mp4_fallback_plan(streams, plan, stderr)
+                if next_plan is None:
+                    break
+                plan = next_plan
 
-            if isinstance(stderr, bytes):
-                stderr = stderr.decode(errors="replace").strip()
             LOGGER.warning(
-                f"Remux failed without re-encoding. Original retained: {video_file}. {stderr}"
+                f"Conversion failed. Original retained: {video_file}. {stderr}"
             )
             return False
 

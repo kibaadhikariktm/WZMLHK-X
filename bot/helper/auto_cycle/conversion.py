@@ -54,7 +54,7 @@ async def prepare_video(entry, source, scratch, rule, names, reserve, status):
         link.hardlink_to(source)
         converted = await convert(link, target, reserve)
         if not converted:
-            # Match ordinary -cv: use the original if lossless remux fails.
+            # Match ordinary -cv: use the original if remux and automatic codec fallbacks fail.
             yield entry, source
             return
         output = Path(converted)

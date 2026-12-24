@@ -84,8 +84,14 @@ Access to a link depends on the destination's permissions.
 
 Video conversion runs sequentially before splitting and upload. Use + to include
 only listed extensions or - to exclude them. Non-video files and matching target
-formats pass through unchanged. The regular FFmpeg helper tries stream copy and
-then re-encoding. If both attempts fail, the original is used as in normal leech.
+formats pass through unchanged. The regular FFmpeg helper tries stream copy first.
+For an MP4 target, automatic fallback applies to all input video formats (MKV,
+VOB, WMV, AVI, MOV, etc.) without any extra configuration: incompatible audio is
+converted to AAC and incompatible/known legacy video to H.264, with one
+encoder/decoder thread. DVD navigation packets are omitted to allow standalone
+MP4; no audio, video or subtitle streams are silently dropped. Other target
+containers remain remux-only. If conversion or validation fails, the original
+is used as in normal leech.
 Only single-file video targets are supported. Conversion requires additional
 disk space, and re-encoding can increase CPU and RAM use. Progress counts
 confirmed source bytes. Interrupted conversions can run again on restart.

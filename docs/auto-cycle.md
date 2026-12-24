@@ -88,7 +88,9 @@ formats pass through unchanged. The regular FFmpeg helper tries stream copy firs
 For an MP4 target, automatic fallback applies to all input video formats (MKV,
 VOB, WMV, AVI, MOV, etc.) without any extra configuration: incompatible audio is
 converted to AAC and incompatible/known legacy video to H.264, with one
-encoder/decoder thread. DVD navigation packets are omitted to allow standalone
+encoder/decoder thread. If FFmpeg rejects backward timestamps during AAC encoding,
+retry with audio timestamp compensation on the affected stream only. DVD
+navigation packets are omitted to allow standalone
 MP4; no audio, video or subtitle streams are silently dropped. Other target
 containers remain remux-only. If conversion or validation fails, the original
 is used as in normal leech.

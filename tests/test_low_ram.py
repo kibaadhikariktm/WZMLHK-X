@@ -294,7 +294,78 @@ if __name__ == "__main__":
                 await selector_env["convert_media"](normal,d,"test")
                 selected.assert_awaited_once_with(str(vob),"mp4")
 
+                # Real overlapping WMV audio timestamps: the old AAC/H.264
+                # fallback aborts with the same FFmpeg 7.x non-monotonic DTS
+                # error reported in production. The third attempt repairs only
+                # that encoded audio stream, keeping strict error handling.
+                jitter=Path(d,"jitter.wmv")
+                subprocess.run(["ffmpeg","-v","error","-f","lavfi","-i","testsrc2=s=160x120:d=3",
+                                "-f","lavfi","-i","anullsrc=r=44100:cl=stereo","-t","3",
+                                "-map","1:a","-map","0:v","-af","asetpts=PTS*0.5",
+                                "-c:a","wmav2","-c:v","wmv2","-threads","1",str(jitter)],check=True)
+                jitter_original=jitter.read_bytes()
+                real_run=ffmpeg._run
+                outcomes=[]
+                async def capture(cmd,**kwargs):
+                    result=await real_run(cmd,**kwargs)
+                    outcomes.append(result)
+                    return result
+                with patch.object(ffmpeg,"_run",side_effect=capture) as runner:
+                    jitter_fixed=await ffmpeg.convert_video(str(jitter),"mp4")
+                    self.assertTrue(jitter_fixed,outcomes)
+                    self.assertEqual(runner.await_count,3)
+                    self.assertIn(b"Non-monotonic DTS",outcomes[1][1] if isinstance(outcomes[1][1],bytes) else outcomes[1][1].encode())
+                    retry=runner.call_args.args[0]
+                    self.assertIn("-filter:0",retry)
+                    self.assertIn("aresample=async=1:min_hard_comp=0.01",retry)
+                    self.assertIn("-xerror",retry)
+                    self.assertEqual([retry[i+1] for i,v in enumerate(retry) if v=="-threads"],["1","1"])
+                self.assertCountEqual([x["codec_name"] for x in (await mrt.probe(jitter_fixed))["streams"]],["aac","h264"])
+                self.assertEqual(jitter.read_bytes(),jitter_original)
+                packet_dts=subprocess.check_output(["ffprobe","-v","error","-select_streams","a:0",
+                    "-show_entries","packet=dts","-of","csv=p=0",jitter_fixed],text=True)
+                timestamps=[int(t) for t in packet_dts.splitlines() if t.strip()]
+                self.assertGreater(len(timestamps),50)
+                self.assertTrue(all(a<b for a,b in zip(timestamps,timestamps[1:])))
+                meta=await mrt.probe(jitter_fixed)
+                track_durations=[float(x["duration"]) for x in meta["streams"]]
+                self.assertLess(max(track_durations)-min(track_durations),0.25)
+                self.assertGreater(min(track_durations),2.8)
+
                 Path(audio_fixed).unlink()
+
+                # Exact production-style message, with audio at output #1:
+                # preserve H.264 copy and avoid retrying any other stream.
+                codec_error=b"Could not find tag for codec wmav2 in stream #1, codec not currently supported in container"
+                timestamp_error=b"[aost#0:1/aac @ 0x123] Non-monotonic DTS; previous: 15365, current: 14818; Error submitting a packet to the muxer: Invalid argument"
+                async def force_timestamp(cmd,**kwargs):
+                    if "aresample=async=1:min_hard_comp=0.01" in cmd:
+                        return await real_run(cmd,**kwargs)
+                    if "aac" in cmd:
+                        return 1,timestamp_error
+                    return 1,codec_error
+                with patch.object(ffmpeg,"_run",side_effect=force_timestamp) as runner:
+                    audio_repaired=await ffmpeg.convert_video(str(mixed),"mp4")
+                    self.assertEqual(runner.await_count,3)
+                    self.assertTrue(audio_repaired)
+                    retry=runner.call_args.args[0]
+                    self.assertIn("-filter:1",retry)
+                    self.assertNotIn("-filter:0",retry)
+                    self.assertNotIn("libx264",retry)
+                Path(audio_repaired).unlink()
+
+                # Failed repair is bounded; preserve source and remove staging.
+                with patch.object(ffmpeg,"_run",side_effect=[(1,codec_error),(1,timestamp_error),(1,timestamp_error)]) as runner:
+                    self.assertFalse(await ffmpeg.convert_video(str(mixed),"mp4"))
+                    self.assertEqual(runner.await_count,3)
+                self.assertEqual(mixed.read_bytes(),mixed_original)
+                self.assertFalse(mixed.with_suffix(".mp4").exists())
+                self.assertFalse(any(p.name.startswith(".remux-") for p in Path(d).iterdir()))
+                # If the same failed process also reports an environmental I/O
+                # error, don't try to encode again.
+                with patch.object(ffmpeg,"_run",side_effect=[(1,codec_error),(1,timestamp_error+b"\nNo space left on device")]) as runner:
+                    self.assertFalse(await ffmpeg.convert_video(str(mixed),"mp4"))
+                    self.assertEqual(runner.await_count,2)
 
                 # Never trigger fallback for disk errors or a cancelled command.
                 for message,code in [(b"No space left on device",1),(b"Cancelled",-9)]:

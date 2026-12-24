@@ -608,6 +608,20 @@ class FFMpeg:
         return wanted if wanted != plan else None
 
     @staticmethod
+    def _mp4_audio_timestamp_errors(stderr, plan):
+        """Find AAC output streams with explicitly diagnosed backward DTS."""
+        # FFmpeg 7.x identifies the *output* stream, not the input index.
+        # Only repair audio tracks already being encoded to AAC; never
+        # transcode a healthy copied track because of an unrelated error.
+        return {
+            int(index) for index in re.findall(
+                r"\[aost#0:(\d+)/aac\b[^\]\n]*\]\s*Non[- ]monoton(?:ic|ous)\s+DTS\b",
+                stderr, re.I,
+            )
+            if plan.get(int(index)) == "aac"
+        }
+
+    @staticmethod
     def _mp4_validate(source_meta, result_meta, streams, plan):
         """Check a completed mux without decoding the full output into memory."""
         if not source_meta or not result_meta or not streams:
@@ -688,13 +702,15 @@ class FFMpeg:
                 streams = [stream for stream in streams if stream["index"] not in navigation]
                 LOGGER.info("MP4: omitting DVD navigation packets only: %s", video_file)
         plan = {}
+        timestamp_repair = set()
+        codec_retries = 0
         stderr = ""
-        # Staging preserves the source and any pre-existing output on failure.
-        # At most three attempts: copy, targeted fallback, and one further
-        # incompatible-stream repair (if the muxer identifies another codec).
+        # Keep the existing two codec-plan retries, with room for a targeted
+        # audio timestamp repair. Bound total attempts to four per MP4.
+        max_attempts = 4 if ext == "mp4" else 1
         with TemporaryDirectory(prefix=".remux-", dir=ospath.dirname(video_file) or ".") as temp:
             staged = ospath.join(temp, f"output.{ext}")
-            for attempt in range(3 if ext == "mp4" else 1):
+            for attempt in range(max_attempts):
                 if self._listener.is_cancelled:
                     return False
                 if attempt:
@@ -722,6 +738,11 @@ class FFMpeg:
                     if encoder == "aac":
                         channels = streams[index].get("channels") or 2
                         cmd += [f"-b:{index}", "256k" if channels > 2 else "160k"]
+                        if index in timestamp_repair:
+                            # Preserve the input timeline: fill gaps / trim
+                            # overlapping samples rather than discarding PTS
+                            # or shifting healthy video/other audio streams.
+                            cmd += [f"-filter:{index}", "aresample=async=1:min_hard_comp=0.01"]
                     else:
                         cmd += [
                             f"-preset:{index}", "veryfast", f"-crf:{index}", "23",
@@ -741,6 +762,9 @@ class FFMpeg:
                              "video only; audio copied" if "libx264" in encoders else
                              "audio only; video copied")
                     LOGGER.info("MP4 fallback (%s): %s", label, video_file)
+                    if timestamp_repair:
+                        LOGGER.info("MP4 audio timestamp repair (streams %s): %s",
+                                    ", ".join(map(str, sorted(timestamp_repair))), video_file)
                     code, stderr = await self._run(cmd, custom=True)
                 else:
                     code, stderr = await self._run(cmd)
@@ -758,10 +782,11 @@ class FFMpeg:
                         legacy = {i: "libx264" for i, stream in enumerate(streams)
                                   if self._mp4_legacy_video(stream) and i not in plan}
                         if legacy:
-                            if attempt == 2:
+                            if attempt == max_attempts - 1 or codec_retries >= 2:
                                 stderr = "Legacy video still requires conversion."
                                 break
                             plan.update(legacy)
+                            codec_retries += 1
                             continue
                         if not self._mp4_validate(source_meta, await probe(staged), streams, plan):
                             stderr = "Output stream/duration validation failed."
@@ -776,12 +801,27 @@ class FFMpeg:
                     if plan:
                         LOGGER.info("MP4 codec fallback succeeded: %s", output)
                     return output
-                if ext != "mp4" or attempt == 2:
+                if ext != "mp4" or attempt == max_attempts - 1:
+                    break
+                if re.search(r"No space left on device|Disk quota exceeded|Input/output error|Permission denied|Read-only file system",
+                             stderr, re.I):
+                    break
+                # An explicit backward-DTS error from a re-encoded AAC stream
+                # warrants one repair for that stream, not a relaxed -xerror
+                # or a blind attempt at full-file re-encoding.
+                bad_timestamps = self._mp4_audio_timestamp_errors(stderr, plan)
+                if bad_timestamps:
+                    if bad_timestamps & timestamp_repair:
+                        break
+                    timestamp_repair.update(bad_timestamps)
+                    continue
+                if codec_retries >= 2:
                     break
                 next_plan = self._mp4_fallback_plan(streams, plan, stderr)
                 if next_plan is None:
                     break
                 plan = next_plan
+                codec_retries += 1
 
             LOGGER.warning(
                 f"Conversion failed. Original retained: {video_file}. {stderr}"

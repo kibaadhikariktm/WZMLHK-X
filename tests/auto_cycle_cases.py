@@ -712,9 +712,9 @@ class ConversionTests(unittest.IsolatedAsyncioTestCase):
             self.skipTest("Requires Linux and FFmpeg")
         src=ROOT/"bot/helper/ext_utils/media_utils.py"
         cls=next(n for n in ast.parse(src.read_text()).body if isinstance(n,ast.ClassDef) and n.name=="FFMpeg")
-        from bot.helper.ext_utils.media_runtime import run_media, probe, cpu_capacity, setting, h264_preset
+        from bot.helper.ext_utils.media_runtime import run_media, probe, cpu_capacity, setting, h264_preset, mp4_reencode_enabled
         import re
-        env=dict(run_media=run_media, probe=probe, cpu_capacity=cpu_capacity, setting=setting, h264_preset=h264_preset,
+        env=dict(run_media=run_media, probe=probe, cpu_capacity=cpu_capacity, setting=setting, h264_preset=h264_preset, mp4_reencode_enabled=mp4_reencode_enabled,
             re=re, is_video_split=lambda _:False, _duration=lambda val:round(float(val or 0)),
             ospath=os.path, time=time, get_media_info=AsyncMock(return_value=(2,None,None)),
             cores=min(os.sched_getaffinity(0)), threads=1, BinConfig=types.SimpleNamespace(FFMPEG_NAME="ffmpeg"),
@@ -757,6 +757,19 @@ class ConversionTests(unittest.IsolatedAsyncioTestCase):
                 str(legacy)],check=True)
             legacy_original=legacy.read_bytes()
             legacy_entry=dict(name="dir/legacy.wmv",index=3,size=len(legacy_original))
+            # A frozen fast job stays fast even if the global default is
+            # enabled on restart; no output is substituted for the source.
+            with patch.object(config.Config,"FFMPEG_MP4_REENCODE",True,create=True):
+                async with prepare_video(legacy_entry,legacy,scratch,parse_conversion("mp4"),set(),0,status,reencode=False) as pair:
+                    self.assertEqual(pair,(legacy_entry,legacy))
+            self.assertEqual(list(scratch.iterdir()),[])
+            # A smart job (including a personal opt-in) remains smart even
+            # if the global default switches off between batches.
+            with patch.object(config.Config,"FFMPEG_MP4_REENCODE",False,create=True):
+                async with prepare_video(legacy_entry,legacy,scratch,parse_conversion("mp4"),set(),0,status,reencode=True) as (result,path):
+                    self.assertEqual(result["name"],"dir/legacy.mp4")
+                    self.assertCountEqual([stream["codec_name"] for stream in (await probe(path))["streams"]],
+                                          ["h264","aac"])
             async with prepare_video(legacy_entry,legacy,scratch,parse_conversion("mp4"),set(),0,status) as (result,path):
                 self.assertEqual(result["name"],"dir/legacy.mp4")
                 self.assertCountEqual([stream["codec_name"] for stream in (await probe(path))["streams"]],
@@ -853,6 +866,7 @@ class UploadCancellationTests(unittest.IsolatedAsyncioTestCase):
         listener=types.SimpleNamespace(message=msg,is_qbit=True,is_seedr=False,is_leech=True,
             user=types.SimpleNamespace(username="test"),user_id=1,blacklisted_keywords=[],
             excluded_extensions=[],is_cancelled=False,private_output=False,bot_pm=False,
+            user_dict={"FFMPEG_MP4_REENCODE":True},
             user_transmission=False,hybrid_leech=False,smart_autorename=False,name_swap=False,
             thumbnail_layout="",equal_splits=False,media_split=False,max_split_size=100,
             leech_dest="",before_start=AsyncMock())
@@ -867,10 +881,12 @@ class UploadCancellationTests(unittest.IsolatedAsyncioTestCase):
              patch.object(controller.CustomFilters,"sudo",AsyncMock(return_value=True),create=True), \
              patch.object(controller.Config,"DISABLE_TORRENTS",False,create=True), \
              patch.object(controller.Config,"LINKS_LOG_ID","",create=True), \
+             patch.object(controller.Config,"FFMPEG_MP4_REENCODE",False,create=True), \
              patch.object(bot,"get_chat",AsyncMock(return_value=msg.chat),create=True), \
              patch.object(helper,"send_status_message",AsyncMock(side_effect=panel),create=True) as show:
             await controller.start_cycle(listener,{"link":"magnet:?xt=abc","-ac":True,"-sp":"100"})
             jobs.insert_one.assert_awaited_once()
+            self.assertIs(jobs.insert_one.await_args.args[0]["mp4_reencode"],True)
             self.assertEqual(jobs.insert_one.await_args.args[0]["destinations"],
                              [{"chat":-1001234567890,"topic":42}])
             show.assert_awaited_once_with(msg)

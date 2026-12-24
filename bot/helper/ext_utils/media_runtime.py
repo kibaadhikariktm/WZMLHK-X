@@ -24,6 +24,15 @@ def setting(name, default, low=1, high=64):
         return default
 
 
+def mp4_reencode_enabled(user_settings=None):
+    """A personal True/False overrides the bot default; absence inherits it."""
+    personal = (user_settings or {}).get("FFMPEG_MP4_REENCODE")
+    if isinstance(personal, bool):
+        return personal
+    default = getattr(Config, "FFMPEG_MP4_REENCODE", True)
+    return str(default).strip().lower() in ("true", "1", "yes", "on")
+
+
 def h264_preset():
     """Resolve only supported libx264 presets; old/invalid configs stay safe."""
     value = getattr(Config, "FFMPEG_VIDEO_PRESET", "superfast")

@@ -25,6 +25,7 @@ from ...core.config_manager import Config, parse_links_log_id, auto_cycle_dump
 from ...core.tg_client import TgClient
 from ..ext_utils.db_handler import database
 from ..ext_utils.links_utils import is_gdrive_id, is_rclone_path
+from ..ext_utils.media_runtime import mp4_reencode_enabled
 from ..ext_utils.task_manager import check_blacklisted_keywords, check_running_tasks, start_from_queued
 from ..ext_utils.status_utils import MirrorStatus, get_readable_file_size, get_readable_time
 from ..telegram_helper.filters import CustomFilters
@@ -163,6 +164,8 @@ async def start_cycle(listener, args):
         job = {
             "_id": uuid4().hex, "status": "queued", "created": time(),
             "source": source, "convert_video": rule, "user_id": listener.user_id, "chat": msg.chat.id,
+            # Freeze the effective mode so restart receipts remain consistent.
+            "mp4_reencode": mp4_reencode_enabled(listener.user_dict),
             "topic": topic, "message_id": msg.id, "message_link": msg.link,
             "username": getattr(user, "username", None),
             "name": "Torrent metadata", "cap": cap, "max_files": max_files,
@@ -683,7 +686,9 @@ async def _run_cycle(qb, status, receipts):
             if rule:
                 await wait_space(status, reserve + work_space(
                     entry, job["split_size"], job.get("media_split"), rule))
-            async with prepare_video(entry, path, scratch, rule, names, reserve, status) as (item, payload):
+            # Existing jobs predate the option and used smart conversion.
+            async with prepare_video(entry, path, scratch, rule, names, reserve, status,
+                                     reencode=job.get("mp4_reencode", True)) as (item, payload):
                 await check_cancel(status)
                 if rule and disk_usage(ROOT).free < reserve:
                     raise RuntimeError("Insufficient free space after conversion.")

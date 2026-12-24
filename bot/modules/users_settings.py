@@ -33,6 +33,7 @@ from ..helper.ext_utils.bot_utils import (
 from ..helper.ext_utils.db_handler import database
 from ..helper.ext_utils.file_filters import FileFilter, words
 from ..helper.ext_utils.media_utils import create_thumb
+from ..helper.ext_utils.media_runtime import mp4_reencode_enabled
 from ..helper.telegram_helper.button_build import ButtonMaker
 from ..helper.telegram_helper.message_utils import (
     delete_message,
@@ -396,6 +397,7 @@ async def get_user_settings(from_user, stype="main"):
                 "STOP_DUPLICATE",
                 "DEFAULT_UPLOAD",
                 "SMART_AUTORENAME",
+                "FFMPEG_MP4_REENCODE",
             ]
         ):
             buttons.data_button(
@@ -1038,6 +1040,14 @@ async def get_user_settings(from_user, stype="main"):
 └ <b>Auto-Delete Cloud Folder</b>  <b>{delete_disp}</b>"""
 
     elif stype == "ffset":
+        personal_mp4 = user_dict.get("FFMPEG_MP4_REENCODE")
+        smart_mp4 = mp4_reencode_enabled(user_dict)
+        mp4_mode = ("Smart (re-encode if needed)" if smart_mp4 else "Fast (remux only)")
+        mp4_mode += " · Personal" if isinstance(personal_mp4, bool) else " · Bot default"
+        buttons.data_button("Enable Smart MP4", f"userset {user_id} mp4mode smart")
+        buttons.data_button("Use Fast Remux", f"userset {user_id} mp4mode fast")
+        if isinstance(personal_mp4, bool):
+            buttons.data_button("Use Bot Default", f"userset {user_id} mp4mode default")
         buttons.data_button(
             "FFmpeg Cmds", f"userset {user_id} menu FFMPEG_CMDS", "header"
         )
@@ -1107,6 +1117,7 @@ async def get_user_settings(from_user, stype="main"):
         text = f"""<b>[ MONARCH // CLOUD ]</b>\n<b>FF SETTINGS</b>
 ├ <b>Name</b>  {user_name}
 ├ <b>FFmpeg CLI Commands</b>  {ffc}
+├ <b>MP4 Conversion</b>  {mp4_mode}
 ├ <b>Default Metadata</b>  {display_meta_val}
 ├ <b>Audio Metadata</b>  {display_audio_meta}
 ├ <b>Video Metadata</b>  {display_video_meta}
@@ -1693,6 +1704,16 @@ async def edit_user_settings(client, query):
     elif data[2] == "menu":
         await query.answer()
         await get_menu(data[3], message, user_id)
+    elif data[2] == "mp4mode":
+        if len(data) != 4 or data[3] not in ("smart", "fast", "default"):
+            return await query.answer("Invalid MP4 mode.", show_alert=True)
+        if data[3] == "default":
+            user_dict.pop("FFMPEG_MP4_REENCODE", None)
+        else:
+            update_user_ldata(user_id, "FFMPEG_MP4_REENCODE", data[3] == "smart")
+        await query.answer()
+        await database.update_user_data(user_id)
+        await update_user_settings(query, stype="ffset")
     elif data[2] == "tog":
         await query.answer()
         update_user_ldata(user_id, data[3], data[4] == "t")

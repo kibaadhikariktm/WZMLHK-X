@@ -86,7 +86,7 @@ Video conversion runs sequentially before splitting and upload. Use + to include
 only listed extensions or - to exclude them. Non-video files and matching target
 formats pass through unchanged. The regular FFmpeg helper tries stream copy first.
 For an MP4 target, automatic fallback applies to all input video formats (MKV,
-VOB, WMV, AVI, MOV, etc.) without any extra configuration: incompatible audio is
+VOB, WMV, AVI, MOV, etc.) when FFMPEG_MP4_REENCODE is enabled (default): incompatible audio is
 converted to AAC and incompatible/known legacy video to H.264 using the
 configurable FFMPEG_VIDEO_PRESET (superfast by default; ultrafast may encode
 faster but typically produces larger files). Video encoding and decoding default
@@ -103,6 +103,13 @@ is used as in normal leech.
 Only single-file video targets are supported. Conversion requires additional
 disk space, and re-encoding can increase CPU and RAM use. Progress counts
 confirmed source bytes. Interrupted conversions can run again on restart.
+Set FFMPEG_MP4_REENCODE=False to use fast stream copy only, keeping the original
+if conversion fails or known legacy video needs encoding. Each user may choose
+Smart, Fast or Bot Default in /usetting > FF Media Settings. Only -cv mp4 is
+affected, not -ca or custom FFmpeg commands. Auto Cycle saves the effective mode
+when admitted; an interrupted job resumes with that mode. Older jobs without the
+saved field retain their historical smart-mode behavior. Settings changes affect
+new Auto Cycle jobs; ordinary tasks resolve the mode when conversion starts.
 Jobs created without -cv continue with their original settings.
 
 Replying to a .torrent file works with just the command and flag.

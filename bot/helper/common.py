@@ -41,6 +41,7 @@ from .ext_utils.links_utils import (
     is_telegram_link,
     is_mega_link,
 )
+from .ext_utils.media_runtime import mp4_reencode_enabled
 from .ext_utils.media_utils import (
     FFMpeg,
     create_thumb,
@@ -942,6 +943,9 @@ class TaskConfig:
             self.progress = False
             async with cpu_eater_lock:
                 self.progress = True
+                # Resolve once per conversion stage, not mid-file or between
+                # files of this task. Refresh the user's current preference.
+                reencode = mp4_reencode_enabled(user_data.get(self.user_id, self.user_dict))
                 for f_path, f_type in self.files_to_proceed.items():
                     self.proceed_count += 1
                     LOGGER.info(f"Converting: {f_path}")
@@ -951,7 +955,7 @@ class TaskConfig:
                         self.subsize = await get_path_size(f_path)
                         self.subname = ospath.basename(f_path)
                     if f_type == "video":
-                        res = await ffmpeg.convert_video(f_path, vext)
+                        res = await ffmpeg.convert_video(f_path, vext, reencode=reencode)
                     else:
                         res = await ffmpeg.convert_audio(f_path, aext)
                     if res:

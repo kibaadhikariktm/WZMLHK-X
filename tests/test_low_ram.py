@@ -38,6 +38,61 @@ if __name__ == "__main__":
             custom = mrt.command_for_media(["ffmpeg","-i","x","-threads","3","y"],custom=True)
             self.assertEqual(custom[-2], "3")
 
+        def test_mp4_reencode_precedence(self):
+            self.assertTrue(mrt.mp4_reencode_enabled())
+            for default in (True, False):
+                with patch.dict(config.Config.__dict__, FFMPEG_MP4_REENCODE=default):
+                    self.assertIs(mrt.mp4_reencode_enabled({}), default)
+                    self.assertIs(mrt.mp4_reencode_enabled({"FFMPEG_MP4_REENCODE": None}), default)
+                    for personal in (True, False):
+                        self.assertIs(mrt.mp4_reencode_enabled({"FFMPEG_MP4_REENCODE": personal}), personal)
+
+        async def test_mp4_user_settings(self):
+            path = ROOT / "bot/modules/users_settings.py"
+            nodes = [n for n in ast.parse(path.read_text()).body
+                     if getattr(n, "name", None) in ("get_user_settings", "edit_user_settings")]
+            for node in nodes:
+                node.decorator_list = []
+            data = {123: {}, 456: {"FFMPEG_MP4_REENCODE": False}}
+            class Buttons:
+                def __init__(self):
+                    self.items = []
+                def data_button(self, title, callback, *a, **kw):
+                    self.items.append((title, callback))
+                def build_menu(self, *a):
+                    return self.items
+            env = dict(user_data=data, Config=types.SimpleNamespace(FFMPEG_CMDS={}),
+                       ButtonMaker=Buttons, ButtonStyle=types.SimpleNamespace(DANGER="danger"),
+                       handler_dict={}, mp4_reencode_enabled=mrt.mp4_reencode_enabled,
+                       update_user_ldata=lambda uid, key, value: data.setdefault(uid, {}).__setitem__(key, value),
+                       database=types.SimpleNamespace(update_user_data=AsyncMock()),
+                       update_user_settings=AsyncMock())
+            exec(compile(ast.Module(body=nodes,type_ignores=[]),str(path),"exec"), env)
+            person = types.SimpleNamespace(id=123, mention=lambda **kw:"Test")
+            query = types.SimpleNamespace(from_user=person, message=None, answer=AsyncMock())
+            with patch.dict(config.Config.__dict__, FFMPEG_MP4_REENCODE=False):
+                text, buttons = await env["get_user_settings"](person, "ffset")
+                self.assertIn("Fast (remux only) · Bot default", text)
+                self.assertIn(("Enable Smart MP4","userset 123 mp4mode smart"), buttons)
+                self.assertIn(("Use Fast Remux","userset 123 mp4mode fast"), buttons)
+                for action, expected in (("smart",True),("fast",False),("default",None)):
+                    query.data = f"userset 123 mp4mode {action}"
+                    await env["edit_user_settings"](None, query)
+                    self.assertIs(data[123].get("FFMPEG_MP4_REENCODE"), expected)
+                    env["database"].update_user_data.assert_awaited_with(123)
+                    env["update_user_settings"].assert_awaited_with(query,stype="ffset")
+                    text, buttons = await env["get_user_settings"](person, "ffset")
+                    self.assertIn("Personal" if expected is not None else "Bot default",text)
+                    if expected is not None:
+                        self.assertIn(("Use Bot Default","userset 123 mp4mode default"),buttons)
+                query.data = "userset 456 mp4mode smart"
+                await env["edit_user_settings"](None, query)
+                query.answer.assert_awaited_with("Not Yours!",show_alert=True)
+                self.assertFalse(data[456]["FFMPEG_MP4_REENCODE"])
+                query.data = "userset 123 mp4mode invalid"
+                await env["edit_user_settings"](None, query)
+                self.assertNotIn("FFMPEG_MP4_REENCODE",data[123])
+
         def test_h264_preset(self):
             self.assertEqual(mrt.h264_preset(), "superfast")
             for value in ("ultrafast", "superfast", "veryfast", "faster", "fast",
@@ -142,7 +197,7 @@ if __name__ == "__main__":
                 data=await mrt.probe(path)
                 return (round(float(data["format"]["duration"])),None,None)
             env=dict(run_media=mrt.run_media,ospath=os.path,time=time,
-                     get_media_info=info, probe=mrt.probe, setting=mrt.setting, cpu_capacity=mrt.cpu_capacity, h264_preset=mrt.h264_preset, re=__import__("re"),
+                     get_media_info=info, probe=mrt.probe, setting=mrt.setting, cpu_capacity=mrt.cpu_capacity, h264_preset=mrt.h264_preset, mp4_reencode_enabled=mrt.mp4_reencode_enabled, re=__import__("re"),
                      is_video_split=lambda _:False, _duration=lambda val:round(float(val or 0)), BinConfig=types.SimpleNamespace(FFMPEG_NAME="ffmpeg"),
                      LOGGER=__import__("logging").getLogger(__name__),
                      aiopath=types.SimpleNamespace(exists=AsyncMock(side_effect=os.path.exists)),
@@ -156,7 +211,7 @@ if __name__ == "__main__":
                 original=source.read_bytes()
                 listener=types.SimpleNamespace(is_cancelled=False,subsize=len(original))
                 ffmpeg=env["FFMpeg"](listener)
-                with patch.dict(config.Config.__dict__, FFMPEG_VIDEO_PRESET="ultrafast"), patch.object(ffmpeg,"_run",wraps=ffmpeg._run) as runner:
+                with patch.dict(config.Config.__dict__, FFMPEG_VIDEO_PRESET="ultrafast", FFMPEG_MP4_REENCODE=False), patch.object(ffmpeg,"_run",wraps=ffmpeg._run) as runner:
                     result=await ffmpeg.convert_video(str(source),"mp4")
                     self.assertEqual(runner.await_count,1)
                     cmd=runner.call_args.args[0]
@@ -189,7 +244,16 @@ if __name__ == "__main__":
                                 "-f","lavfi","-i","anullsrc=r=44100:cl=stereo","-t","2",
                                 "-c:v","libx264","-threads","1","-c:a","wmav2",str(mixed)],check=True)
                 mixed_original = mixed.read_bytes()
-                with patch.dict(config.Config.__dict__, FFMPEG_VIDEO_PRESET="ultrafast"), patch.object(ffmpeg,"_run",wraps=ffmpeg._run) as runner:
+                # An incompatible audio track must not trigger encoding in
+                # fast mode; a personal opt-in overrides a disabled global.
+                with patch.dict(config.Config.__dict__, FFMPEG_MP4_REENCODE=False), patch.object(ffmpeg,"_run",wraps=ffmpeg._run) as runner:
+                    self.assertFalse(await ffmpeg.convert_video(str(mixed),"mp4"))
+                    self.assertEqual(runner.await_count,1)
+                    self.assertFalse(any(v.startswith("-c:") for v in runner.call_args.args[0]))
+                self.assertEqual(mixed.read_bytes(),mixed_original)
+                self.assertFalse(mixed.with_suffix(".mp4").exists())
+                listener.user_dict = {"FFMPEG_MP4_REENCODE":True}
+                with patch.dict(config.Config.__dict__, FFMPEG_VIDEO_PRESET="ultrafast", FFMPEG_MP4_REENCODE=False), patch.object(ffmpeg,"_run",wraps=ffmpeg._run) as runner:
                     audio_fixed = await ffmpeg.convert_video(str(mixed),"mp4")
                     self.assertEqual(runner.await_count,2)
                     fallback=runner.call_args.args[0]
@@ -225,6 +289,14 @@ if __name__ == "__main__":
                                 "-f","lavfi","-i","anullsrc=r=44100:cl=stereo","-t","2",
                                 "-map","1:a","-map","0:v","-c:v","wmv2","-threads","1","-c:a","wmav2",str(legacy)],check=True)
                 legacy_original=legacy.read_bytes()
+                listener.user_dict = {"FFMPEG_MP4_REENCODE":False}
+                with patch.dict(config.Config.__dict__, FFMPEG_MP4_REENCODE=True), patch.object(ffmpeg,"_run",wraps=ffmpeg._run) as runner:
+                    self.assertFalse(await ffmpeg.convert_video(str(legacy),"mp4"))
+                    self.assertEqual(runner.await_count,1)
+                    self.assertFalse(any(v.startswith("-c:") for v in runner.call_args.args[0]))
+                self.assertEqual(legacy.read_bytes(), legacy_original)
+                self.assertFalse(legacy.with_suffix(".mp4").exists())
+                listener.user_dict = {}
                 thread_cases = [
                     (1, {}, 1, 1), (2, {}, 2, 2), (3, {}, 3, 2),
                     (4, {}, 4, 2), (8, {}, 4, 2),
@@ -272,6 +344,11 @@ if __name__ == "__main__":
                                 "-c:v","mpeg2video","-threads","1","-c:a","ac3","-f","dvd",str(vob)],check=True)
                 vob_original=vob.read_bytes()
                 self.assertIn("dvd_nav_packet",[x["codec_name"] for x in (await mrt.probe(vob))["streams"]])
+                with patch.object(ffmpeg,"_run",wraps=ffmpeg._run) as runner:
+                    self.assertFalse(await ffmpeg.convert_video(str(vob),"mp4",reencode=False))
+                    self.assertEqual(runner.await_count,1)
+                self.assertEqual(vob.read_bytes(),vob_original)
+                self.assertFalse(vob.with_suffix(".mp4").exists())
                 with patch.dict(env,cpu_capacity=lambda:8), patch.object(ffmpeg,"_run",wraps=ffmpeg._run) as runner:
                     vob_fixed=await ffmpeg.convert_video(str(vob),"mp4")
                     self.assertEqual(runner.await_count,2)
@@ -330,18 +407,22 @@ if __name__ == "__main__":
                                   FFMpeg=lambda _:types.SimpleNamespace(convert_video=selected),
                                   task_dict={},task_dict_lock=asyncio.Lock(),cpu_eater_lock=asyncio.Lock(),
                                   FFmpegStatus=lambda *args:None,LOGGER=env["LOGGER"],
-                                  get_path_size=AsyncMock(return_value=1))
+                                  get_path_size=AsyncMock(return_value=1),
+                                  mp4_reencode_enabled=mrt.mp4_reencode_enabled,
+                                  user_data={1:{"FFMPEG_MP4_REENCODE":False}})
                 exec(compile(ast.Module(body=[convert_media],type_ignores=[]),str(common),"exec"),selector_env)
                 normal=types.SimpleNamespace(convert_video="mp4",convert_audio=False,is_file=False,
-                                             mid=1,proceed_count=0,size=1)
+                                             mid=1,proceed_count=0,size=1,user_id=1,user_dict={})
                 await selector_env["convert_media"](normal,d,"test")
                 self.assertCountEqual([Path(c.args[0]).suffix for c in selected.call_args_list],
                                       [".mkv",".mkv",".mkv",".mkv",".wmv",".vob",".mov",".flv"])
-                self.assertTrue(all(c.args[1]=="mp4" for c in selected.call_args_list))
+                self.assertTrue(all(c.args[1]=="mp4" and c.kwargs["reencode"] is False for c in selected.call_args_list))
                 selected.reset_mock()
                 normal.convert_video="mp4 + vob"
-                await selector_env["convert_media"](normal,d,"test")
-                selected.assert_awaited_once_with(str(vob),"mp4")
+                selector_env["user_data"][1]["FFMPEG_MP4_REENCODE"]=True
+                with patch.dict(config.Config.__dict__, FFMPEG_MP4_REENCODE=False):
+                    await selector_env["convert_media"](normal,d,"test")
+                selected.assert_awaited_once_with(str(vob),"mp4",reencode=True)
 
                 # FFmpeg 7.1 WMV fixture with one damaged packet, audio first.
                 import random

@@ -9,13 +9,13 @@ from types import SimpleNamespace
 from .planner import conversion_target
 
 
-async def convert(source, target, reserve):
+async def convert(source, target, reserve, *, reencode=None):
     from ... import cpu_eater_lock
     from ..ext_utils.media_utils import FFMpeg
 
     listener = SimpleNamespace(is_cancelled=False, subproc=None, subsize=source.stat().st_size)
     async with cpu_eater_lock:
-        task = asyncio.create_task(FFMpeg(listener).convert_video(str(source), target))
+        task = asyncio.create_task(FFMpeg(listener).convert_video(str(source), target, reencode=reencode))
         try:
             while not task.done():
                 if disk_usage(source.parent).free < reserve:
@@ -36,7 +36,7 @@ async def convert(source, target, reserve):
 
 
 @asynccontextmanager
-async def prepare_video(entry, source, scratch, rule, names, reserve, status):
+async def prepare_video(entry, source, scratch, rule, names, reserve, status, *, reencode=None):
     target = conversion_target(entry["name"], rule)
     if not target:
         yield entry, source
@@ -52,9 +52,9 @@ async def prepare_video(entry, source, scratch, rule, names, reserve, status):
         # Keep the original in place for torrent checking and interrupted retries.
         link = Path(work, source.name)
         link.hardlink_to(source)
-        converted = await convert(link, target, reserve)
+        converted = await convert(link, target, reserve, reencode=reencode)
         if not converted:
-            # Match ordinary -cv: use the original if remux and automatic codec fallbacks fail.
+            # Match ordinary -cv: preserve the original if conversion is unavailable or fails.
             yield entry, source
             return
         output = Path(converted)

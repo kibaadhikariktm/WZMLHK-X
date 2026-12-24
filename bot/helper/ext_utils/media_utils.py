@@ -14,7 +14,7 @@ from langcodes import Language
 from ... import LOGGER, DOWNLOAD_DIR, threads, cores
 from ...core.config_manager import BinConfig
 from .bot_utils import sync_to_async
-from .media_runtime import run_media, probe, setting, cpu_capacity, h264_preset
+from .media_runtime import run_media, probe, setting, cpu_capacity, h264_preset, mp4_reencode_enabled
 from .files_utils import get_mime_type, is_archive, is_archive_split
 from .status_utils import time_to_seconds
 
@@ -709,8 +709,8 @@ class FFMpeg:
         except (KeyError, ValueError, TypeError, OverflowError):
             return False
 
-    async def convert_video(self, video_file, ext, retry=False):
-        """Remux first; automatically repair incompatible codecs for any MP4 target."""
+    async def convert_video(self, video_file, ext, retry=False, *, reencode=None):
+        """Remux first; optionally repair incompatible codecs for MP4."""
         from os import link, unlink
         from tempfile import TemporaryDirectory
         self.clear()
@@ -756,9 +756,16 @@ class FFMpeg:
         stderr = ""
         # Reserve the last slot exclusively for one video recovery attempt.
         recovery = False
-        max_attempts = 5 if ext == "mp4" else 1
-        # Keep the chosen preset consistent across conversion retries.
-        preset = h264_preset() if ext == "mp4" else "superfast"
+        allow_reencode = ext == "mp4" and (
+            reencode if isinstance(reencode, bool)
+            else mp4_reencode_enabled(getattr(self._listener, "user_dict", None))
+        )
+        # Fast mode makes exactly one stream-copy attempt. Fixups and retries
+        # may encode video/audio, so reserve them exclusively for smart mode.
+        max_attempts = 5 if allow_reencode else 1
+        preset = h264_preset() if allow_reencode else "superfast"
+        if ext == "mp4" and not allow_reencode:
+            LOGGER.info("MP4 fast mode (stream copy only): %s", video_file)
         with TemporaryDirectory(prefix=".remux-", dir=ospath.dirname(video_file) or ".") as temp:
             staged = ospath.join(temp, f"output.{ext}")
             for attempt in range(max_attempts):
@@ -856,6 +863,9 @@ class FFMpeg:
                         legacy = {i: "libx264" for i, stream in enumerate(streams)
                                   if self._mp4_legacy_video(stream) and i not in plan}
                         if legacy:
+                            if not allow_reencode:
+                                stderr = "Legacy video requires re-encoding; fast mode retains source."
+                                break
                             if recovery or attempt >= 3 or codec_retries >= 2:
                                 stderr = "Legacy video still requires conversion."
                                 break
@@ -882,7 +892,7 @@ class FFMpeg:
                     elif plan:
                         LOGGER.info("MP4 codec fallback succeeded: %s", output)
                     return output
-                if ext != "mp4" or recovery or code <= 0:
+                if not allow_reencode or recovery or code <= 0:
                     break
                 if re.search(r"No space left on device|Disk quota exceeded|Input/output error|Permission denied|Read-only file system",
                              stderr, re.I):

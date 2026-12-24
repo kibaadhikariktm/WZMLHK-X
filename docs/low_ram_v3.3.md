@@ -17,6 +17,10 @@ dependency upgrades, but install new requirements when updating the code.
   bounded to 1–64 and detected CPU capacity; multiple encoded video streams
   remain single-threaded per stream. Try 6/2 or 8/2 only with RAM headroom.
   Remux and audio-only conversion are unaffected.
+- FFMPEG_MP4_REENCODE=True: enables automatic MP4 codec fallback (including audio
+  repair). False attempts only stream copy and retains unsupported originals.
+  Users can override independently in /usetting > FF Media Settings and reset
+  to the bot default. Auto Cycle persists the effective mode for restart safety.
 - FFMPEG_VIDEO_PRESET="superfast": only for automatic H.264 fallback in MP4
   conversion. Set "ultrafast" to prioritize encoding speed over compression;
   invalid values fall back to superfast. CRF 23 and zerolatency stay unchanged.

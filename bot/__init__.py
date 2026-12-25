@@ -78,6 +78,9 @@ var_list = [
     "UPSTREAM_REPO",
     "UPSTREAM_BRANCH",
     "UPDATE_PKGS",
+    "LOG_ARCHIVE_ENABLED",
+    "LOG_ARCHIVE_INTERVAL",
+    "LOG_ARCHIVE_RETENTION_HOURS",
 ]
 auth_chats = {}
 excluded_extensions = ["aria2", "!qB"]

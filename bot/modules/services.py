@@ -10,6 +10,7 @@ from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from .. import LOGGER, user_data
 from ..core.config_manager import Config
+from ..core import log_archive
 from ..core.tg_client import TgClient
 from ..helper.ext_utils.bot_utils import new_task, update_user_ldata
 from ..helper.ext_utils.links_utils import decode_slink, pm_file_message_id
@@ -204,12 +205,48 @@ async def ping(_, message):
     )
 
 
+async def _send_saved_logs(message, user_id):
+    # This is deliberately private even when the command was used in a group.
+    # Archive exports never use the public web/paste log option.
+    if log_archive.EXPORT_LOCK.locked():
+        return await send_message(message, "A saved-log export is already running. Try again shortly.")
+    async with log_archive.EXPORT_LOCK:
+        try:
+            collection = log_archive.get_collection()
+            if collection is None:
+                return await send_message(message, "MongoDB log history is unavailable.")
+            synced = await log_archive.sync_for_export()
+            count = 0
+            async with log_archive.exported_logs(collection) as parts:
+                async for part in parts:
+                    await TgClient.bot.send_document(
+                        chat_id=user_id, document=str(part),
+                        caption="Saved application logs (all retained sessions, UTC headers)"
+                        + ("" if synced else " — latest sync not confirmed"),
+                        disable_notification=True,
+                    )
+                    count += 1
+            if not count:
+                return await send_message(message, "No saved logs yet. Check that the archive is enabled and MongoDB is reachable.")
+            if message.chat.id != user_id:
+                await send_message(message, "Saved logs sent to your private bot chat.")
+        except Exception as exc:
+            LOGGER.warning("Saved log export failed (%s)", type(exc).__name__)
+            await send_message(message, "Saved-log export incomplete. Open the bot in private chat and try again. Check MongoDB connectivity if it persists.")
+
+
 @new_task
 async def log(_, message):
     uid = message.from_user.id
+    if len(message.command) > 1 and message.command[1].lower() == "saved":
+        if not await CustomFilters.sudo(_, message):
+            return
+        return await _send_saved_logs(message, uid)
     buttons = ButtonMaker()
     buttons.data_button("Log Disp", f"log {uid} disp")
     buttons.data_button("Web Log", f"log {uid} web")
+    if Config.DATABASE_URL:
+        buttons.data_button("Saved Logs", f"log {uid} saved")
     buttons.data_button("Close", f"log {uid} close", style=ButtonStyle.DANGER)
     await send_file(message, "log.txt", buttons=buttons.build_menu(2))
 
@@ -221,6 +258,11 @@ async def log_cb(_, query):
     user_id = query.from_user.id
     if user_id != int(data[1]):
         await query.answer("Not Yours!", show_alert=True)
+    elif data[2] == "saved":
+        if not await CustomFilters.sudo(_, query):
+            return await query.answer("Not authorized!", show_alert=True)
+        await query.answer("Preparing saved logs…")
+        await _send_saved_logs(message, user_id)
     elif data[2] == "close":
         await query.answer()
         await delete_message(message, message.reply_to_message)

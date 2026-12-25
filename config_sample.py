@@ -54,6 +54,11 @@ RCLONE_BUFFER_MB = 8
 RCLONE_CACHE_TTL = 600
 RCLONE_CACHE_MAX_SEARCHES = 32
 SYNC_WORKERS = 8
+# Incremental application log archive in MongoDB (requires DATABASE_URL).
+# Apply these three options on restart. Bounds: 2–60 seconds, 24–168 hours.
+LOG_ARCHIVE_ENABLED = True
+LOG_ARCHIVE_INTERVAL = 5
+LOG_ARCHIVE_RETENTION_HOURS = 72
 KEEPALIVE_ENABLED = True
 WEB_SINGLE_PROCESS = True
 UPLOAD_PATHS = {}

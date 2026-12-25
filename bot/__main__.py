@@ -28,6 +28,9 @@ async def main():
     )
 
     await load_settings()
+    from .core.log_archive import start_log_archive
+
+    start_log_archive()
 
     try:
         tz = timezone(Config.TIMEZONE)
@@ -75,7 +78,14 @@ async def main():
     )
 
 
-bot_loop.run_until_complete(main())
+try:
+    bot_loop.run_until_complete(main())
+except Exception:
+    LOGGER.exception("Bot startup failed")
+    from .core.log_archive import stop_log_archive
+
+    bot_loop.run_until_complete(stop_log_archive())
+    raise
 
 from .core.handlers import add_handlers
 from .helper.ext_utils.bot_utils import create_help_buttons
@@ -146,4 +156,37 @@ TgClient.bot.add_handler(
 )
 
 LOGGER.info("WZ Client(s) & Services Started !")
+
+# Heroku normally sends SIGTERM before replacing a dyno. Spend at most a few
+# seconds recording the signal and syncing logs, then stop with exit code 143.
+# This does not restart the process or change ordinary task handling.
+from signal import SIGTERM
+from .core import log_archive
+
+_shutdown_task = None
+
+
+async def _record_shutdown():
+    LOGGER.warning("SIGTERM received; Heroku/platform or administrator requested shutdown")
+    try:
+        await log_archive.stop_log_archive()
+    finally:
+        bot_loop.stop()
+
+
+def _on_sigterm():
+    global _shutdown_task
+    if _shutdown_task is None:
+        _shutdown_task = bot_loop.create_task(_record_shutdown())
+
+
+if log_archive.ARCHIVE is not None:
+    try:
+        bot_loop.add_signal_handler(SIGTERM, _on_sigterm)
+    except (NotImplementedError, RuntimeError, ValueError):
+        LOGGER.warning("SIGTERM log flush handler is unavailable")
+
 bot_loop.run_forever()
+if _shutdown_task is not None:
+    raise SystemExit(143)
+

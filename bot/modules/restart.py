@@ -210,6 +210,10 @@ async def confirm_restart(_, query):
             "-f",
             f"gunicorn|{BinConfig.ARIA2_NAME}|{BinConfig.QBIT_NAME}|{BinConfig.FFMPEG_NAME}|{BinConfig.RCLONE_NAME}|java|{BinConfig.SABNZBD_NAME}|7z|split",
         )
+        # update.py truncates log.txt; drain the previous session first.
+        from ..core.log_archive import stop_log_archive
+        LOGGER.info("Manual bot restart requested; archiving current logs")
+        await stop_log_archive()
         proc2 = await create_subprocess_exec("python3", "update.py")
         await gather(proc1.wait(), proc2.wait())
         async with aiopen(".restartmsg", "w") as f:

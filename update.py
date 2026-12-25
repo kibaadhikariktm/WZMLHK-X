@@ -27,6 +27,9 @@ var_list = [
     "UPSTREAM_REPO",
     "UPSTREAM_BRANCH",
     "UPDATE_PKGS",
+    "LOG_ARCHIVE_ENABLED",
+    "LOG_ARCHIVE_INTERVAL",
+    "LOG_ARCHIVE_RETENTION_HOURS",
 ]
 
 if path.exists("log.txt"):

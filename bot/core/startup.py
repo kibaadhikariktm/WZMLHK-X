@@ -352,16 +352,23 @@ async def load_configurations():
         async with aiopen(".netrc", "w"):
             pass
 
-    await (
+    LOGGER.info("Launching Aria2 and configured auxiliary services")
+    launch_status = await (
         await create_subprocess_shell(
             f"chmod 600 .netrc && cp .netrc /root/.netrc && chmod +x setpkgs.sh && ./setpkgs.sh {BinConfig.ARIA2_NAME} {BinConfig.SABNZBD_NAME}"
         )
     ).wait()
+    if launch_status:
+        LOGGER.warning("Download service launcher exited with status %s; checking API readiness", launch_status)
 
     if not Config.DISABLE_TORRENTS:
+        LOGGER.info("Launching qBittorrent (%s)", BinConfig.QBIT_NAME)
         process = await create_subprocess_exec(BinConfig.QBIT_NAME, "-d", f"--profile={getcwd()}")
-        if await process.wait():
-            LOGGER.warning("qBittorrent startup returned an error")
+        exit_code = await process.wait()
+        if exit_code:
+            LOGGER.warning("qBittorrent launcher exited with status %s; checking API readiness", exit_code)
+        else:
+            LOGGER.info("qBittorrent launcher finished; waiting for local API readiness")
     from .web_service import start_web
     if not environ.get("PORT"):
         await start_web()

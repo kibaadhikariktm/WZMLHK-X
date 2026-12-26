@@ -140,9 +140,20 @@ except Exception:
     LOGGER.exception("Bot startup failed")
     from .core.log_archive import stop_log_archive
 
-    from .core.web_service import stop_web
-    bot_loop.run_until_complete(stop_web())
-    bot_loop.run_until_complete(stop_log_archive())
+    async def cleanup_failed_start():
+        from asyncio import wait_for
+        from .core.web_service import stop_web
+        from .core.torrent_manager import TorrentManager
+        from .helper.ext_utils.db_handler import database
+        for operation in (TgClient.stop, TorrentManager.close_all, stop_web,
+                          stop_log_archive, database.disconnect):
+            try:
+                await wait_for(operation(), 5)
+            except Exception:
+                LOGGER.warning("Startup cleanup failed for %s", operation.__name__,
+                               exc_info=True)
+
+    bot_loop.run_until_complete(cleanup_failed_start())
     raise
 
 from .core.handlers import add_handlers

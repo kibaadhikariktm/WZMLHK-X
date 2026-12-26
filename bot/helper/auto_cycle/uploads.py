@@ -7,21 +7,26 @@ from pathlib import Path, PurePosixPath
 from threading import Event
 from contextlib import suppress
 
-from pyrogram.errors import FloodWait
+from pyrogram.errors import FloodWait, BadRequest
 from googleapiclient.errors import HttpError
 from googleapiclient.http import MediaFileUpload
 
 from ...core.config_manager import BinConfig
 from ...core.tg_client import TgClient
 from ..mirror_leech_utils.gdrive_utils.helper import GoogleDriveHelper
-from .planner import part_count, write_part
+from .planner import part_count, write_part, conversion_target
+from .recovery import ReviewRequired, LeaseLost, split_layout, digest_file
 
 
-async def flood_retry(fn, **kwargs):
+async def flood_retry(fn, before_attempt=None, rejected=None, **kwargs):
     while True:
+        if before_attempt:
+            await before_attempt()
         try:
             return await fn(**kwargs)
         except FloodWait as exc:
+            if rejected:
+                await rejected()
             await asyncio.sleep(exc.value + 1)
 
 
@@ -36,10 +41,91 @@ class Uploads:
     def key(self, suffix):
         return f'{self.job["_id"]}:{suffix}'
 
+    async def owned(self):
+        guard = getattr(self.status, "guard", None)
+        if guard is not None:
+            await guard.verify()
+        if self.status and getattr(getattr(self.status, "listener", None), "is_cancelled", False):
+            raise asyncio.CancelledError()
+
     async def record(self, key, **fields):
-        await self.receipts.update_one(
-            {"_id": key}, {"$set": {"job": self.job["_id"], **fields}}, upsert=True
-        )
+        await self.owned()
+        guard = getattr(self.status, "guard", None)
+        query = {"_id": key}
+        if guard is not None:
+            # Do not let a superseded worker overwrite newer receipts. A
+            # previously confirmed delivery is immutable across later attempts.
+            query["$or"] = [
+                {"generation": {"$exists": False}},
+                {"generation": {"$lte": guard.generation}},
+            ]
+            if fields.get("state") != "confirmed":
+                query["state"] = {"$ne": "confirmed"}
+            fields["generation"] = guard.generation
+        try:
+            await self.receipts.update_one(
+                query, {"$set": {"job": self.job["_id"], **fields}}, upsert=True
+            )
+        except Exception as exc:
+            # A conflicting unique _id means a different owner/state won.
+            if type(exc).__name__ == "DuplicateKeyError":
+                raise LeaseLost("Auto Cycle receipt ownership changed") from exc
+            raise
+
+    async def ensure_plan(self, index, plan):
+        key = self.key(f"plan:{index}")
+        old = await self.receipts.find_one({"_id": key})
+        if old and old.get("plan") != plan:
+            raise ReviewRequired(key, "Upload layout changed; existing receipts cannot be mixed")
+        if not old:
+            await self.record(key, state="delivery_plan", plan=plan)
+
+    async def delivered(self, entry):
+        """Reconcile *all* expected receipts before allocating download bytes."""
+        index = entry["index"]
+        kind = self.job.get("kind")
+        if kind in ("rclone", "gdrive"):
+            prefix = "rc" if kind == "rclone" else "gd"
+            row = await self.receipts.find_one({"_id": self.key(f"{prefix}:{index}")})
+            return bool(row and row.get("state") == "confirmed")
+        if kind != "telegram":
+            return False
+        plan = await self.receipts.find_one({"_id": self.key(f"plan:{index}")})
+        if plan:
+            count = plan["plan"]["count"]
+        else:
+            # Older jobs lack a part manifest. Infer only a provably fixed
+            # layout; conversion and media segmentation may change the count.
+            size = entry["size"]
+            identity = self.job.get("upload_identity")
+            if conversion_target(entry["name"], self.job.get("convert_video")):
+                if not identity or identity[0] != index:
+                    return False
+                size = identity[2]
+            split, count = split_layout(size, self.job["split_size"], self.job.get("equal_splits"))
+            if count > 1 and self.job.get("media_split") and not self.job.get("as_doc"):
+                return False
+            # The legacy binary equal-split formula is deterministic. If all
+            # of those old parts were confirmed, no newer layout is needed.
+            old_count = part_count(size, self.job["split_size"])
+            if old_count > 1 and self.job.get("equal_splits"):
+                old_split = size // old_count + size % old_count
+                count = part_count(size, old_split)
+        # Don't stop at the first missing part: another part may be ambiguous.
+        # Bound the list to the actual (usually small) part count.
+        complete = True
+        for part in range(count):
+            for n, dest in enumerate(self.job["destinations"]):
+                row = await self.telegram_receipt(self.key(f"tg:{index}:{part}:{n}"))
+                if not row or row.get("state") != "confirmed":
+                    complete = False
+                    # Sequential recipients/parts cannot legitimately be complete
+                    # beyond a never-started part; avoid giant missing scans.
+                    if row is None:
+                        return False
+                elif row.get("chat") != dest["chat"] or not row.get("message_id"):
+                    raise ReviewRequired(self.key(f"tg:{index}:{part}:{n}"), "Receipt destination mismatch")
+        return complete
 
     async def upload(self, entry, source):
         if self.job["kind"] == "telegram":
@@ -62,7 +148,9 @@ class Uploads:
                     await self.record(key, **fields)
                     return fields
             if journal and journal.get("state") == "album_sending":
-                raise ValueError("Album delivery was interrupted before confirmation. Check the dump before retrying; source retained.")
+                raise ReviewRequired(key, "Album delivery was interrupted before confirmation")
+        if receipt and receipt.get("state") == "sending":
+            raise ReviewRequired(key)
         return receipt
 
     async def telegram_album(self, items):
@@ -75,6 +163,13 @@ class Uploads:
             key = self.key(f"tg:{entry['index']}:0:0")
             receipt = await self.telegram_receipt(key)
             if not receipt or receipt.get("state") != "confirmed":
+                split, count = split_layout(entry["size"], self.job["split_size"], self.job.get("equal_splits"))
+                if count != 1:
+                    raise ValueError("Photo album entry exceeds its upload split limit")
+                await self.ensure_plan(entry["index"], {
+                    "name": entry["name"], "size": entry["size"],
+                    "split": split, "count": 1, "media_parts": [],
+                })
                 pending.append((entry, source))
         if not pending:
             return
@@ -97,8 +192,13 @@ class Uploads:
             self.status.part_offset = 0
             self.status.reset_upload()
         dest = self.job["destinations"][0]
+        publish_started = False
         async def before_publish():
+            nonlocal publish_started
+            if self.status:
+                self.status.validate_dump()
             await self.record(album_key, state="album_sending")
+            publish_started = True
 
         try:
             sent = await send_album(self.job, pending, dest, self.temp_dir, self.status,
@@ -113,7 +213,16 @@ class Uploads:
                     self.status.reset_upload()
                 await self.telegram(entry, source)
             return
-        confirmed_group(sent, len(pending))
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            if publish_started:
+                raise ReviewRequired(self.key(f"tg:{pending[0][0]['index']}:0:0"), "Album delivery was interrupted before confirmation") from exc
+            raise
+        try:
+            confirmed_group(sent, len(pending))
+        except Exception as exc:
+            raise ReviewRequired(self.key(f"tg:{pending[0][0]['index']}:0:0"), "Album response could not be confirmed") from exc
         records = [
             dict(key=self.key(f"tg:{entry['index']}:0:0"), state="confirmed",
                  chat=dest["chat"], message_id=message.id, name=source.name,
@@ -128,20 +237,44 @@ class Uploads:
 
     async def telegram(self, entry, source):
         size, index = entry["size"], entry["index"]
-        split = self.job["split_size"]
-        if not size:
-            raise ValueError("Telegram cannot upload a zero-byte file; use -ac with mirror.")
-        count = part_count(size, split)
+        split, count = split_layout(size, self.job["split_size"], self.job.get("equal_splits"))
         self.temp_dir.mkdir(parents=True, exist_ok=True)
-        if count > 1 and self.job.get("equal_splits"):
-            split = size // count + size % count
-            count = part_count(size, split)
         with TemporaryDirectory(dir=self.temp_dir) as folder:
             parts = []
             if count > 1 and self.job.get("media_split") and not self.job.get("as_doc"):
                 from .telegram import video_parts
                 parts = await video_parts(self.job, source, folder, split, count)
+            if parts and any(part.stat().st_size > self.job["split_size"] for part in parts):
+                raise ValueError("Video segment exceeds the requested split limit; source retained.")
+            layout = {"name": entry["name"], "size": size, "split": split,
+                      "count": len(parts) or count, "media_parts": []}
+            if parts:
+                # Segment boundaries/content can differ on a later FFmpeg run.
+                # Fingerprint before transmitting; never mix incompatible parts.
+                for part in parts:
+                    layout["media_parts"].append([part.name, part.stat().st_size,
+                                                 await self._digest(part)])
+            identity = self.job.get("upload_identity")
+            if identity and identity[0] == index:
+                layout["payload_digest"] = await self._digest(source)
+            previous = await self.receipts.find_one({"_id": self.key(f"plan:{index}")})
+            if not previous and count > 1:
+                legacy = await self.receipts.find_one({"_id": self.key(f"tg:{index}:0:0")})
+                original_count = part_count(size, self.job["split_size"])
+                original_split = size // original_count + size % original_count if self.job.get("equal_splits") else self.job["split_size"]
+                if legacy and (parts or original_split != split):
+                    raise ReviewRequired(self.key(f"plan:{index}"), "Legacy split layout cannot be verified")
+            await self.ensure_plan(index, layout)
             await self._deliver(source, index, size, split, len(parts) or count, parts)
+
+    async def _digest(self, path):
+        work = asyncio.create_task(asyncio.to_thread(digest_file, path))
+        try:
+            return await asyncio.shield(work)
+        except asyncio.CancelledError:
+            with suppress(Exception):
+                await work
+            raise
 
     async def _deliver(self, source, index, size, split, count, parts):
         from .telegram import send_file
@@ -152,7 +285,6 @@ class Uploads:
             primary = None
             payload = parts[part] if parts else source
             if count > 1 and not parts:
-                # Isolated scratch path, only one split part on disk at a time.
                 part_name = f"{source.name}.{part+1:0{max(3, len(str(count)))}d}"
                 payload = self.temp_dir / part_name
             if self.status:
@@ -161,42 +293,67 @@ class Uploads:
                 offset += payload.stat().st_size if parts else min(split, size - part * split)
             try:
                 for n, dest in enumerate(self.job["destinations"]):
-                    if asyncio.current_task().cancelling() or (self.status and self.status.listener.is_cancelled):
-                        raise asyncio.CancelledError()
+                    await self.owned()
                     key = self.key(f"tg:{index}:{part}:{n}")
                     receipt = await self.telegram_receipt(key)
                     if receipt and receipt.get("state") == "confirmed":
                         if n == 0:
                             primary = receipt
                         continue
-                    await self.record(key, state="sending")
                     kwargs = {"chat_id": dest["chat"], "disable_notification": True}
                     if dest.get("topic"):
                         kwargs["message_thread_id"] = dest["topic"]
-                    if primary is not None:
-                        # Prefer server-side copy; no second local-file upload.
-                        sent = await flood_retry(
-                            TgClient.bot.copy_message, from_chat_id=primary["chat"],
-                            message_id=primary["message_id"], **kwargs,
-                        )
-                    else:
-                        if count > 1 and not payload.exists():
-                            writing = asyncio.create_task(asyncio.to_thread(
-                                write_part, source, payload, part * split,
-                                min(split, size - part * split),
-                            ))
-                            try:
-                                await asyncio.shield(writing)
-                            except asyncio.CancelledError:
-                                with suppress(Exception):
-                                    await writing
-                                raise
+                    # Prepare locally *before* creating an uncertain send intent.
+                    if primary is None and count > 1 and not parts and not payload.exists():
+                        writing = asyncio.create_task(asyncio.to_thread(
+                            write_part, source, payload, part * split,
+                            min(split, size - part * split),
+                        ))
+                        try:
+                            await asyncio.shield(writing)
+                        except asyncio.CancelledError:
+                            with suppress(Exception):
+                                await writing
+                            raise
+                    if self.status:
+                        self.status.validate_dump()
+                    intent_written = False
+                    async def intent():
+                        nonlocal intent_written
                         if self.status:
                             self.status.validate_dump()
-                        sent = await send_file(self.job, payload, dest, self.temp_dir,
-                                               binary=count > 1 and not parts, status=self.status)
+                        await self.record(key, state="sending", chat=dest["chat"],
+                                          file_index=index, part=part, name=payload.name)
+                        intent_written = True
+                    try:
+                        if primary is not None:
+                            async def rejected():
+                                nonlocal intent_written
+                                await self.record(key, state="rejected")
+                                intent_written = False
+                            sent = await flood_retry(
+                                TgClient.bot.copy_message, before_attempt=intent, rejected=rejected,
+                                from_chat_id=primary["chat"],
+                                message_id=primary["message_id"], **kwargs,
+                            )
+                        else:
+                            sent = await send_file(self.job, payload, dest, self.temp_dir,
+                                                   binary=count > 1 and not parts, status=self.status,
+                                                   before_publish=intent)
+                    except BadRequest:
+                        # An explicit Telegram rejection proves this RPC was not
+                        # accepted. Other failures can be ambiguous.
+                        if intent_written:
+                            await self.record(key, state="rejected")
+                        raise
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        if intent_written:
+                            raise ReviewRequired(key, f"Telegram delivery uncertain ({type(exc).__name__})") from exc
+                        raise
                     if not sent or not getattr(sent, "id", None):
-                        raise RuntimeError("Telegram did not confirm delivery")
+                        raise ReviewRequired(key)
                     media = (getattr(sent, "video", None) or getattr(sent, "document", None)
                              or getattr(sent, "audio", None) or getattr(sent, "animation", None))
                     primary_data = {
@@ -220,6 +377,7 @@ class Uploads:
         if self.job["remote"].endswith(":"):
             dest = self.job["remote"] + self.job["folder"] + "/" + entry["name"]
         await self.record(key, state="sending", destination=dest)
+        await self.owned()
         proc = await asyncio.create_subprocess_exec(
             BinConfig.RCLONE_NAME, "copyto", str(source), dest,
             "--config", self.job["rclone_config"], "--immutable",
@@ -308,6 +466,7 @@ class Uploads:
             remote_id = await self.drive_id(key)
             found = await asyncio.to_thread(self.drive_get, remote_id)
             if found is None:
+                await self.owned()
                 found = await asyncio.to_thread(
                     lambda: service.files().create(
                         body={"id": remote_id, "name": component, "parents": [parent],
@@ -325,6 +484,7 @@ class Uploads:
         remote_id = await self.drive_id(key)
         found = await asyncio.to_thread(self.drive_get, remote_id)
         if found is None:
+            await self.owned()
             stopped = Event()
             loop = asyncio.get_running_loop()
             def transfer():

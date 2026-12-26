@@ -127,16 +127,12 @@ Only one Auto Cycle job per bot is active at once. The controller uses MongoDB
 checkpoints and receipts, verifies selected priorities before starting, waits for
 qBittorrent completion and checks local file sizes, uploads sequentially, then
 detaches and cleans the entire confirmed batch. If the container loses local
-storage, it downloads unfinished files again. Successfully recorded uploads are
-not repeated; if Telegram accepts a message but the process dies before MongoDB
-confirms the receipt, that part may be duplicated. Remote files/messages already
-recorded as confirmed are not automatically revalidated if manually deleted.
+storage, it downloads unfinished files again. Confirmed upload receipts are reconciled before downloading a batch. A verified local payload on the same filesystem is reused without another download. If the filesystem was replaced, unfinished files may need downloading again. An uncertain Telegram delivery is paused for manual review rather than replayed blindly. Remote files/messages already recorded as confirmed are not automatically revalidated if manually deleted.
 
 Use /status for the active job, and /c_<eight-character-ID> (default alias) for queued or
 active jobs (use the stop command displayed in /status). Cancelling does
 not delete already delivered messages or remote objects. Retryable failures
-wait 60 seconds. Invalid metadata/destinations may stop a job; cancel failed
-jobs to clear their local staging. MongoDB stores pending jobs across restarts. Keep the database backed up.
+retry after 60 seconds while other jobs can run. Invalid metadata/destinations may stop a job; failed staging is cleaned when safely detached. Existing job IDs and receipts remain in MongoDB. MongoDB stores pending jobs across restarts. Keep the database backed up.
 
 ## Scope and resource use
 
@@ -200,3 +196,12 @@ also been syntax-compiled. A live qBittorrent/Telegram/MongoDB/cloud integration
 test is still required before using this on large production torrents. Begin
 with a small multi-file torrent and deliberately restart during download and
 upload to validate your deployment.
+
+## Recovery and uncertain Telegram deliveries
+
+- The worker logs the job ID, batch, stage and confirmed file count. It renews its MongoDB lease every 20 seconds and retries transient renewal errors while the existing 90-second lease remains valid. A lost lease stops work.
+- If a Telegram upload might have succeeded without a recorded response, the job pauses in review. Check the saved dump. Use the command shown in the notice: `/acresolve JOB_ID FILE_INDEX PART MESSAGE_ID [DEST_INDEX]` to confirm a specific existing media message, or replace MESSAGE_ID with `retry` **only after verifying that no message was delivered**. Command suffixes apply. More than one uncertain part may require review. A changed legacy multipart layout may be impossible to reconcile safely; do not mix old and new parts.
+- Completion notifications resume from the last recorded page if interrupted. Like any Telegram send, an acknowledgement lost immediately after sending a page can result in that page appearing twice.
+- No status layout, styling, commands or normal torrent/transfer defaults have been changed. The Auto Cycle backend rate/ETA calculation and refresh have been corrected.
+- New jobs deduplicate submissions by bot, chat and command message ID. A new command message is a new job.
+- Torrent metadata timeout uses the effective TORRENT_TIMEOUT value; if unset, metadata uses 600 seconds and a stalled download uses 1800 seconds. Three unsuccessful initial metadata timeouts stop a job rather than retry forever. A plain HTTP URL which fails to register a torrent within 60 seconds (or the configured shorter timeout) is rejected, not retried as a torrent.

@@ -16,6 +16,9 @@ from ..mirror_leech_utils.upload_utils.telegram_uploader import TelegramUploader
 def check_stopped(status):
     if current_task().cancelling() or (status and status.listener.is_cancelled):
         raise CancelledError()
+    guard = getattr(status, "guard", None)
+    if guard:
+        guard.local_check()
 
 
 class CycleUploader(TelegramUploader):
@@ -34,8 +37,9 @@ class CycleUploader(TelegramUploader):
 
 class Destination:
     """A reply target which survives deletion of the original command message."""
-    def __init__(self, client, target, status=None):
+    def __init__(self, client, target, status=None, before_publish=None):
         self.status = status
+        self.before_publish = before_publish
         self.client = client
         self.chat = SimpleNamespace(id=target["chat"])
         self.topic = target.get("topic")
@@ -46,7 +50,15 @@ class Destination:
             kwargs["message_thread_id"] = self.topic
         check_stopped(self.status)
         if self.status:
+            if callable(getattr(self.status, "validate_dump", None)):
+                self.status.validate_dump()
+            guard = getattr(self.status, "guard", None)
+            if guard:
+                await guard.verify()
             self.status.reset_upload()
+        if self.before_publish:
+            await self.before_publish()
+        check_stopped(self.status)
         try:
             result = await getattr(self.client, method)(chat_id=self.chat.id, **kwargs)
         except Exception:
@@ -75,7 +87,7 @@ async def fail(reason):
 
 
 @asynccontextmanager
-async def prepared_file(job, payload, target, scratch, binary=False, status=None):
+async def prepared_file(job, payload, target, scratch, binary=False, status=None, before_publish=None):
     check_stopped(status)
     uid = job["user_id"]
     settings = user_data.get(uid, {})
@@ -119,13 +131,13 @@ async def prepared_file(job, payload, target, scratch, binary=False, status=None
         # an already checkpointed single upload.
         uploader._bot_pm = uploader._private_output = uploader._media_group = False
         uploader._up_path = str(path)
-        uploader._sent_msg = Destination(client, target, status)
+        uploader._sent_msg = Destination(client, target, status, before_publish)
         caption = await uploader._prepare_file(path.name, folder)
         yield uploader, caption, path
 
 
-async def send_file(job, payload, target, scratch, binary=False, status=None):
-    async with prepared_file(job, payload, target, scratch, binary, status) as (uploader, caption, path):
+async def send_file(job, payload, target, scratch, binary=False, status=None, before_publish=None):
+    async with prepared_file(job, payload, target, scratch, binary, status, before_publish) as (uploader, caption, path):
         if not await uploader._upload_file(caption, path.name, str(path)):
             raise RuntimeError("Telegram upload was interrupted.")
         return uploader._sent_msg

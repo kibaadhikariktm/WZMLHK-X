@@ -30,8 +30,13 @@ async def recover():
         LOGGER.exception("Auto Cycle recovery unavailable")
 
 
-async def shutdown():
+async def shutdown(timeout=10):
     import sys
     controller = sys.modules.get(__name__ + ".controller")
     if controller is not None and getattr(controller, "WORKER", None):
-        await controller.stop_worker()
+        await controller.stop_worker(timeout)
+
+
+async def resolve_review(client, message):
+    from .controller import resolve_review as resolve
+    await resolve(client, message)

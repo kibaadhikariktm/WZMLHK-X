@@ -11,7 +11,7 @@ def summary(job):
     return (
         f"<b>[ MONARCH // CLOUD ]</b>\n<b>AUTO CYCLE COMPLETE</b>\n<b>{escape(job['name'][:200])}</b>"
         f"\n├ <b>SIZE</b>  {get_readable_file_size(job['completed_bytes'])}"
-        f"\n├ <b>RUN</b>  {get_readable_time(time() - job['created'])}"
+        f"\n├ <b>RUN</b>  {get_readable_time(job.get('finished_at', time()) - job['created'])}"
         f"\n├ <b>MODE</b>  #qBit → #{mode} · #AutoCycle"
         f"\n├ <b>FILES</b>  {len(job['done'])}/{job['total_files']}"
         f"\n└ <b>Task By</b>  {escape(user)}"

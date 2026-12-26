@@ -32,6 +32,7 @@ class BotCommands:
         "Search": "search",
         "Users": "users",
         "BatchRetry": "bretry",
+        "AutoCycleResolve": "acresolve",
         "CancelTask": ["cancel", "c"],
         "CancelAll": ["cancelall", "call"],
         "ForceStart": ["forcestart", "fs"],

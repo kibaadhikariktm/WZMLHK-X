@@ -131,7 +131,7 @@ stub("googleapiclient.http", MediaFileUpload=object)
 stub("bot.core", __path__=[])
 stub("bot.core.config_manager", BinConfig=types.SimpleNamespace(RCLONE_NAME="rclone"))
 bot=types.SimpleNamespace()
-stub("bot.core.tg_client", TgClient=types.SimpleNamespace(bot=bot))
+stub("bot.core.tg_client", TgClient=types.SimpleNamespace(bot=bot, ID=12345))
 stub("bot.helper.mirror_leech_utils", __path__=[])
 stub("bot.helper.mirror_leech_utils.gdrive_utils", __path__=[])
 stub("bot.helper.mirror_leech_utils.gdrive_utils.helper", GoogleDriveHelper=object)
@@ -157,6 +157,11 @@ class UploadTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(receipts.rows[job["_id"]+":tg:0:0:0"]["state"],"confirmed")
             self.assertEqual(receipts.rows[job["_id"]+":tg:0:0:1"]["state"],"sending")
             bot.copy_message=AsyncMock(return_value=types.SimpleNamespace(id=92))
+            with self.assertRaises(controller.ReviewRequired):
+                await Uploads(job,receipts,Path(d,"parts")).upload(entry,source)
+            bot.copy_message.assert_not_awaited()
+            # Explicit operator reconciliation after checking the dump.
+            receipts.rows[job["_id"]+":tg:0:0:1"]["state"]="retry"
             await Uploads(job,receipts,Path(d,"parts")).upload(entry,source)
             primary.assert_awaited_once()
             self.assertEqual(bot.copy_message.await_args.kwargs["message_thread_id"],8)
@@ -264,6 +269,7 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
         files=[{"index":0,"name":"folder/a","size":3},{"index":1,"name":"folder/b","size":4}]
         job={"_id":"c"*32,"status":"running","created":0,"user_id":1,"chat":1,
              "message_id":2,"is_leech":True,"name":"test","manifest":"digest",
+             "destinations":[{"chat":-1001234567890,"topic":42}],
              "done":[],"skipped":[],"batch":deepcopy(files),"completed_bytes":0,
              "total_bytes":7,"total_files":2,"cap":50*GIB,"max_files":64,"split_size":0}
         jobs=FakeJobs(job)
@@ -874,7 +880,7 @@ class UploadCancellationTests(unittest.IsolatedAsyncioTestCase):
         snapshots=[]
         async def panel(message):
             snapshots.append([task.phase for task in bot_module.task_dict.values()])
-        jobs=types.SimpleNamespace(insert_one=AsyncMock())
+        jobs=types.SimpleNamespace(insert_one=AsyncMock(), find_one=AsyncMock(return_value=None))
         with patch.dict(bot_module.task_dict,{},clear=True), patch.object(controller,"ensure_worker"), \
              patch.object(controller,"collections",return_value=(jobs,None)), \
              patch.object(controller.Qbit,"check_version",AsyncMock()), \
@@ -891,6 +897,9 @@ class UploadCancellationTests(unittest.IsolatedAsyncioTestCase):
                              [{"chat":-1001234567890,"topic":42}])
             show.assert_awaited_once_with(msg)
             self.assertEqual(snapshots, [["QueueDl"]])
+            jobs.find_one.return_value = {"_id":jobs.insert_one.await_args.args[0]["_id"]}
+            await controller.start_cycle(listener,{"link":"magnet:?xt=abc","-ac":True,"-sp":"100"})
+            jobs.insert_one.assert_awaited_once()
 
     async def test_cancel_aliases_and_reply(self):
         lookup=AsyncMock(return_value=self.status)
@@ -1250,7 +1259,7 @@ class StatusAndNetworkTests(unittest.IsolatedAsyncioTestCase):
         cycle.phase="Download"
         cycle.dlspeed=10
         cycle.batch_downloaded=120
-        self.assertEqual(float(cycle.eta()),18)
+        self.assertEqual(float(cycle.eta()),8)
         cycle.phase="Upload"
         cycle.source_size=200
         cycle.payload_size=400
@@ -1851,9 +1860,9 @@ class CyclePhotoAlbumTests(unittest.IsolatedAsyncioTestCase):
                 raise TimeoutError("unknown outcome")
             sender = AsyncMock(side_effect=send_album)
             with patch.object(telegram,"send_album",sender):
-                with self.assertRaises(TimeoutError):
+                with self.assertRaises(controller.ReviewRequired):
                     await uploader.telegram_album(items)
-                with self.assertRaisesRegex(ValueError,"interrupted before confirmation"):
+                with self.assertRaisesRegex(controller.ReviewRequired,"interrupted before confirmation"):
                     await uploader.telegram_album(items)
             sender.assert_awaited_once()
 
@@ -1900,7 +1909,7 @@ class CycleFilenameFilterTests(unittest.IsolatedAsyncioTestCase):
         job = {"_id": "f"*32, "sudo": True, "kind": "telegram", "excluded": ["txt"],
                "file_blacklist_keywords": ["sample.mp4"], "file_blacklist_regex": [r"^trailer.*\.mp4$"],
                "blacklist": [], "torrent": b"test"}
-        status = types.SimpleNamespace(job=job)
+        status = types.SimpleNamespace(job=job, validate_dump=lambda: None)
         files = [{"index": 0, "name": "folder/sample.mp4", "size": 11},
                  {"index": 1, "name": "folder/trailer01.mp4", "size": 12},
                  {"index": 2, "name": "folder/info.txt", "size": 13},
@@ -1922,6 +1931,201 @@ class CycleFilenameFilterTests(unittest.IsolatedAsyncioTestCase):
             job["file_blacklist_keywords"] = ["movie.mp4"]
             await controller.metadata(qb, status, Path(d))
             self.assertEqual(job["skipped"], [0, 1, 2])
+
+
+
+class DurableRecoveryTests(unittest.IsolatedAsyncioTestCase):
+    def job(self, files):
+        return {"_id": "9"*32, "status": "running", "created": 0, "chat": 1,
+                "user_id": 1, "message_id": 12, "name": "pack", "kind": "telegram",
+                "is_leech": True, "destinations": [{"chat": -1001234567890, "topic": 42}],
+                "manifest": "digest", "done": [], "skipped": [], "batch": deepcopy(files),
+                "total_files": len(files), "total_bytes": sum(f["size"] for f in files),
+                "completed_bytes": 0, "split_size": 100, "cap": 50*GIB, "max_files": 64}
+
+    async def test_confirmed_receipts_reconciled_without_downloading(self):
+        files = [{"index": i, "name": f"{i}.bin", "size": 4} for i in range(2)]
+        job = self.job(files)
+        receipts, jobs = FakeReceipts(), FakeJobs(job)
+        for f in files:
+            key = f"{job['_id']}:tg:{f['index']}:0:0"
+            receipts.rows[key] = {
+                "_id": key, "state": "confirmed", "chat": job["destinations"][0]["chat"], "message_id": 100+f["index"]}
+        qb = types.SimpleNamespace(detach=AsyncMock())
+        with tempfile.TemporaryDirectory() as d, patch.object(controller, "ROOT", Path(d)), \
+             patch.object(controller, "metadata", AsyncMock()) as metadata, \
+             patch.object(controller, "download", AsyncMock()) as download, \
+             patch.object(controller, "publish_progress", AsyncMock()):
+            self.assertTrue(await controller.run_cycle(qb, controller.CycleStatus(job, jobs), receipts))
+            metadata.assert_not_awaited()
+            download.assert_not_awaited()
+            self.assertEqual(jobs.job["done"], [0, 1])
+            self.assertEqual(jobs.job["completed_bytes"], 8)
+            self.assertTrue(jobs.job["completion_pending"])
+
+    async def test_legacy_equal_split_confirmed_parts_do_not_redownload(self):
+        files = [{"index": 0, "name": "legacy.bin", "size": 49}]
+        job = dict(self.job(files), split_size=10, equal_splits=True)
+        receipts = FakeReceipts()
+        # Prior release used 13-byte parts (four total) for 49 bytes / limit 10.
+        for part in range(4):
+            key = f"{job['_id']}:tg:0:{part}:0"
+            receipts.rows[key] = {"_id":key,"state":"confirmed","chat":job["destinations"][0]["chat"],"message_id":50+part}
+        self.assertTrue(await Uploads(job,receipts,Path("/tmp")).delivered(files[0]))
+
+    async def test_verified_payload_reused_and_changed_payload_not_reused(self):
+        from bot.helper.auto_cycle.recovery import local_checkpoint, locally_verified
+        files = [{"index": 0, "name": "file.bin", "size": 4}]
+        job = self.job(files)
+        with tempfile.TemporaryDirectory() as d, patch.object(controller, "ROOT", Path(d)):
+            root = Path(d, job["_id"])
+            payload = root/"payload"
+            payload.mkdir(parents=True)
+            (payload/"file.bin").write_bytes(b"test")
+            job["verified"] = local_checkpoint(root, payload, files)
+            self.assertTrue(locally_verified(root, payload, files, job["verified"]))
+            (payload/"file.bin").write_bytes(b"xxxx")
+            self.assertFalse(locally_verified(root, payload, files, job["verified"]))
+            job["verified"] = local_checkpoint(root, payload, files)
+            jobs = FakeJobs(job)
+            receipts = FakeReceipts()
+            qb = types.SimpleNamespace(detach=AsyncMock())
+            upload = AsyncMock()
+            @asynccontextmanager
+            async def slot(*args): yield
+            with patch.object(controller, "metadata", AsyncMock()) as metadata, \
+                 patch.object(controller, "download", AsyncMock()) as download, \
+                 patch.object(controller, "slot", slot), patch.object(Uploads, "upload", upload), \
+                 patch.object(controller, "publish_progress", AsyncMock()):
+                self.assertTrue(await controller.run_cycle(qb, controller.CycleStatus(job,jobs), receipts))
+                metadata.assert_not_awaited()
+                download.assert_not_awaited()
+                upload.assert_awaited_once()
+
+    async def test_uncertain_receipt_pauses_before_download(self):
+        files = [{"index": 0, "name": "file.bin", "size": 4}]
+        job = self.job(files)
+        jobs, receipts = FakeJobs(job), FakeReceipts()
+        key = job["_id"]+":tg:0:0:0"
+        receipts.rows[key] = {"_id": key, "state": "sending", "chat": job["destinations"][0]["chat"]}
+        with tempfile.TemporaryDirectory() as d, patch.object(controller, "ROOT", Path(d)), \
+             patch.object(controller, "metadata", AsyncMock()) as metadata, \
+             patch.object(controller, "download", AsyncMock()) as download:
+            with self.assertRaises(controller.ReviewRequired):
+                await controller.run_cycle(types.SimpleNamespace(), controller.CycleStatus(job,jobs), receipts)
+            metadata.assert_not_awaited()
+            download.assert_not_awaited()
+            self.assertEqual(jobs.job["done"], [])
+
+    async def test_pending_batch_can_shrink(self):
+        files = [{"index": i, "name": f"{i}.bin", "size": 500} for i in range(2)]
+        job = self.job(files)
+        job["split_size"] = 1000
+        status = controller.CycleStatus(job, FakeJobs(job))
+        with tempfile.TemporaryDirectory() as d, patch.object(controller, "disk_usage",
+                return_value=types.SimpleNamespace(free=controller.reserve_bytes(controller.Config.STORAGE_LIMIT)+700)):
+            self.assertEqual(controller.fit_pending_batch(status,files,Path(d),10), files[:1])
+
+    async def test_heartbeat_transient_error_then_recovery(self):
+        now = controller.time()
+        job = dict(self.job([]), lease_generation=1)
+        good = types.SimpleNamespace(matched_count=1)
+        jobs = types.SimpleNamespace(update_one=AsyncMock(side_effect=[TimeoutError(),good,good,good,good]))
+        guard = controller.LeaseGuard(jobs,job,"token",now+90)
+        child = asyncio.create_task(asyncio.sleep(10))
+        with patch.object(controller,"HEARTBEAT_SECONDS",.001):
+            pulse = asyncio.create_task(controller.heartbeat(jobs,"token",child,guard))
+            try:
+                # Retry delay is two seconds, so a brief outage cannot kill a job.
+                await asyncio.sleep(2.05)
+                self.assertFalse(child.done())
+                self.assertFalse(guard.lost)
+                self.assertGreaterEqual(jobs.update_one.await_count,3)
+            finally:
+                pulse.cancel(); child.cancel()
+                await asyncio.gather(pulse,child,return_exceptions=True)
+
+    async def test_heartbeat_real_lease_loss_cancels(self):
+        job = dict(self.job([]), lease_generation=7)
+        jobs = types.SimpleNamespace(update_one=AsyncMock(return_value=types.SimpleNamespace(matched_count=0)))
+        guard = controller.LeaseGuard(jobs,job,"token",controller.time()+90)
+        child = asyncio.create_task(asyncio.sleep(10))
+        with patch.object(controller,"HEARTBEAT_SECONDS",.001):
+            await controller.heartbeat(jobs,"token",child,guard)
+        await asyncio.gather(child,return_exceptions=True)
+        self.assertTrue(child.cancelled())
+        self.assertTrue(guard.lost)
+        with self.assertRaises(controller.LeaseLost):
+            guard.filter()
+
+    async def test_checkpoint_requires_current_lease(self):
+        job = dict(self.job([]), lease_generation=1)
+        jobs = types.SimpleNamespace(find_one=AsyncMock(return_value=None),update_one=AsyncMock())
+        guard = controller.LeaseGuard(jobs,job,"token",controller.time()+90)
+        with self.assertRaises(controller.LeaseLost):
+            await controller.save(controller.CycleStatus(job,jobs,guard),stage="uploading")
+        jobs.update_one.assert_not_awaited()
+
+    async def test_retry_leaves_worker_available_and_checkpoint_intact(self):
+        job = self.job([{"index":0,"name":"file","size":4}])
+        jobs, receipts = FakeJobs(job), FakeReceipts()
+        @asynccontextmanager
+        async def session(): yield None
+        with tempfile.TemporaryDirectory() as d, patch.object(controller,"ROOT",Path(d)), \
+             patch.object(controller.Qbit,"session_context",session), \
+             patch.object(controller.Qbit,"check_version",AsyncMock()), \
+             patch.object(controller.Qbit,"detach",AsyncMock()), \
+             patch.object(controller,"run_cycle",AsyncMock(side_effect=controller.SpaceUnavailable("disk"))), \
+             patch.object(controller,"notice",AsyncMock()), patch.dict(bot_module.task_dict,{},clear=True):
+            await asyncio.wait_for(controller.process(job,jobs,receipts),1)
+            self.assertEqual(jobs.job["status"],"waiting")
+            self.assertGreater(jobs.job["retry_at"],controller.time())
+            self.assertEqual(jobs.job["batch"],job["batch"])
+            self.assertEqual(len(bot_module.task_dict),1)
+
+    async def test_completion_page_checkpoint_resumes(self):
+        job = dict(self.job([]),status="completed",kind="telegram",completion_pending=True,completion_next_page=1)
+        jobs, receipts = FakeJobs(job), FakeReceipts()
+        guard = types.SimpleNamespace(verify=AsyncMock(),filter=lambda:{})
+        async def pages(*args):
+            for page in ("first","second","third"):
+                yield page
+        with patch.object(controller,"completion_pages",pages), \
+             patch.object(controller,"notice",AsyncMock(side_effect=[object(),None])) as notice, \
+             patch.object(controller,"delete_cycle_source",AsyncMock()):
+            await controller.deliver_completion(job,jobs,receipts,guard)
+            self.assertEqual([call.args[1] for call in notice.await_args_list],["second","third"])
+            self.assertEqual(jobs.job["completion_next_page"],2)
+            self.assertTrue(jobs.job["completion_pending"])
+        with patch.object(controller,"completion_pages",pages), \
+             patch.object(controller,"notice",AsyncMock(return_value=object())) as notice, \
+             patch.object(controller,"delete_cycle_source",AsyncMock()) as delete:
+            await controller.deliver_completion(deepcopy(jobs.job),jobs,receipts,guard)
+            notice.assert_awaited_once()
+            self.assertEqual(notice.await_args.args[1],"third")
+            self.assertFalse(jobs.job["completion_pending"])
+            delete.assert_awaited_once()
+
+    def test_equal_split_never_exceeds_limit(self):
+        from bot.helper.auto_cycle.recovery import split_layout
+        for size in range(1,300):
+            for limit in range(1,30):
+                split, count = split_layout(size,limit,True)
+                self.assertLessEqual(split,limit)
+                self.assertEqual(count,part_count(size,split))
+        self.assertEqual(split_layout(49,10,True),(10,5))
+
+    async def test_autocycle_speed_reaches_overview(self):
+        from inspect import iscoroutinefunction
+        get_status = original_function("bot/modules/status.py","get_download_status",
+                                       iscoroutinefunction=iscoroutinefunction)
+        cycle = controller.CycleStatus(self.job([]),FakeJobs(self.job([])))
+        cycle.phase = controller.MirrorStatus.STATUS_DOWNLOAD
+        cycle.dlspeed = 7 * 1024 * 1024
+        phase, speed, engine = await get_status(cycle)
+        self.assertEqual(phase,controller.MirrorStatus.STATUS_DOWNLOAD)
+        self.assertEqual(speed,cycle.speed())
+        self.assertTrue(engine.startswith("Auto Cycle"))
 
 
 if __name__=="__main__":

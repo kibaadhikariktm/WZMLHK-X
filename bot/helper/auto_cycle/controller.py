@@ -11,7 +11,7 @@ from pathlib import Path, PurePosixPath
 from shutil import disk_usage, rmtree
 from time import time, monotonic
 from types import SimpleNamespace
-from uuid import uuid4
+from uuid import uuid4, uuid5, NAMESPACE_URL
 from contextlib import asynccontextmanager, suppress
 import json
 
@@ -36,6 +36,8 @@ from .conversion import prepare_video
 from .qbit import Qbit, STOPPED
 from .uploads import Uploads
 from .completion import completion_pages, summary
+from .recovery import (ReviewRequired, LeaseLost, SpaceUnavailable, MetadataUnavailable,
+                       local_checkpoint, locally_verified)
 
 ROOT = Path(DOWNLOAD_DIR) / ".auto-cycle"
 ACTIVE = {}
@@ -44,6 +46,15 @@ ADMISSION_LOCK = asyncio.Lock()
 WAKE = asyncio.Event()
 LEASE_SECONDS = 90
 RETRY_SECONDS = 60
+HEARTBEAT_SECONDS = 20
+DB_DEADLINE = 8
+LEASE_MARGIN = 5
+NOTICE_TIMEOUT = 8
+METADATA_ATTEMPTS = 3
+PENDING_STATES = ("queued", "running", "waiting", "review")
+RUNNABLE_STATES = ("queued", "running", "waiting")
+TERMINAL_STATES = ("cancelled", "completed", "failed")
+
 
 
 class Cancelled(Exception):
@@ -56,6 +67,43 @@ class DumpChanged(Exception):
 
 class PermanentError(Exception):
     pass
+
+
+class LeaseGuard:
+    def __init__(self, jobs, job, token, expires):
+        self.jobs, self.job_id, self.token = jobs, job["_id"], token
+        self.generation = job["lease_generation"]
+        self.expires = expires
+        self.deadline = monotonic() + max(0, expires - time())
+        self.lost = False
+
+    def local_check(self):
+        if self.lost or time() >= self.expires - LEASE_MARGIN or monotonic() >= self.deadline - LEASE_MARGIN:
+            raise LeaseLost("Auto Cycle ownership expired or could not be verified")
+
+    def filter(self):
+        self.local_check()
+        return {"lease_owner": self.token, "lease_generation": self.generation,
+                "lease_until": {"$gt": time() + LEASE_MARGIN}}
+
+    async def verify(self):
+        query = {"_id": self.job_id, "status": {"$ne": "cancelled"}, **self.filter()}
+        budget = min(DB_DEADLINE, self.deadline - monotonic() - LEASE_MARGIN)
+        if budget <= 0:
+            raise LeaseLost("Auto Cycle ownership deadline reached")
+        row = await asyncio.wait_for(self.jobs.find_one(query, {"_id": 1}), budget)
+        if not row:
+            self.lost = True
+            raise LeaseLost("Auto Cycle ownership changed or task was cancelled")
+        self.local_check()
+
+    def renewed(self, expires):
+        self.expires = expires
+        self.deadline = monotonic() + max(0, expires - time())
+
+
+def owned_filter(status):
+    return status.guard.filter() if status.guard else {}
 
 
 def collections():
@@ -87,7 +135,7 @@ def cancel_command(job):
 
 async def notice(job, text):
     try:
-        return await send_message(job["chat"], text, **topic_kwargs(job.get("topic")))
+        return await asyncio.wait_for(send_message(job["chat"], text, **topic_kwargs(job.get("topic"))), NOTICE_TIMEOUT)
     except Exception:
         LOGGER.warning("Auto Cycle status message failed for %s", job["_id"][:8])
 
@@ -98,7 +146,7 @@ async def start_cycle(listener, args):
     try:
         if not listener.is_qbit or listener.is_seedr or Config.DISABLE_TORRENTS:
             raise ValueError("Auto Cycle is available only with /qbleech and /qbmirror.")
-        dump = auto_cycle_dump()
+        dump = auto_cycle_dump() if listener.is_leech else None
         if listener.is_leech and args.get("-up"):
             raise ValueError("Auto Cycle leech uses AUTO_CYCLE_DUMP_CHAT. Remove -up.")
         listener.is_auto_cycle = True
@@ -162,7 +210,8 @@ async def start_cycle(listener, args):
         user = listener.user
         topic = getattr(msg, "message_thread_id", None)
         job = {
-            "_id": uuid4().hex, "status": "queued", "created": time(),
+            "_id": uuid5(NAMESPACE_URL, f"wz-auto-cycle:{TgClient.ID}:{msg.chat.id}:{msg.id}").hex,
+            "status": "queued", "created": time(), "stage": "planned",
             "source": source, "convert_video": rule, "user_id": listener.user_id, "chat": msg.chat.id,
             # Freeze the effective mode so restart receipts remain consistent.
             "mp4_reencode": mp4_reencode_enabled(listener.user_dict),
@@ -213,8 +262,12 @@ async def start_cycle(listener, args):
             raise ValueError("Unsupported Auto Cycle upload destination.")
         # Durable command accepted before any payload download or message deletion.
         async with ADMISSION_LOCK:
+            existing = await asyncio.wait_for(jobs.find_one({"chat": job["chat"], "message_id": job["message_id"]}, {"_id": 1}), DB_DEADLINE)
+            if existing:
+                await notice(job, f"Auto Cycle request already recorded: <code>{existing['_id'][:8]}</code>")
+                return
             if not job["sudo"]:
-                query = {"status": {"$in": ["queued", "running", "waiting"]}}
+                query = {"status": {"$in": list(PENDING_STATES)}}
                 async with task_dict_lock:
                     normal = [t for t in task_dict.values() if not isinstance(t, CycleStatus)]
                 for key, default, selector, count in (
@@ -225,7 +278,11 @@ async def start_cycle(listener, args):
                     limit = int(listener.user_dict.get(key, default) or 0)
                     if limit > 0 and count + await jobs.count_documents({**query, **selector}) >= limit:
                         raise ValueError("Concurrent task limit exceeded (including queued Auto Cycle jobs).")
-            await jobs.insert_one(job)
+            try:
+                await jobs.insert_one(job)
+            except DuplicateKeyError:
+                await notice(job, f"Auto Cycle request already recorded: <code>{job['_id'][:8]}</code>")
+                return
     except Exception as exc:
         LOGGER.warning("Auto Cycle admission failed: %s", type(exc).__name__)
         await send_message(msg, f"<b>[ MONARCH // CLOUD ]</b>\n<b>AUTO CYCLE NOT STARTED</b>\n{escape(str(exc)[:350])}")
@@ -256,8 +313,10 @@ async def start_cycle(listener, args):
 class CycleStatus:
     engine = "Auto Cycle · qBittorrent"
 
-    def __init__(self, job, jobs):
-        self.job, self.jobs = job, jobs
+    def __init__(self, job, jobs, guard=None):
+        self.job, self.jobs, self.guard = job, jobs, guard
+        self.refresh_task = None
+        self.refresh_at = 0
         self.mid = -int(job["_id"][:15], 16)
         self.phase = MirrorStatus.STATUS_PAUSED
         self.dlspeed = self.batch_downloaded = 0
@@ -298,7 +357,8 @@ class CycleStatus:
         batch = self.job.get("batch", [])
         total = sum(f["size"] for f in batch)
         if self.phase == MirrorStatus.STATUS_DOWNLOAD:
-            return min(total, self.batch_downloaded), total
+            already = sum(f["size"] for f in batch if f["index"] in self.job["done"])
+            return min(total, already + self.batch_downloaded), total
         if self.phase == MirrorStatus.STATUS_QUEUEUP:
             return total, total
         pending = {f["index"] for f in batch}
@@ -336,6 +396,7 @@ class CycleStatus:
             self.upload_rate = (current - self.upload_bytes) / delta
             self.upload_time, self.upload_bytes = now, current
         self.last_update = now
+        schedule_progress(self)
 
     def speed(self):
         if self.phase == MirrorStatus.STATUS_UPLOAD:
@@ -351,9 +412,9 @@ class CycleStatus:
             rate = self.upload_rate * self.source_size / max(1, self.payload_size)
         else:
             return "—"
-        if not rate or not total:
+        if not total or (not rate and current < total):
             return "—"
-        return get_readable_time(max(0, total - current) / rate)
+        return get_readable_time(max(0, total - current) / rate) if rate else get_readable_time(0)
 
     async def cancel_task(self):
         # Persist cancellation before stopping any active operation.
@@ -402,28 +463,76 @@ async def slot(status, kind):
 async def check_cancel(status):
     if intervals.get("stopAll"):
         raise asyncio.CancelledError()
-    if status.listener.is_cancelled or await status.jobs.find_one(
-        {"_id": status.gid(), "status": "cancelled"}, {"_id": 1}
-    ):
+    if status.listener.is_cancelled:
+        raise Cancelled()
+    if status.guard:
+        await status.guard.verify()
+    elif await status.jobs.find_one({"_id": status.gid(), "status": "cancelled"}, {"_id": 1}):
         raise Cancelled()
 
 
 async def save(cycle, **fields):
+    if cycle.guard:
+        await cycle.guard.verify()
     result = await cycle.jobs.update_one(
-        {"_id": cycle.gid(), "status": {"$ne": "cancelled"}}, {"$set": fields}
+        {"_id": cycle.gid(), "status": {"$ne": "cancelled"}, **owned_filter(cycle)},
+        {"$set": fields},
     )
     if not result.matched_count:
+        if cycle.guard:
+            raise LeaseLost("Auto Cycle checkpoint rejected")
         raise Cancelled()
     cycle.job.update(fields)
 
 
+async def commit_entry(status, entry):
+    job = status.job
+    if entry["index"] in job["done"]:
+        return
+    await check_cancel(status)
+    result = await status.jobs.update_one(
+        {"_id": job["_id"], "status": {"$ne": "cancelled"},
+         "done": {"$ne": entry["index"]}, **owned_filter(status)},
+        {"$addToSet": {"done": entry["index"]}, "$inc": {"completed_bytes": entry["size"]}},
+    )
+    if not result.matched_count:
+        if status.guard:
+            await status.guard.verify()
+        fresh = await status.jobs.find_one({"_id": job["_id"]})
+        if not fresh or fresh.get("status") == "cancelled" or entry["index"] not in fresh.get("done", []):
+            raise LeaseLost("Auto Cycle file checkpoint rejected") if status.guard else Cancelled()
+        job["done"], job["completed_bytes"] = fresh["done"], fresh["completed_bytes"]
+    else:
+        job["done"].append(entry["index"])
+        job["completed_bytes"] += entry["size"]
+    status.source_size = status.payload_size = status.part_offset = 0
+    await publish_progress(status)
+
+
+def record_event(status, event):
+    job = status.job
+    LOGGER.info("Auto Cycle %s job=%s batch=%s stage=%s confirmed=%s/%s bytes=%s",
+                event, job["_id"][:8], job.get("batch_number", 0),
+                job.get("stage", "unknown"), len(job.get("done", [])),
+                job.get("total_files", 0), job.get("completed_bytes", 0))
+
+
 async def metadata(qb, status, batch_dir):
     job = status.job
+    await check_cancel(status)
+    status.validate_dump()
+    timeout = max(1, int(Config.TORRENT_TIMEOUT or 600))
+    registration_deadline = monotonic() + min(60, timeout)
     await qb.add(job, batch_dir)
-    deadline = monotonic() + max(120, int(Config.TORRENT_TIMEOUT or 600))
+    deadline = monotonic() + timeout
     while monotonic() < deadline:
         await check_cancel(status)
+        status.validate_dump()
         row = await qb.owned(job["_id"], batch_dir)
+        if not row and monotonic() >= registration_deadline and not job.get("manifest"):
+            if job.get("source", "").lower().startswith(("http://", "https://")) and not job.get("torrent"):
+                raise PermanentError("qBittorrent did not register a torrent. Use /leech for ordinary HTTP file links.")
+            raise MetadataUnavailable("qBittorrent did not register the cycle torrent.")
         if row and row.get("state") in STOPPED:
             try:
                 rows = await qb.files(row["hash"])
@@ -484,7 +593,7 @@ async def metadata(qb, status, batch_dir):
                     await save(status, manifest=digest, hash=row["hash"], name=row["name"],
                                folder=f"{safe_name} [AC-{job['_id'][:8]}]",
                                total_bytes=sum(f["size"] for f in eligible),
-                               total_files=len(eligible), skipped=skipped)
+                               total_files=len(eligible), skipped=skipped, metadata_attempts=0)
                     # Export is optional on qB versions which provide this endpoint.
                     if not job.get("torrent"):
                         try:
@@ -492,6 +601,8 @@ async def metadata(qb, status, batch_dir):
                                                     params={"hash": row["hash"]}, limit=MAX_METADATA)
                             if blob.startswith(b"d") and len(blob) <= MAX_METADATA:
                                 await save(status, torrent=blob)
+                        except (LeaseLost, Cancelled, asyncio.CancelledError):
+                            raise
                         except Exception:
                             LOGGER.info("Auto Cycle will reuse the original torrent source")
                 return row, files, piece
@@ -502,18 +613,39 @@ async def metadata(qb, status, batch_dir):
             await qb.stop(row)
             raise PermanentError("qBittorrent did not stop after metadata; download not allowed.")
         await asyncio.sleep(2)
-    raise RuntimeError("Timed out obtaining stopped torrent metadata.")
+    raise MetadataUnavailable("Timed out obtaining stopped torrent metadata.")
 
 
 async def wait_space(status, minimum):
     if disk_usage(ROOT).free < minimum:
         status.phase = MirrorStatus.STATUS_PAUSED
         # Unwind the slot before retrying so ordinary uploads can free space.
-        raise RuntimeError("Insufficient free space for the pending batch.")
+        raise SpaceUnavailable("Insufficient free space for the pending batch.")
+
+
+def fit_pending_batch(status, batch, batch_dir, piece):
+    job = status.job
+    available = max(0, disk_usage(ROOT).free - reserve_bytes(Config.STORAGE_LIMIT))
+    chosen, needed, overhead, scratch = [], 0, 0, 0
+    for entry in batch:
+        path = safe_path(batch_dir, entry["name"])
+        allocated = path.stat().st_blocks * 512 if path.is_file() else 0
+        remaining = max(0, entry["size"] - allocated)
+        extra = 2 * piece
+        workspace = max(scratch, work_space(entry, job["split_size"], job.get("media_split"),
+                                            job.get("convert_video")))
+        if needed + remaining + overhead + extra + workspace <= available:
+            chosen.append(entry)
+            needed += remaining
+            overhead += extra
+            scratch = workspace
+    return chosen
 
 
 async def download(qb, status, row, files, batch, batch_dir, piece):
     job = status.job
+    await check_cancel(status)
+    status.validate_dump()
     await qb.select(row["hash"], files, batch)
     # Existing payload from the interrupted batch is retained and checked by qB.
     # Reserve the unallocated part of each selected file, boundary pieces
@@ -532,19 +664,33 @@ async def download(qb, status, row, files, batch, batch_dir, piece):
     if not current or current["hash"] != row["hash"] or current["state"] not in STOPPED:
         raise RuntimeError("Torrent ownership or state changed before download")
     await qb.verify(row["hash"], files, batch)
+    await check_cancel(status)
+    status.validate_dump()
     await qb.post("torrents/start", hashes=row["hash"])
     indexes = [f["index"] for f in batch]
     started = monotonic()
     last_progress = -1
+    previous_bytes = None
+    previous_time = monotonic()
     while True:
         await check_cancel(status)
+        status.validate_dump()
         status.phase = MirrorStatus.STATUS_DOWNLOAD
         current = await qb.owned(job["_id"], batch_dir)
         if not current or current["hash"] != row["hash"]:
             raise RuntimeError("Auto Cycle torrent disappeared or changed")
         if current.get("state") in ("error", "missingFiles"):
             raise RuntimeError("qBittorrent reported a disk/download error.")
-        status.dlspeed = int(current.get("dlspeed", 0))
+        # Use actual qB transfer counters when a rate sample is zero, not
+        # file recheck progress (which can move without network downloads).
+        now = monotonic()
+        network_bytes = current.get("downloaded_session", current.get("downloaded"))
+        rate = max(0, int(current.get("dlspeed", 0) or 0))
+        if not rate and network_bytes is not None and previous_bytes is not None and now > previous_time:
+            rate = max(0, int((int(network_bytes) - previous_bytes) / (now - previous_time)))
+        previous_bytes = int(network_bytes) if network_bytes is not None else None
+        previous_time = now
+        status.dlspeed = rate
         rows = await qb.files(row["hash"], indexes)
         if {int(f["index"]) for f in rows} != set(indexes):
             raise RuntimeError("qBittorrent returned an incomplete selection.")
@@ -558,6 +704,7 @@ async def download(qb, status, row, files, batch, batch_dir, piece):
                 await asyncio.sleep(1)
             else:
                 raise RuntimeError("Torrent did not stop after batch completion.")
+            await check_cancel(status)
             for entry in batch:
                 path = safe_path(batch_dir, entry["name"])
                 if entry["size"] == 0 and not path.exists():
@@ -565,28 +712,46 @@ async def download(qb, status, row, files, batch, batch_dir, piece):
                     path.touch(exist_ok=True)
                 if not path.is_file() or path.stat().st_size != entry["size"]:
                     raise RuntimeError("Selected file missing or wrong size.")
+            status.batch_downloaded = sum(f["size"] for f in batch)
+            status.dlspeed = 0
             return
         # Stop before the disk reserve is exhausted. qB may have outstanding pieces.
         if disk_usage(ROOT).free < reserve_bytes(Config.STORAGE_LIMIT) + 2 * piece:
             await qb.stop(current)
-            raise RuntimeError("Disk reserve reached. Replanning unfinished work.")
+            raise SpaceUnavailable("Disk reserve reached. Replanning unfinished work.")
         progress = sum(int(float(f["progress"]) * int(f["size"])) for f in rows)
         status.batch_downloaded = progress
-        if progress != last_progress:
+        if progress > last_progress:
             started, last_progress = monotonic(), progress
-        if monotonic() - started > max(120, int(Config.TORRENT_TIMEOUT or 1800)):
+        if monotonic() - started > max(1, int(Config.TORRENT_TIMEOUT or 1800)):
             raise RuntimeError("Torrent batch stalled; will retry.")
+        await publish_progress(status)
         await asyncio.sleep(5)
 
 
 async def publish_progress(status):
-    # Refresh only an already-open status panel, using its normal rate limit.
-    from ... import status_dict
-    from ..telegram_helper.message_utils import update_status_message
-    for sid in {status.job["chat"], status.job["user_id"]}:
-        if sid in status_dict:
+    schedule_progress(status)
+
+
+def schedule_progress(status):
+    # Refresh only Auto Cycle panels, and never block a checkpoint or transfer.
+    now = monotonic()
+    if now - status.refresh_at < 3 or (status.refresh_task and not status.refresh_task.done()):
+        return
+    status.refresh_at = now
+    async def refresh():
+        from ... import status_dict
+        from ..telegram_helper.message_utils import update_status_message
+        for sid in {status.job["chat"], status.job["user_id"]}:
+            if sid in status_dict:
+                with suppress(Exception):
+                    await asyncio.wait_for(update_status_message(sid), NOTICE_TIMEOUT)
+    status.refresh_task = asyncio.create_task(refresh())
+    def consume(task):
+        if not task.cancelled():
             with suppress(Exception):
-                await update_status_message(sid)
+                task.result()
+    status.refresh_task.add_done_callback(consume)
 
 
 async def run_cycle(qb, status, receipts):
@@ -603,6 +768,26 @@ async def run_cycle(qb, status, receipts):
         await start_from_queued(status.mid)
 
 
+async def clear_payload(qb, status, batch_dir):
+    if status.guard:
+        await status.guard.verify()
+    await qb.detach(status.gid(), batch_dir)
+    if batch_dir.exists():
+        await asyncio.to_thread(rmtree, batch_dir)
+
+
+async def finish_job(qb, status, root, batch_dir):
+    # Durable completion precedes cleanup and notification.
+    await save(status, status="completed", stage="completed", batch=[], verified=None,
+               finished_at=time(), completion_pending=True, completion_next_page=0,
+               retry_at=0)
+    record_event(status, "completed")
+    await clear_payload(qb, status, batch_dir)
+    if root.exists():
+        await asyncio.to_thread(rmtree, root)
+    return True
+
+
 async def _run_cycle(qb, status, receipts):
     job = status.job
     root = folder_for(job)
@@ -613,43 +798,72 @@ async def _run_cycle(qb, status, receipts):
     batch_dir.mkdir(exist_ok=True)
     if scratch.exists():
         await asyncio.to_thread(rmtree, scratch)
+    await check_cancel(status)
+    status.validate_dump()
+    # Reconcile before metadata or a DL queue slot. A crash after remote
+    # confirmation but before the separate job checkpoint must not redownload.
+    if receipts is not None and job.get("kind"):
+        reconciler = Uploads(job, receipts, scratch)
+        reconciler.status = status
+        for entry in job.get("batch", []):
+            if entry["index"] not in job["done"] and await reconciler.delivered(entry):
+                await commit_entry(status, entry)
+                record_event(status, "receipt-reconciled")
     if job.get("manifest") and len(job["done"]) == job["total_files"]:
-        await qb.detach(job["_id"], batch_dir)
-        await asyncio.to_thread(rmtree, root)
-        await save(status, status="completed", batch=[])
-        return True
+        return await finish_job(qb, status, root, batch_dir)
+    done = set(job["done"]) | set(job.get("skipped", []))
+    stored_batch = job.get("batch", [])
+    batch = [f for f in stored_batch if f["index"] not in done]
+    if stored_batch and not batch:
+        await clear_payload(qb, status, batch_dir)
+        await save(status, batch=[], verified=None, stage="planned")
+        return False
+    verified = locally_verified(root, batch_dir, batch, job.get("verified"))
     status.phase = MirrorStatus.STATUS_PAUSED
-    async with slot(status, "dl"):
-        status.phase = MirrorStatus.STATUS_METADATA
-        status.batch_downloaded = 0
-        row, files, piece = await metadata(qb, status, batch_dir)
-        done = set(job["done"]) | set(job["skipped"])
-        if len(done) == len(files):
-            await qb.detach(job["_id"], batch_dir)
-            await asyncio.to_thread(rmtree, root)
-            await save(status, status="completed", batch=[])
-            return True
-        stored_batch = job["batch"]
-        if stored_batch:
-            if "batch_number" not in job:
-                await save(status, batch_number=1)
-            batch = [f for f in stored_batch if f["index"] not in done]
-            if not batch:
-                await qb.detach(job["_id"], batch_dir)
-                await asyncio.to_thread(rmtree, batch_dir)
-                await save(status, batch=[])
-                return False
-        else:
-            batch = plan_batch(files, done, disk_usage(ROOT).free,
-                               reserve_bytes(Config.STORAGE_LIMIT), job["cap"],
-                               job["max_files"], piece, job["split_size"], job.get("media_split"), job.get("convert_video"))
-            if not batch:
-                await qb.detach(job["_id"], batch_dir)
-                raise RuntimeError("No pending file fits currently available disk space.")
-            await save(status, batch=batch, batch_number=job.get("batch_number", 0) + 1)
-        await download(qb, status, row, files, batch, batch_dir, piece)
-        status.handoff = Config.QUEUE_FCFS and Config.QUEUE_ALL > 0
+    files = []
+    # Conversion needs the torrent manifest for filename collision handling.
+    if not verified or job.get("convert_video"):
+        async with slot(status, "dl"):
+            status.phase = MirrorStatus.STATUS_METADATA
+            status.batch_downloaded = 0
+            row, files, piece = await metadata(qb, status, batch_dir)
+            done = set(job["done"]) | set(job["skipped"])
+            if len(done) == len(files):
+                return await finish_job(qb, status, root, batch_dir)
+            if stored_batch:
+                if "batch_number" not in job:
+                    await save(status, batch_number=1)
+                batch = [f for f in stored_batch if f["index"] not in done]
+                if not verified:
+                    fitted = fit_pending_batch(status, batch, batch_dir, piece)
+                    if not fitted:
+                        raise SpaceUnavailable("No pending file fits currently available disk space.")
+                    if fitted != batch:
+                        batch = fitted
+                        await save(status, batch=batch, verified=None, stage="planned")
+                        record_event(status, "replanned")
+            else:
+                batch = plan_batch(files, done, disk_usage(ROOT).free,
+                                   reserve_bytes(Config.STORAGE_LIMIT), job["cap"],
+                                   job["max_files"], piece, job["split_size"],
+                                   job.get("media_split"), job.get("convert_video"))
+                if not batch:
+                    raise SpaceUnavailable("No pending file fits currently available disk space.")
+                await save(status, batch=batch, batch_number=job.get("batch_number", 0) + 1,
+                           verified=None, stage="planned")
+            if not verified:
+                await save(status, stage="downloading")
+                record_event(status, "download-start")
+                await download(qb, status, row, files, batch, batch_dir, piece)
+                await save(status, stage="downloaded", verified=local_checkpoint(root, batch_dir, batch))
+                record_event(status, "download-verified")
+            status.handoff = Config.QUEUE_FCFS and Config.QUEUE_ALL > 0
+    else:
+        LOGGER.info("Auto Cycle job=%s batch=%s reusing verified local payload",
+                    job["_id"][:8], job.get("batch_number", 1))
     async with slot(status, "up"):
+        await save(status, stage="uploading")
+        record_event(status, "upload-start")
         status.phase = MirrorStatus.STATUS_UPLOAD
         status.dlspeed = 0
         uploader = Uploads(job, receipts, scratch)
@@ -666,21 +880,9 @@ async def _run_cycle(qb, status, receipts):
                     if candidate in seen:
                         names.add(candidate)
                     seen.add(candidate)
-        async def commit_entry(entry):
-            # Persist completion *before* deleting local file. Keep existing payload
-            # until the entire batch has detached (pieces can span file boundaries).
-            result = await status.jobs.update_one(
-                {"_id": job["_id"], "status": {"$ne": "cancelled"}, "done": {"$ne": entry["index"]}},
-                {"$addToSet": {"done": entry["index"]}, "$inc": {"completed_bytes": entry["size"]}},
-            )
-            if not result.matched_count:
-                raise Cancelled()
-            status.source_size = status.payload_size = status.part_offset = 0
-            job["done"].append(entry["index"])
-            job["completed_bytes"] += entry["size"]
-            await publish_progress(status)
         async def upload_single(entry):
             await check_cancel(status)
+            status.validate_dump()
             path = safe_path(batch_dir, entry["name"])
             reserve = reserve_bytes(Config.STORAGE_LIMIT)
             if rule:
@@ -690,6 +892,7 @@ async def _run_cycle(qb, status, receipts):
             async with prepare_video(entry, path, scratch, rule, names, reserve, status,
                                      reencode=job.get("mp4_reencode", True)) as (item, payload):
                 await check_cancel(status)
+                status.validate_dump()
                 if rule and disk_usage(ROOT).free < reserve:
                     raise RuntimeError("Insufficient free space after conversion.")
                 if rule:
@@ -697,7 +900,7 @@ async def _run_cycle(qb, status, receipts):
                     identity = [entry["index"], item["name"], item["size"]]
                     previous = job.get("upload_identity")
                     if previous and previous[0] == entry["index"] and previous != identity:
-                        raise PermanentError("Conversion output changed during recovery. Source retained.")
+                        raise ReviewRequired(f"{job['_id']}:plan:{entry['index']}", "Conversion output changed during recovery; existing receipts cannot be mixed")
                     if previous != identity:
                         await save(status, upload_identity=identity)
                 if job["split_size"] and item["size"] > job["split_size"]:
@@ -729,7 +932,7 @@ async def _run_cycle(qb, status, receipts):
                 await uploader.telegram_album(photos)
             for entry, _ in photos:
                 await check_cancel(status)
-                await commit_entry(entry)
+                await commit_entry(status, entry)
             photos.clear()
 
         for entry in batch:
@@ -743,128 +946,158 @@ async def _run_cycle(qb, status, receipts):
                     continue
             await flush_photos()
             await upload_single(entry)
-            await commit_entry(entry)
+            await commit_entry(status, entry)
         await flush_photos()
-    await qb.detach(job["_id"], batch_dir)
-    await asyncio.to_thread(rmtree, batch_dir)
     if len(job["done"]) == job["total_files"]:
-        await asyncio.to_thread(rmtree, root)
-        await save(status, status="completed", batch=[])
-        return True
-    await save(status, batch=[])
+        return await finish_job(qb, status, root, batch_dir)
+    await clear_payload(qb, status, batch_dir)
+    await save(status, batch=[], verified=None, stage="planned", retry_count=0)
+    record_event(status, "batch-completed")
     return False
 
 
 def check_saved_dump(job):
-    dump = auto_cycle_dump()
-    if job["is_leech"] and job.get("destinations") != [dump]:
+    if job["is_leech"] and job.get("destinations") != [auto_cycle_dump()]:
         raise ValueError("Saved dump differs from AUTO_CYCLE_DUMP_CHAT. Restore the original single dump or cancel this job.")
 
 
-async def process(job, jobs, receipts):
-    status = CycleStatus(job, jobs)
+async def process(job, jobs, receipts, guard=None):
+    status = CycleStatus(job, jobs, guard)
     async with task_dict_lock:
         ACTIVE[job["_id"]] = status
         task_dict[status.mid] = status
     status.runner = asyncio.current_task()
-    success = False
+    retry = None
     try:
         async with Qbit.session_context() as session:
             qb = Qbit(session)
+            status.validate_dump()
             try:
-                status.validate_dump()
                 await qb.check_version()
             except ValueError as exc:
-                await save(status, status="waiting", error=str(exc)[:500])
-                if job.get("last_warning") != str(exc)[:500]:
-                    await notice(job, f"<b>[ MONARCH // CLOUD ]</b>\n<b>AUTO CYCLE WAITING</b>\n{escape(str(exc)[:300])}")
-                    await save(status, last_warning=str(exc)[:500])
-                await asyncio.sleep(RETRY_SECONDS)
-                return
-            await save(status, status="running", last_warning="")
+                raise DumpChanged(str(exc)) from exc
+            await save(status, status="running", retry_at=0, retry_dump_at=0)
             while True:
-                try:
-                    await check_cancel(status)
-                    status.validate_dump()
-                    if await run_cycle(qb, status, receipts):
-                        success = True
-                        break
-                except (Cancelled, asyncio.CancelledError, DumpChanged):
-                    raise
-                except (PermanentError, ValueError) as exc:
-                    await save(status, status="failed", error=str(exc)[:500])
-                    await notice(job, f"<b>[ MONARCH // CLOUD ]</b>\n<b>AUTO CYCLE STOPPED</b>\n{escape(str(exc)[:300])}")
-                    return
-                except Exception as exc:
-                    if status.listener.is_cancelled or asyncio.current_task().cancelling():
-                        raise asyncio.CancelledError() from exc
-                    with suppress(Exception):
-                        await qb.detach(job["_id"], folder_for(job) / "payload")
-                    # A network failure may happen after MongoDB commits an update.
-                    # Reload authoritative file checkpoints before any retry.
-                    fresh = await jobs.find_one({"_id": job["_id"]})
-                    if fresh is None or fresh["status"] == "cancelled":
-                        raise Cancelled()
-                    if fresh["status"] == "completed":
-                        job.update(fresh)
-                        success = True
-                        break
-                    job.update(fresh)
-                    await save(status, status="waiting", error=str(exc)[:500])
-                    status.phase = MirrorStatus.STATUS_PAUSED
-                    await notice(job, f"<b>[ MONARCH // CLOUD ]</b>\n<b>AUTO CYCLE WAITING</b>\n<code>{job['_id'][:8]}</code>\n"
-                                      f"{escape(str(exc)[:240])}\nRetrying in {RETRY_SECONDS} seconds.")
-                    await asyncio.sleep(RETRY_SECONDS)
-                    await save(status, status="running")
-    except DumpChanged as exc:
-        status.phase = MirrorStatus.STATUS_PAUSED
-        previous_warning = job.get("last_warning")
-        await save(status, status="waiting", retry_dump_at=time() + RETRY_SECONDS, last_warning=str(exc))
-        if previous_warning != str(exc):
-            await notice(job, f"<b>[ MONARCH // CLOUD ]</b>\n<b>AUTO CYCLE PAUSED</b>\n<code>{job['_id'][:8]}</code>\n{escape(str(exc))}")
-    except Cancelled:
-        status.listener.is_cancelled = True
-    except asyncio.CancelledError:
-        # A manual cancellation is distinguished from shutdown by its DB state.
+                await check_cancel(status)
+                if await run_cycle(qb, status, receipts):
+                    break
+                await save(status, retry_count=0)
+    except (Cancelled, asyncio.CancelledError):
         if not status.listener.is_cancelled:
             raise
+    except LeaseLost:
+        raise
+    except Exception as exc:
+        # A DB write might have succeeded even if its response was lost.
+        if guard:
+            await guard.verify()
+        fresh = await jobs.find_one({"_id": job["_id"]})
+        if not fresh or fresh.get("status") == "cancelled":
+            status.listener.is_cancelled = True
+        elif fresh.get("status") == "completed":
+            job.update(fresh)
+        else:
+            job.update(fresh)
+            detail = str(exc)[:500]
+            fields = {"error": detail, "retry_at": time() + RETRY_SECONDS,
+                      "last_warning": detail, "status": "waiting",
+                      "retry_count": job.get("retry_count", 0) + 1}
+            if isinstance(exc, ReviewRequired):
+                fields.update(status="review", review_key=exc.key)
+            elif isinstance(exc, MetadataUnavailable):
+                attempts = job.get("metadata_attempts", 0) + 1
+                fields["metadata_attempts"] = attempts
+                if not job.get("manifest") and attempts >= METADATA_ATTEMPTS:
+                    fields["status"] = "failed"
+            elif isinstance(exc, (PermanentError, ValueError)):
+                fields["status"] = "failed"
+            previous = job.get("last_warning")
+            await save(status, **fields)
+            record_event(status, fields["status"])
+            LOGGER.warning("Auto Cycle job=%s stage=%s error=%s",
+                           job["_id"][:8], job.get("stage"), type(exc).__name__)
+            if previous != detail or fields["status"] != "waiting":
+                label = {"waiting": "WAITING", "review": "REVIEW REQUIRED", "failed": "STOPPED"}[fields["status"]]
+                extra = ("\nRetrying in 60 seconds." if fields["status"] == "waiting" else "")
+                if fields["status"] == "review":
+                    from ..telegram_helper.bot_commands import BotCommands
+                    parts = exc.key.split(":")
+                    if len(parts) == 5 and parts[1] == "tg":
+                        extra = (f"\nCheck the dump first. Then use <code>/{BotCommands.AutoCycleResolveCommand} "
+                                 f"{job['_id'][:8]} {parts[2]} {parts[3]} MESSAGE_ID|retry {parts[4]}</code>."
+                                 "\nUse retry only if you have verified that no message was delivered.")
+                    else:
+                        extra = "\nExisting receipt layout cannot be safely replayed. Review the saved uploads before cancelling."
+                retry = (f"<b>[ MONARCH // CLOUD ]</b>\n<b>AUTO CYCLE {label}</b>\n"
+                         f"<code>{job['_id'][:8]}</code>\n{escape(detail[:300])}{extra}")
     finally:
-        # Detach only the torrent carrying our unique tag; never delete other jobs.
-        detached = False
-        try:
+        if status.refresh_task:
+            status.refresh_task.cancel()
+        # Never touch payloads or the torrent after losing ownership.
+        async def cleanup():
+            if guard:
+                query = {"_id": job["_id"], **guard.filter()}
+                if not await jobs.find_one(query, {"_id": 1}):
+                    return
             async with Qbit.session_context() as session:
-                await Qbit(session).detach(job["_id"], folder_for(job) / "payload")
-            detached = True
+                qb = Qbit(session)
+                folder = folder_for(job) / "payload"
+                if status.listener.is_cancelled or job.get("status") in TERMINAL_STATES:
+                    await qb.detach(job["_id"], folder)
+                    if folder.parent.exists():
+                        await asyncio.to_thread(rmtree, folder.parent)
+                else:
+                    await qb.detach(job["_id"], folder)
+        try:
+            await asyncio.wait_for(cleanup(), 8)
         except Exception:
-            LOGGER.warning("Auto Cycle torrent could not be detached; staging retained")
-        if detached and (status.listener.is_cancelled or success):
-            with suppress(OSError):
-                await asyncio.to_thread(rmtree, folder_for(job))
-        if status.listener.is_cancelled:
-            await notice(job, f"<b>[ MONARCH // CLOUD ]</b>\n<b>AUTO CYCLE CANCELLED</b>\n<code>{job['_id'][:8]}</code>")
+            LOGGER.warning("Auto Cycle deferred cleanup job=%s", job["_id"][:8])
+        status.phase = MirrorStatus.STATUS_PAUSED
         async with task_dict_lock:
-            task_dict.pop(status.mid, None)
-            last_task = not task_dict
-        ACTIVE.pop(job["_id"], None)
-        if last_task and intervals.get("status") and not intervals.get("stopAll"):
+            ACTIVE.pop(job["_id"], None)
+            if status.listener.is_cancelled or job.get("status") in TERMINAL_STATES:
+                if task_dict.get(status.mid) is status:
+                    task_dict.pop(status.mid, None)
+            empty = not task_dict
+        if empty and not intervals.get("stopAll") and intervals.get("status"):
             from ..telegram_helper.message_utils import delete_status
             for timer in list(intervals["status"].values()):
                 timer.cancel()
             intervals["status"].clear()
             with suppress(Exception):
-                await delete_status()
-    if success:
-        sent = False
-        try:
-            async for page in completion_pages(job, receipts):
-                result = await notice(job, page)
-                if result is None or isinstance(result, str):
-                    raise RuntimeError("Telegram rejected the completion page")
-                sent = True
-        except Exception:
-            LOGGER.exception("Could not deliver Auto Cycle file list")
-            await notice(job, ("" if sent else summary(job)) + "\n⚠️ File list incomplete.")
-        await delete_cycle_source(job)
+                await asyncio.wait_for(delete_status(), NOTICE_TIMEOUT)
+        if status.listener.is_cancelled:
+            await notice(job, f"<b>[ MONARCH // CLOUD ]</b>\n<b>AUTO CYCLE CANCELLED</b>\n<code>{job['_id'][:8]}</code>")
+    if retry:
+        await notice(job, retry)
+
+
+async def deliver_completion(job, jobs, receipts, guard):
+    status = CycleStatus(job, jobs, guard)
+    try:
+        async for i, page in enumerate_async(completion_pages(job, receipts)):
+            if i < job.get("completion_next_page", 0):
+                continue
+            await guard.verify()
+            result = await notice(job, page)
+            if result is None or isinstance(result, str):
+                raise RuntimeError("Telegram did not confirm completion notification")
+            await save(status, completion_next_page=i + 1)
+        await save(status, completion_pending=False, retry_at=0)
+        await asyncio.wait_for(delete_cycle_source(job), NOTICE_TIMEOUT)
+    except (LeaseLost, asyncio.CancelledError):
+        raise
+    except Exception:
+        LOGGER.warning("Auto Cycle completion notification deferred job=%s", job["_id"][:8])
+        if job.get("completion_pending"):
+            await save(status, retry_at=time() + RETRY_SECONDS)
+
+
+async def enumerate_async(iterator):
+    i = 0
+    async for item in iterator:
+        yield i, item
+        i += 1
 
 
 async def delete_cycle_source(job):
@@ -882,121 +1115,160 @@ async def delete_cycle_source(job):
 
 
 
-async def heartbeat(jobs, token, task):
-    try:
-        while not task.done():
-            await asyncio.sleep(20)
-            result = await jobs.update_one(
+async def heartbeat(jobs, token, task, guard):
+    delay = HEARTBEAT_SECONDS
+    while not task.done():
+        await asyncio.sleep(delay)
+        if task.done():
+            return
+        try:
+            guard.local_check()
+            expires = time() + LEASE_SECONDS
+            budget = min(DB_DEADLINE, guard.deadline - monotonic() - LEASE_MARGIN)
+            if budget <= 0:
+                raise LeaseLost("lease renewal deadline")
+            result = await asyncio.wait_for(jobs.update_one(
                 {"_id": "lease", "owner": token, "expires": {"$gt": time()}},
-                {"$set": {"expires": time() + LEASE_SECONDS}},
-            )
+                {"$set": {"expires": expires}}), budget)
             if not result.matched_count:
-                raise RuntimeError("Auto Cycle lease lost")
-    except asyncio.CancelledError:
-        raise
-    except Exception:
-        # Stop if MongoDB cannot confirm exclusive ownership.
-        task.cancel()
-        raise
+                raise LeaseLost("global lease replaced")
+            result = await asyncio.wait_for(jobs.update_one(
+                {"_id": guard.job_id, **guard.filter()},
+                {"$set": {"lease_until": expires}}), budget)
+            if not result.matched_count:
+                raise LeaseLost("job lease replaced")
+            guard.renewed(expires)
+            delay = HEARTBEAT_SECONDS
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            remaining = min(guard.expires - time(), guard.deadline - monotonic())
+            if isinstance(exc, LeaseLost) or remaining <= LEASE_MARGIN + 1:
+                guard.lost = True
+                LOGGER.warning("Auto Cycle lease lost job=%s reason=%s", guard.job_id[:8], str(exc)[:200])
+                task.cancel()
+                return
+            LOGGER.warning("Auto Cycle lease heartbeat retry job=%s reason=%s remaining=%.1fs",
+                           guard.job_id[:8], type(exc).__name__, remaining)
+            delay = min(2, max(.1, remaining - LEASE_MARGIN - .5))
+
+
+def due_query(now):
+    return {"$and": [
+        {"$or": [{"status": {"$in": list(RUNNABLE_STATES)}},
+                 {"status": "completed", "completion_pending": True}]},
+        *[{"$or": [{field: {"$exists": False}}, {field: {"$lte": now}}]}
+          for field in ("retry_at", "retry_dump_at", "lease_until")],
+    ]}
+
+
+async def sync_placeholders(jobs):
+    known = set()
+    async for row in jobs.find({"status": {"$in": list(PENDING_STATES)}}, {"torrent": 0}):
+        known.add(row["_id"])
+        if row["_id"] in ACTIVE:
+            continue
+        queued = CycleStatus(row, jobs)
+        queued.phase = MirrorStatus.STATUS_QUEUEDL if row["status"] == "queued" else MirrorStatus.STATUS_PAUSED
+        async with task_dict_lock:
+            if row["_id"] not in ACTIVE:
+                task_dict[queued.mid] = queued
+    async with task_dict_lock:
+        for mid, status in list(task_dict.items()):
+            if isinstance(status, CycleStatus) and status.gid() not in ACTIVE and status.gid() not in known:
+                task_dict.pop(mid, None)
+
+
+async def terminal_cleanup(jobs):
+    if ROOT.exists() and not ROOT.is_symlink():
+        for path in ROOT.iterdir():
+            if not path.is_dir() or path.is_symlink():
+                continue
+            row = await jobs.find_one({"_id": path.name, "status": {"$in": list(TERMINAL_STATES)},
+                                       "$or": [{"lease_until": {"$exists": False}}, {"lease_until": {"$lte": time()}}]})
+            if row:
+                async with Qbit.session_context() as session:
+                    await Qbit(session).detach(path.name, path / "payload")
+                await asyncio.to_thread(rmtree, path)
+                return
 
 
 async def worker():
     token = uuid4().hex
     while not intervals.get("stopAll"):
-        jobs = job = None
+        jobs = job = guard = child = pulse = None
         acquired = False
-        child = pulse = None
         try:
             jobs, receipts = collections()
             WAKE.clear()
-            pending = await jobs.find_one({"status": {"$in": ["queued", "running", "waiting"]}}, {"_id": 1})
-            if not pending:
-                stale = False
-                if ROOT.exists() and not ROOT.is_symlink():
-                    for path in ROOT.iterdir():
-                        if path.is_dir() and not path.is_symlink() and await jobs.find_one(
-                            {"_id": path.name, "status": {"$in": ["cancelled", "completed"]}}, {"_id": 1}
-                        ):
-                            stale = True
-                            break
-                if not stale:
-                    await WAKE.wait()
-                    continue
-            # Atomic per-bot lease prevents a second instance of this worker
-            # processing a job at the same time.
+            await asyncio.wait_for(sync_placeholders(jobs), DB_DEADLINE)
             try:
-                lease = await jobs.find_one_and_update(
+                lease = await asyncio.wait_for(jobs.find_one_and_update(
                     {"_id": "lease", "$or": [{"expires": {"$lte": time()}}, {"owner": token}]},
                     {"$set": {"owner": token, "expires": time() + LEASE_SECONDS}},
-                    upsert=True, return_document=ReturnDocument.AFTER,
-                )
+                    upsert=True, return_document=ReturnDocument.AFTER), DB_DEADLINE)
                 acquired = bool(lease and lease.get("owner") == token)
             except DuplicateKeyError:
                 acquired = False
-            if not acquired:
-                await asyncio.sleep(10)
-                continue
-            if ROOT.exists() and not ROOT.is_symlink():
-                for child_path in ROOT.iterdir():
-                    if not child_path.is_dir() or child_path.is_symlink():
-                        continue
-                    terminal = await jobs.find_one(
-                        {"_id": child_path.name, "status": {"$in": ["cancelled", "completed"]}},
-                        {"_id": 1},
-                    )
-                    if terminal:
-                        try:
-                            async with Qbit.session_context() as session:
-                                await Qbit(session).detach(child_path.name, child_path / "payload")
-                            await asyncio.to_thread(rmtree, child_path)
-                        except Exception:
-                            LOGGER.warning("Deferred Auto Cycle staging cleanup for %s", child_path.name[:8])
-                        break
-            # Resume in-progress work before queued jobs, keeping at most one
-            # working batch alive at a time.
-            job = await jobs.find_one(
-                {"status": {"$in": ["running", "waiting"]},
-                 "$or": [{"retry_dump_at": {"$exists": False}}, {"retry_dump_at": {"$lte": time()}}]},
-                sort=[("created", 1)],
-            )
-            if not job:
-                job = await jobs.find_one({"status": "queued"}, sort=[("created", 1)])
-            if job:
-                child = asyncio.create_task(process(job, jobs, receipts))
-                pulse = asyncio.create_task(heartbeat(jobs, token, child))
-                try:
-                    await child
-                except asyncio.CancelledError:
-                    if asyncio.current_task().cancelling() or intervals.get("stopAll"):
-                        raise
-                    # Lease failure or explicitly cancelled child: do not discard checkpoints.
-                    LOGGER.warning("Auto Cycle worker interrupted; retaining persisted state")
-                except Exception:
-                    LOGGER.exception("Auto Cycle worker failed; task remains recoverable")
-                    with suppress(Exception):
-                        await jobs.update_one(
-                            {"_id": job["_id"], "status": {"$nin": ["cancelled", "completed", "failed"]}},
-                            {"$set": {"status": "waiting"}},
-                        )
-                    await asyncio.sleep(10)
+            if acquired:
+                with suppress(Exception):
+                    await asyncio.wait_for(terminal_cleanup(jobs), 8)
+                if lease["expires"] <= time() + LEASE_MARGIN:
+                    raise LeaseLost("Global lease expired before claim")
+                # Atomic claim; delayed jobs do not monopolize the worker.
+                job = await asyncio.wait_for(jobs.find_one_and_update(
+                    due_query(time()), {"$set": {"lease_owner": token, "lease_until": lease["expires"]},
+                                        "$inc": {"lease_generation": 1}},
+                    sort=[("created", 1)], return_document=ReturnDocument.AFTER), DB_DEADLINE)
+                if job:
+                    guard = LeaseGuard(jobs, job, token, lease["expires"])
+                    handler = deliver_completion if job["status"] == "completed" else process
+                    child = asyncio.create_task(handler(job, jobs, receipts, guard))
+                    pulse = asyncio.create_task(heartbeat(jobs, token, child, guard))
+                    try:
+                        await child
+                    except asyncio.CancelledError:
+                        if asyncio.current_task().cancelling() or intervals.get("stopAll"):
+                            raise
+                        LOGGER.warning("Auto Cycle interrupted job=%s stage=%s batch=%s confirmed=%s; checkpoints retained",
+                                       job["_id"][:8], job.get("stage"), job.get("batch_number"), len(job.get("done", [])))
+                    except Exception:
+                        LOGGER.exception("Auto Cycle interrupted job=%s stage=%s; checkpoints retained",
+                                         job["_id"][:8], job.get("stage"))
+                        if not guard.lost:
+                            with suppress(Exception):
+                                await asyncio.wait_for(jobs.update_one(
+                                    {"_id": job["_id"], **guard.filter()},
+                                    {"$set": {"retry_at": time() + RETRY_SECONDS}}), DB_DEADLINE)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             LOGGER.warning("Auto Cycle worker unavailable: %s", type(exc).__name__)
-            await asyncio.sleep(10)
         finally:
             if child and not child.done():
                 child.cancel()
-                with suppress(asyncio.CancelledError, Exception):
-                    await child
+                await asyncio.wait({child}, timeout=8)
             if pulse:
                 pulse.cancel()
                 with suppress(asyncio.CancelledError, Exception):
                     await pulse
-            if acquired and jobs is not None:
+            # If a child did not finish cancellation, let leases expire instead.
+            if acquired and jobs is not None and (not child or child.done()):
+                if guard and not guard.lost:
+                    with suppress(Exception):
+                        await asyncio.wait_for(jobs.update_one(
+                            {"_id": guard.job_id, "lease_owner": token, "lease_generation": guard.generation},
+                            {"$unset": {"lease_owner": "", "lease_until": ""}}), DB_DEADLINE)
                 with suppress(Exception):
-                    await jobs.delete_one({"_id": "lease", "owner": token})
-        await asyncio.sleep(5)
+                    await asyncio.wait_for(jobs.delete_one({"_id": "lease", "owner": token}), DB_DEADLINE)
+        if child and not child.done():
+            # A non-cooperative child must not overlap new work in this process.
+            await asyncio.wait({child})
+        if not job:
+            with suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(WAKE.wait(), 10)
+        else:
+            await asyncio.sleep(1)
 
 
 def ensure_worker():
@@ -1008,13 +1280,17 @@ def ensure_worker():
         WORKER = asyncio.create_task(worker())
 
 
-async def stop_worker():
+async def stop_worker(timeout=10):
     global WORKER
     if WORKER:
         WORKER.cancel()
-        with suppress(asyncio.CancelledError, Exception):
-            await WORKER
-        WORKER = None
+        done, _ = await asyncio.wait({WORKER}, timeout=timeout)
+        if done:
+            with suppress(asyncio.CancelledError, Exception):
+                WORKER.result()
+            WORKER = None
+        else:
+            LOGGER.warning("Auto Cycle shutdown deadline reached; leases will expire")
 
 
 async def cancel_persisted(gid, message):
@@ -1024,7 +1300,7 @@ async def cancel_persisted(gid, message):
     try:
         jobs, _ = collections()
         matches = [row async for row in jobs.find(
-            {"_id": {"$regex": "^" + gid}, "status": {"$in": ["queued", "running", "waiting", "failed"]}}
+            {"_id": {"$regex": "^" + gid}, "status": {"$in": ["queued", "running", "waiting", "review", "failed"]}}
         ).limit(2)]
     except Exception:
         return False
@@ -1049,3 +1325,108 @@ async def cancel_persisted(gid, message):
         # instead of deleting a directory that might still be in use.
         await send_message(message, f"Auto Cycle cancelled: <code>{gid}</code>")
     return True
+
+
+async def resolve_review(_, message):
+    """Explicit operator reconciliation; never automatically replay an uncertain RPC."""
+    args = (message.text or "").split()
+    from ..telegram_helper.bot_commands import BotCommands
+    usage = f"/{BotCommands.AutoCycleResolveCommand} JOB_ID FILE_INDEX PART MESSAGE_ID|retry [DEST_INDEX]"
+    if len(args) not in (5, 6):
+        await send_message(message, f"<code>{usage}</code>\nUse retry only after checking the dump for an existing delivery.")
+        return
+    gid = args[1].lower()
+    if not 8 <= len(gid) <= 32 or any(c not in "0123456789abcdef" for c in gid):
+        await send_message(message, "Invalid Auto Cycle job ID.")
+        return
+    try:
+        index, part = int(args[2]), int(args[3])
+        dest_index = int(args[5]) if len(args) == 6 else 0
+        action = args[4].lower()
+        message_id = None if action == "retry" else int(action)
+        if min(index, part, dest_index) < 0 or (message_id is not None and message_id <= 0):
+            raise ValueError
+    except ValueError:
+        await send_message(message, f"<code>{usage}</code>")
+        return
+    jobs = receipts = job = None
+    token = uuid4().hex
+    claimed = False
+    try:
+        jobs, receipts = collections()
+        rows = [row async for row in jobs.find(
+            {"_id": {"$regex": "^" + gid}, "status": "review"}).limit(2)]
+        if len(rows) != 1:
+            raise ValueError("No unique Auto Cycle job awaiting review.")
+        job = rows[0]
+        uid = (message.from_user or message.sender_chat).id
+        if uid != job["user_id"] and uid != Config.OWNER_ID and not await CustomFilters.sudo("", message):
+            raise ValueError("This task is not for you.")
+        key = f"{job['_id']}:tg:{index}:{part}:{dest_index}"
+        if job.get("review_key") != key or job["kind"] != "telegram":
+            raise ValueError("Use the exact receipt shown in the review notification.")
+        if dest_index >= len(job["destinations"]):
+            raise ValueError("Invalid saved destination.")
+        claim = await jobs.find_one_and_update(
+            {"_id": job["_id"], "status": "review", "review_key": key,
+             "$or": [{"lease_until": {"$exists": False}}, {"lease_until": {"$lte": time()}}]},
+            {"$set": {"lease_owner": token, "lease_until": time() + LEASE_SECONDS},
+             "$inc": {"lease_generation": 1}}, return_document=ReturnDocument.AFTER)
+        if not claim:
+            raise ValueError("Job is still releasing its previous lease. Try again shortly.")
+        claimed = True
+        row = await receipts.find_one({"_id": key})
+        if row and row.get("state") in ("confirmed", "retry") and row.get("resolved_by") == uid:
+            result = await jobs.update_one({"_id": job["_id"], "status": "review", "lease_owner": token},
+                {"$set": {"status": "queued", "retry_at": 0, "retry_dump_at": 0, "review_key": None}})
+            ensure_worker()
+            await send_message(message, "Previously reconciled receipt; Auto Cycle queued.")
+            return
+        if not row or row.get("state") not in ("sending", "album_pending"):
+            raise ValueError("Receipt is no longer awaiting reconciliation.")
+        if row["state"] == "album_pending":
+            journal = await receipts.find_one({"_id": row.get("album_key")})
+            if not journal or journal.get("state") != "album_sending":
+                raise ValueError("Album no longer has an uncertain delivery.")
+        fields = {"state": "retry", "generation": claim["lease_generation"],
+                  "resolved_by": uid, "resolved_at": time()}
+        if message_id is not None:
+            dest = job["destinations"][dest_index]
+            remote = await asyncio.wait_for(TgClient.bot.get_messages(dest["chat"], message_id), NOTICE_TIMEOUT)
+            if not remote or getattr(remote, "empty", True) or not getattr(remote, "media", None):
+                raise ValueError("The specified media message was not found in the saved dump.")
+            if dest.get("topic") and getattr(remote, "message_thread_id", None) != dest["topic"]:
+                raise ValueError("Message does not belong to the saved dump topic.")
+            duplicate = await receipts.find_one({"job": job["_id"], "state": "confirmed",
+                                                 "chat": dest["chat"], "message_id": message_id,
+                                                 "_id": {"$ne": key}})
+            if duplicate:
+                raise ValueError("That message ID is already confirmed for another part.")
+            media = (getattr(remote, "document", None) or getattr(remote, "video", None)
+                     or getattr(remote, "audio", None) or getattr(remote, "animation", None))
+            fields.update(state="confirmed", chat=dest["chat"], message_id=message_id,
+                          name=getattr(media, "file_name", None) or row.get("name"),
+                          link=getattr(remote, "link", None), file_index=index, part=part)
+        if not await jobs.find_one({"_id": job["_id"], "status": "review", "lease_owner": token,
+                                    "lease_until": {"$gt": time() + LEASE_MARGIN}}, {"_id": 1}):
+            raise ValueError("Review lease expired; please try again.")
+        result = await receipts.update_one({"_id": key, "state": row["state"]}, {"$set": fields})
+        if not result.matched_count:
+            raise ValueError("Receipt changed during review.")
+        result = await jobs.update_one({"_id": job["_id"], "status": "review", "lease_owner": token},
+                                       {"$set": {"status": "queued", "retry_at": 0, "retry_dump_at": 0,
+                                                 "last_warning": "", "review_key": None}})
+        if result.matched_count:
+            ensure_worker()
+            await send_message(message, f"Receipt reconciled. Auto Cycle queued: <code>{job['_id'][:8]}</code>")
+    except ValueError as exc:
+        await send_message(message, escape(str(exc)))
+    except Exception:
+        LOGGER.exception("Auto Cycle receipt reconciliation failed")
+        await send_message(message, "Receipt reconciliation failed; check logs before retrying.")
+    finally:
+        if claimed:
+            with suppress(Exception):
+                await asyncio.wait_for(jobs.update_one({"_id": job["_id"], "lease_owner": token},
+                    {"$unset": {"lease_owner": "", "lease_until": ""}}), DB_DEADLINE)
+            WAKE.set()

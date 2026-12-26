@@ -60,7 +60,7 @@ async def get_download_status(download):
     eng = download.engine
     speed = (
         download.speed()
-        if eng.startswith(("Pyro", "yt-dlp", "RClone", "Google-API"))
+        if eng.startswith(("Pyro", "yt-dlp", "RClone", "Google-API", "Auto Cycle"))
         else 0
     )
     return (
@@ -126,10 +126,11 @@ async def status_pages(_, query):
             )
 
         eng_status = EngineStatus()
-        if any(
+        torrent_totals = any(
             eng in (eng_status.STATUS_ARIA2, eng_status.STATUS_QBIT)
             for _, __, eng in status_results
-        ):
+        )
+        if torrent_totals:
             dl_speed, seed_speed = await TorrentManager.overall_speed()
 
         if any(eng == eng_status.STATUS_SABNZBD for _, __, eng in status_results):
@@ -151,15 +152,16 @@ async def status_pages(_, query):
                     await jdownloader.device.downloadcontroller.get_speed_in_bytes()
                 )
 
-        for status, speed, _ in status_results:
+        for status, speed, engine in status_results:
             match status:
                 case MirrorStatus.STATUS_DOWNLOAD:
                     tasks["Download"] += 1
-                    if speed:
+                    if speed and not (torrent_totals and engine.startswith("Auto Cycle")):
                         dl_speed += speed_string_to_bytes(speed)
                 case MirrorStatus.STATUS_UPLOAD:
                     tasks["Upload"] += 1
-                    up_speed += speed_string_to_bytes(speed)
+                    if speed:
+                        up_speed += speed_string_to_bytes(speed)
                 case MirrorStatus.STATUS_SEED:
                     tasks["Seed"] += 1
                 case MirrorStatus.STATUS_ARCHIVE:

@@ -169,6 +169,10 @@ _shutdown_task = None
 async def _record_shutdown():
     LOGGER.warning("SIGTERM received; Heroku/platform or administrator requested shutdown")
     try:
+        from . import intervals
+        from .helper.auto_cycle import shutdown
+        intervals["stopAll"] = True
+        await shutdown(timeout=6)
         await log_archive.stop_log_archive()
     finally:
         bot_loop.stop()
@@ -180,11 +184,10 @@ def _on_sigterm():
         _shutdown_task = bot_loop.create_task(_record_shutdown())
 
 
-if log_archive.ARCHIVE is not None:
-    try:
-        bot_loop.add_signal_handler(SIGTERM, _on_sigterm)
-    except (NotImplementedError, RuntimeError, ValueError):
-        LOGGER.warning("SIGTERM log flush handler is unavailable")
+try:
+    bot_loop.add_signal_handler(SIGTERM, _on_sigterm)
+except (NotImplementedError, RuntimeError, ValueError):
+    LOGGER.warning("SIGTERM log flush handler is unavailable")
 
 bot_loop.run_forever()
 if _shutdown_task is not None:

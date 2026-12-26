@@ -341,7 +341,7 @@ if __name__ == "__main__":
                     files=AsyncMock(return_value=list(reversed(manifest))),
                     get=AsyncMock(return_value={"piece_size":16384}))
             with tempfile.TemporaryDirectory() as d:
-                _, files, piece = await metadata(qb,NS(job=job),Path(d))
+                _, files, piece = await metadata(qb,NS(job=job,validate_dump=lambda:None),Path(d))
                 self.assertEqual(job["total_files"],2)
                 self.assertEqual(job["total_bytes"],200)
                 self.assertEqual(set(job["skipped"]),set(range(100))-{1,2})
@@ -350,7 +350,7 @@ if __name__ == "__main__":
                 # JSON-equivalent MongoDB recovered state. Alter filters to prove persisted selection wins.
                 restored = dict(job)
                 restored["excluded"] = ["mp4"]
-                _, files, piece = await metadata(qb,NS(job=restored),Path(d))
+                _, files, piece = await metadata(qb,NS(job=restored,validate_dump=lambda:None),Path(d))
                 batch = plan_batch(files,set(restored["skipped"])|{1},10*GIB,2*GIB,1*GIB,1,piece)
                 self.assertEqual([x["index"] for x in batch],[2])
                 self.assertEqual(restored["total_files"],2)

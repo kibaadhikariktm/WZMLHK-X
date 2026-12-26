@@ -115,7 +115,7 @@ class Qbit:
             form.add_field("urls", job["source"], content_type="text/plain")
         response = await self.request("POST", "torrents/add", data=form)
         if response.strip() not in (b"", b"Ok."):
-            raise RuntimeError("qBittorrent rejected the Auto Cycle torrent")
+            raise ValueError("qBittorrent rejected the Auto Cycle torrent")
 
     async def files(self, hash_, indexes=None):
         opts = {"hash": hash_}

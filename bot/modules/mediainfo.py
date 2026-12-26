@@ -12,6 +12,7 @@ from ..helper.ext_utils.bot_utils import cmd_exec
 from ..helper.ext_utils.telegraph_helper import telegraph
 from ..helper.telegram_helper.bot_commands import BotCommands
 from ..helper.telegram_helper.message_utils import send_message, edit_message
+from ..helper.telegram_helper.panel_theme import themed_message
 
 
 async def gen_mediainfo(message, link=None, media=None, mmsg=None):
@@ -54,7 +55,7 @@ async def gen_mediainfo(message, link=None, media=None, mmsg=None):
         await aioremove(des_path)
     link_id = (await telegraph.create_page(title="MediaInfo X", content=tc))["path"]
     await temp_send.edit(
-        f"<b>[ MONARCH // CLOUD ]</b>\n<b>MEDIA INFO</b>\n└ <b>Link:</b> https://graph.org/{link_id}",
+        themed_message(f"<b>[ MONARCH // CLOUD ]</b>\n<b>MEDIA INFO</b>\n└ <b>Link:</b> https://graph.org/{link_id}"),
         disable_web_page_preview=False,
     )
 

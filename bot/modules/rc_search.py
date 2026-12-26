@@ -22,6 +22,7 @@ from ..helper.ext_utils.bounded_cache import TTLCache, DiskRows
 from ..helper.ext_utils.media_runtime import setting
 from ..helper.ext_utils.bot_utils import sync_to_async
 from ..core.config_manager import Config, BinConfig
+from ..helper.telegram_helper.panel_theme import markdown_label
 
 # Get rclone configuration from Config
 RCLONE_REMOTE = getattr(Config, "RCLONE_REMOTE", "")
@@ -409,13 +410,13 @@ def create_result_text(matched_files, page, query, filters_applied):
     start_idx = page * RESULTS_PER_PAGE
     end_idx = min(start_idx + RESULTS_PER_PAGE, total_results)
 
-    header = f"**[ MONARCH // CLOUD ]**\n**Search Results for:** {query}\n"
+    header = f"{markdown_label('Search Results for:', Config.BOT_THEME)} {query}\n"
 
     # Show active filters
     if filters_applied:
-        header += "├ **Filters:** " + ", ".join(filters_applied) + "\n"
+        header += "├ " + markdown_label("Filters:", Config.BOT_THEME) + " " + ", ".join(filters_applied) + "\n"
 
-    header += f"└ **Total:** {total_results} | **Page:** {page + 1}/{total_pages}\n\n"
+    header += f"└ {markdown_label('Total:', Config.BOT_THEME)} {total_results} | {markdown_label('Page:', Config.BOT_THEME)} {page + 1}/{total_pages}\n\n"
 
     reply = header
 

@@ -9,6 +9,8 @@ from .. import (
     sabnzbd_client,
 )
 from ..core.torrent_manager import TorrentManager
+from ..core.config_manager import Config
+from ..helper.telegram_helper.panel_theme import render_panel
 from ..core.jdownloader_booter import jdownloader
 from ..helper.ext_utils.bot_utils import new_task
 from ..helper.ext_utils.status_utils import (
@@ -38,7 +40,7 @@ async def task_status(_, message):
     if count == 0:
         msg = status_header() + "<b><i>No Active Bot Tasks!</i></b>\n\n" + status_monitor()
         msg += await stats_footer()
-        reply_message = await send_message(message, msg)
+        reply_message = await send_message(message, render_panel(msg, Config.BOT_THEME, status=True))
         await auto_delete_message(message, reply_message)
     else:
         text = message.text.split()
@@ -203,7 +205,7 @@ async def status_pages(_, query):
 """
         button = ButtonMaker()
         button.data_button("Back", f"status {data[1]} ref")
-        await edit_message(message, msg, button.build_menu())
+        await edit_message(message, render_panel(msg, Config.BOT_THEME, status=True), button.build_menu())
 
     try:
         await query.answer()

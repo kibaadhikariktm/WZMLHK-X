@@ -94,7 +94,7 @@ async def get_plugins_menu(user_id: int, stype: str = "main"):
         text = "<b>[ MONARCH // CLOUD ]</b>\n<b>PLUGIN INFORMATION</b>\n"
         for plugin in loaded_plugins:
             status = "✅ Enabled" if plugin.enabled else "❌ Disabled"
-            text += f"├ <b>{plugin.name}</b> v{plugin.version}\n"
+            text += f"├ {plugin.name} v{plugin.version}\n"
             text += f"├ Author: {plugin.author}\n"
             text += f"├ Status: {status}\n"
             text += f"├ Commands: {', '.join(plugin.commands) if plugin.commands else 'None'}\n"

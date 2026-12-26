@@ -3,6 +3,7 @@ import ast
 import html
 import io
 import re
+import runpy
 import sys
 import types
 import unittest
@@ -12,6 +13,7 @@ from unittest.mock import AsyncMock, patch
 ROOT = Path(__file__).resolve().parents[1]
 NS = types.SimpleNamespace
 BRAND = "<b>[ MONARCH // CLOUD ]</b>"
+RENDER = runpy.run_path(str(ROOT / "bot/helper/telegram_helper/panel_theme.py"))["render_panel"]
 
 
 def load_functions(path, names, env):
@@ -32,7 +34,7 @@ class ThemeTests(unittest.IsolatedAsyncioTestCase):
         async def send_document(**kw):
             attached.append((kw["document"].read(), kw["caption"], kw["message_thread_id"]))
         env = load_functions("bot/helper/listeners/task_listener.py", {"_send_links_log"},
-                              dict(escape=html.escape, send_message=send, BytesIO=io.BytesIO,
+                              dict(escape=html.escape, send_message=send, BytesIO=io.BytesIO, themed_message=RENDER,
                                    TgClient=NS(bot=NS(send_document=send_document))))
         source = "magnet:?xt=urn:btih:" + "a"*40 + "&dn=Test%20%5Bfile%5D&tr=udp://example.org:80/announce"
         task = NS(user=NS(username="example"), user_id=123,
@@ -49,23 +51,23 @@ class ThemeTests(unittest.IsolatedAsyncioTestCase):
         task.original_source = source + "&tr=" + "x"*5000
         await render(task, -100111, "Leech", message_thread_id=22)
         self.assertEqual(attached[0][0], task.original_source.encode())
-        self.assertTrue(attached[0][1].startswith(BRAND))
+        self.assertNotIn("MONARCH", attached[0][1])
         self.assertEqual(attached[0][2], 22)
 
     async def test_restart_delivery_still_edits_the_original_restart_panel(self):
         bot = NS(edit_message_text=AsyncMock(), send_message=AsyncMock())
         remove = AsyncMock()
         env = load_functions("bot/modules/restart.py", {"send_incomplete_task_message"},
-                             dict(TgClient=NS(bot=bot), remove=remove))
+                             dict(TgClient=NS(bot=bot), remove=remove, themed_message=RENDER))
         text = BRAND + "\n<b>Restarted Successfully!</b>\n├ <b>Date:</b> 23/12/26"
         await env["send_incomplete_task_message"](-10011, 23, text)
         bot.edit_message_text.assert_awaited_once_with(chat_id=-10011, message_id=23,
-                                                      text=text, disable_web_page_preview=True)
+                                                      text=RENDER(text), disable_web_page_preview=True)
         remove.assert_awaited_once_with(".restartmsg")
         bot.send_message.assert_not_awaited()
         other = BRAND + "\n<b>Bot Restarted!</b>"
         await env["send_incomplete_task_message"](-10012, 23, other)
-        bot.send_message.assert_awaited_once_with(chat_id=-10012, text=other,
+        bot.send_message.assert_awaited_once_with(chat_id=-10012, text=RENDER(other),
             disable_web_page_preview=True, disable_notification=True)
 
     def test_help_uses_brand_without_changing_command_suffix_or_urls(self):
@@ -81,7 +83,7 @@ class ThemeTests(unittest.IsolatedAsyncioTestCase):
     def test_web_templates_avoid_template_comment_delimiters(self):
         for file in ("page.html", "landing.html"):
             text = (ROOT/"web/templates"/file).read_text()
-            self.assertIn("[ MONARCH // CLOUD ]", text)
+            self.assertNotIn("[ MONARCH // CLOUD ]", text)
             self.assertNotIn("{#", text)
             self.assertNotIn("{{", text)
             self.assertNotIn("{%", text)

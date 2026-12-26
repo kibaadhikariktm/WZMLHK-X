@@ -545,7 +545,9 @@ def install_uploader():
     stub("bot.helper.mirror_leech_utils.upload_utils",__path__=[str(source.parent)])
     from bot.helper.mirror_leech_utils.upload_utils import photo_albums
     from pyrogram.errors import BadRequest
+    render_panel = __import__("runpy").run_path(str(ROOT / "bot/helper/telegram_helper/panel_theme.py"))["render_panel"]
     env=dict(Config=config.Config,time=time,ospath=os.path,LOGGER=bot_module.LOGGER,
+        themed_message=render_panel,
         album_size=photo_albums.album_size, eligible_photo=photo_albums.eligible_photo,
         stage_photo=photo_albums.stage_photo, publish_photos=photo_albums.publish_photos,
         confirmed_group=photo_albums.confirmed_group, check_cancelled=photo_albums.check_cancelled,
@@ -603,6 +605,7 @@ class TelegramFloodTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.client.send_message.await_count, 3)
         for call in self.client.send_message.await_args_list:
             self.assertEqual(call.kwargs["message_thread_id"], 6)
+            self.assertNotIn("MONARCH", call.kwargs["text"])
         self.u._upload_file.assert_awaited_once()
         self.listener.on_upload_error.assert_not_awaited()
         self.listener.on_upload_complete.assert_awaited_once()
@@ -1273,7 +1276,7 @@ class StatusAndNetworkTests(unittest.IsolatedAsyncioTestCase):
                  BotCommands=types.SimpleNamespace(CancelTaskCommand=["cancel3","c3"]))
             from html import unescape
             from re import sub, findall
-            env=dict(__package__="bot.helper.ext_utils",get_specific_tasks=AsyncMock(return_value=[cycle]),
+            env=dict(__package__="bot.helper.ext_utils",normalize_theme=lambda x:x,render_panel=lambda text,*a,**kw:text,get_specific_tasks=AsyncMock(return_value=[cycle]),
                      status_dict={}, unescape=unescape, sub=sub, findall=findall, LOGGER=logging.getLogger("test"),
                      task_dict={cycle.mid: cycle}, non_queued_dl=set(), non_queued_up={cycle.mid},
                      queued_dl={}, queued_up={},

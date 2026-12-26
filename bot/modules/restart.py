@@ -21,6 +21,7 @@ from ..helper.ext_utils.db_handler import database
 from ..helper.ext_utils.files_utils import clean_all
 from ..helper.listeners.mega_listener import mega_cleanup
 from ..helper.telegram_helper import button_build
+from ..helper.telegram_helper.panel_theme import themed_message
 from ..helper.telegram_helper.message_utils import (
     delete_message,
     send_message,
@@ -57,14 +58,14 @@ async def send_incomplete_task_message(cid, msg_id, msg):
             await TgClient.bot.edit_message_text(
                 chat_id=cid,
                 message_id=msg_id,
-                text=msg,
+                text=themed_message(msg),
                 disable_web_page_preview=True,
             )
             await remove(".restartmsg")
         else:
             await TgClient.bot.send_message(
                 chat_id=cid,
-                text=msg,
+                text=themed_message(msg),
                 disable_web_page_preview=True,
                 disable_notification=True,
             )
@@ -102,11 +103,11 @@ async def restart_notification():
             await asyncio.wait_for(TgClient.bot.edit_message_text(
                 chat_id=chat_id,
                 message_id=msg_id,
-                text=f"""<b>[ MONARCH // CLOUD ]</b>\n<b>Restarted Successfully!</b>
+                text=themed_message(f"""<b>[ MONARCH // CLOUD ]</b>\n<b>Restarted Successfully!</b>
 ├ <b>Date:</b> {now.strftime("%d/%m/%y")}
 ├ <b>Time:</b> {now.strftime("%I:%M:%S %p")}
 ├ <b>TimeZone:</b> Asia/Kolkata
-└ <b>Version:</b> {get_version()} (<code>{commit_hash}</code>)""",
+└ <b>Version:</b> {get_version()} (<code>{commit_hash}</code>)"""),
             ), 10)
         except Exception as e:
             LOGGER.error(e)

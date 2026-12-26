@@ -21,6 +21,7 @@ from ... import (
 )
 from ...core.config_manager import Config
 from ..telegram_helper.button_build import ButtonMaker
+from ..telegram_helper.panel_theme import render_panel, normalize_theme
 
 SIZE_UNITS = ["B", "KB", "MB", "GB", "TB", "PB"]
 
@@ -430,14 +431,16 @@ async def get_readable_message(sid, is_user, page_no=1, status="All", page_step=
     # STATUS_LIMIT is the maximum task count. The actual page length is bounded
     # independently, including the footer and navigation text.
     limit = max(1, int(Config.STATUS_LIMIT or 1))
-    footer = await stats_footer()
+    theme = normalize_theme(getattr(Config, "BOT_THEME", "ghost"))
+    footer = render_panel(await stats_footer(), theme, fragment=True)
     nav_reserve = (f"\n<b>Page:</b> {tasks_no}/{tasks_no} | <b>Tasks:</b> {tasks_no} | "
                    f"<b>Step:</b> {page_step}\n")
-    header = status_header(sid if is_user else None)
-    monitor = status_monitor()
+    nav_reserve = render_panel(nav_reserve, theme, fragment=True)
+    header = render_panel(status_header(sid if is_user else None), theme, status=True)
+    monitor = render_panel(status_monitor(), theme, fragment=True)
     budget = 3900 - max(256, status_units(header + monitor + nav_reserve + footer))
     state = status_dict.get(sid)
-    key = (status, limit, compact, budget, tuple(id(task) for task in tasks))
+    key = (status, limit, compact, budget, theme, tuple(id(task) for task in tasks))
     layout = state.get("status_layout") if state is not None else None
     if layout and layout[0] == key:
         boundaries = layout[1]
@@ -450,18 +453,19 @@ async def get_readable_message(sid, is_user, page_no=1, status="All", page_step=
             task = tasks[index]
             try:
                 item = await render_status_task(task, index + 1, status, compact=compact)
+                item = render_panel(item, theme, fragment=True)
                 if status_units(item) > budget:
                     # Defensive escape hatch for an extreme engine/user-provided field.
                     if status == "All":
                         tstatus = await task.status() if iscoroutinefunction(task.status) else task.status()
                     else:
                         tstatus = status
-                    item = compact_status_task(task, index + 1, tstatus)
+                    item = render_panel(compact_status_task(task, index + 1, tstatus), theme, fragment=True)
             except Exception:
                 # A failure in one engine must not hide all other tasks, especially
                 # while calculating the first set of page ranges.
                 LOGGER.warning("Could not render status for task %s", index + 1, exc_info=True)
-                item = compact_status_task(task, index + 1, "Temporarily unavailable")
+                item = render_panel(compact_status_task(task, index + 1, "Temporarily unavailable"), theme, fragment=True)
             rendered[index] = item
         return rendered[index]
 
@@ -529,7 +533,7 @@ async def get_readable_message(sid, is_user, page_no=1, status="All", page_step=
             style=ButtonStyle.PRIMARY,
         )
     if pages > 1:
-        msg += f"\n<b>Page:</b> {page_no}/{pages} | <b>Tasks:</b> {tasks_no} | <b>Step:</b> {page_step}\n"
+        msg += render_panel(f"\n<b>Page:</b> {page_no}/{pages} | <b>Tasks:</b> {tasks_no} | <b>Step:</b> {page_step}\n", theme, fragment=True)
         buttons.data_button("<<", f"status {sid} pre", position="header")
         buttons.data_button(">>", f"status {sid} nex", position="header")
         if tasks_no > 30:

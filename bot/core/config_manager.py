@@ -53,6 +53,7 @@ class Config:
     PRIVATE_OUTPUT = False
     CMD_SUFFIX = ""
     COLORED_BTNS = False
+    BOT_THEME = "ghost"
     DEFAULT_LANG = "en"
     DATABASE_URL = ""
     DEFAULT_UPLOAD = "rc"
@@ -295,6 +296,8 @@ class Config:
                             continue
                     except Exception:
                         continue
+                if attr == "BOT_THEME":
+                    value = cls._convert_env_type(attr, value)
                 setattr(cls, attr, value)
         for key in ["BOT_TOKEN", "OWNER_ID", "TELEGRAM_API", "TELEGRAM_HASH"]:
             value = getattr(cls, key)
@@ -316,6 +319,9 @@ class Config:
 
     @classmethod
     def _convert_env_type(cls, key, value):
+        if key == "BOT_THEME":
+            value = str(value).strip().lower()
+            return value if value in ("ghost", "black_ops") else "ghost"
         # This setting accepts both an integer and a chat|topic string.
         # Do not coerce it to the type of the previously loaded value.
         if key in ("LINKS_LOG_ID", "AUTO_CYCLE_DUMP_CHAT"):

@@ -49,6 +49,7 @@ from ..core.jdownloader_booter import jdownloader
 from ..helper.ext_utils.task_manager import start_from_queued
 from ..helper.mirror_leech_utils.rclone_utils.serve import rclone_serve_booter
 from ..helper.telegram_helper.button_build import ButtonMaker
+from ..helper.telegram_helper.panel_theme import THEMES, normalize_theme
 from ..helper.telegram_helper.message_utils import (
     delete_message,
     edit_message,
@@ -77,6 +78,7 @@ DEFAULT_VALUES = {
     "QUEUE_DOWNLOAD": 0,
     "QUEUE_UPLOAD": 0,
     "USER_MAX_TASKS": 0,
+    "BOT_THEME": "ghost",
     "LOG_ARCHIVE_ENABLED": True,
     "LOG_ARCHIVE_INTERVAL": 5,
     "LOG_ARCHIVE_RETENTION_HOURS": 72,
@@ -87,6 +89,7 @@ async def get_buttons(key=None, edit_type=None, edit_mode=False):
     buttons = ButtonMaker()
     if key is None:
         buttons.data_button("Config Variables", "botset var")
+        buttons.data_button("Appearance", "botset appearance")
         buttons.data_button("Private Files", "botset private open")
         buttons.data_button("Qbit Settings", "botset qbit")
         buttons.data_button("Aria2c Settings", "botset aria")
@@ -94,6 +97,15 @@ async def get_buttons(key=None, edit_type=None, edit_mode=False):
         buttons.data_button("JDownloader Sync", "botset syncjd")
         buttons.data_button("Close", "botset close", style=ButtonStyle.DANGER)
         msg = "<b>[ MONARCH // CLOUD ]</b>\n<b>BOT SETTINGS</b>"
+    elif key == "appearance":
+        current = normalize_theme(Config.BOT_THEME)
+        for name, title in THEMES.items():
+            buttons.data_button(("✓ " if current == name else "") + title, f"botset theme {name}")
+        buttons.data_button("Back", "botset back")
+        buttons.data_button("Close", "botset close", style=ButtonStyle.DANGER)
+        msg = (f"<b>[ MONARCH // CLOUD ]</b>\n<b>APPEARANCE</b>\n"
+               f"├ <b>Theme</b>  {THEMES[current]}\n"
+               "└ Choose a theme. Changes apply without restarting.")
     elif edit_type is not None:
         if edit_type == "botvar":
             msg = ""
@@ -291,7 +303,12 @@ async def edit_variable(_, message, pre_message, key):
         await send_message(message, "This setting is controlled by deployment configuration.")
         return await update_buttons(pre_message, "var")
     value = message.text
-    if key in ("FILE_BLACKLIST_KEYWORDS", "FILE_BLACKLIST_REGEX"):
+    if key == "BOT_THEME":
+        value = value.strip().lower()
+        if value not in THEMES:
+            await send_message(message, "Choose ghost or black_ops.")
+            return await update_buttons(pre_message, "var")
+    elif key in ("FILE_BLACKLIST_KEYWORDS", "FILE_BLACKLIST_REGEX"):
         if key == "FILE_BLACKLIST_REGEX":
             from ..helper.ext_utils.file_filters import FileFilter
             try:
@@ -684,6 +701,26 @@ async def edit_bot_settings(client, query):
         await query.answer()
         globals()["start"] = 0
         await update_buttons(message, None)
+    elif data[1] == "appearance":
+        await query.answer()
+        await update_buttons(message, "appearance")
+    elif data[1] == "theme":
+        if len(data) != 3 or data[2] not in THEMES:
+            return await query.answer("Unknown theme.", show_alert=True)
+        if Config.deployment_locked("BOT_THEME"):
+            return await query.answer("Theme controlled by deployment configuration.", show_alert=True)
+        theme = data[2]
+        if Config.DATABASE_URL and getattr(database, "_return", False):
+            return await query.answer("Database unavailable. Try again later.", show_alert=True)
+        # Save before applying so a failed database write does not misreport success.
+        try:
+            await database.update_config({"BOT_THEME": theme})
+        except Exception:
+            LOGGER.warning("Unable to save bot theme", exc_info=True)
+            return await query.answer("Could not save theme. Try again.", show_alert=True)
+        Config.set("BOT_THEME", theme)
+        await query.answer(f"{THEMES[theme]} selected" + ("" if Config.DATABASE_URL else " (until restart)"))
+        await update_buttons(message, "appearance")
     elif data[1] == "syncjd":
         if not Config.JD_EMAIL or not Config.JD_PASS:
             await query.answer(

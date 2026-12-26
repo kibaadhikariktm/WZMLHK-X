@@ -4,6 +4,7 @@ import asyncio
 import html
 import logging
 import re
+import runpy
 import sys
 import types
 import unittest
@@ -80,7 +81,7 @@ class StatusTests(unittest.IsolatedAsyncioTestCase):
              "get_raw_time", "get_readable_file_size", "stats_footer",
              "status_time_seconds", "status_duration", "status_timing_line",
              "status_header", "status_monitor", "status_queue_line"},
-            dict(__package__="bot.helper.ext_utils", get_specific_tasks=AsyncMock(return_value=self.tasks),
+            dict(__package__="bot.helper.ext_utils", normalize_theme=lambda x:x, render_panel=lambda text,*a,**kw:text, get_specific_tasks=AsyncMock(return_value=self.tasks),
                  Config=NS(STATUS_LIMIT=10, QUEUE_FCFS=False), status_dict=self.state,
                  task_dict={t.listener.mid:t for t in self.tasks},
                  queued_dl={}, queued_up={}, non_queued_dl=set(), non_queued_up=set(),
@@ -98,6 +99,27 @@ class StatusTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("Bot Stats", text)
         self.assertIn("Task By", text)
         return [int(mid) for mid in re.findall(r"/c3_(\d{8})", text)]
+
+    async def test_real_themes_preserve_pagination_and_switch_live(self):
+        theme = runpy.run_path(str(ROOT / "bot/helper/telegram_helper/panel_theme.py"))
+        self.env["render_panel"] = theme["render_panel"]
+        self.env["normalize_theme"] = theme["normalize_theme"]
+        seen = {}
+        for name in ("ghost", "black_ops"):
+            self.env["Config"].BOT_THEME = name
+            text, _ = await self.render(1, False, 1)
+            self.assertIn("// M O N A R C H" if name == "ghost" else "MONARCH.CLOUD", text)
+            pages = len(self.state[1]["status_layout"][1])
+            ids = []
+            for page in range(1, pages + 1):
+                panel, _ = await self.render(1, False, page)
+                self.assertLessEqual(self.units(panel), 3900)
+                self.assertIn("Example &amp; &lt;file&gt;", panel)
+                self.assertIn("tg://user?id=99", panel)
+                ids.extend(int(mid) for mid in re.findall(r"/c3_(\d{8})", panel))
+            self.assertEqual(ids, list(range(1, 11)))
+            seen[name] = text
+        self.assertNotEqual(seen["ghost"], seen["black_ops"])
 
     def test_status_time_precision_and_unknown_eta(self):
         fmt = self.env["status_duration"]

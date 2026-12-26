@@ -34,9 +34,12 @@ from ...core.tg_client import TgClient
 from ..ext_utils.bot_utils import SetInterval
 from ..ext_utils.exceptions import TgLinkException
 from ..ext_utils.status_utils import get_readable_message
+from .panel_theme import themed_message
 
 
 async def send_message(message, text, buttons=None, block=True, photo=None, **kwargs):
+    if kwargs.get("parse_mode", ParseMode.HTML) == ParseMode.HTML:
+        text = themed_message(text)
     if getattr(message, "_batch_topic", None):
         kwargs.setdefault("message_thread_id", message._batch_topic)
         if getattr(message, "_batch_child", False):
@@ -132,6 +135,7 @@ async def send_message(message, text, buttons=None, block=True, photo=None, **kw
 async def edit_message(
     message, text, buttons=None, block=True, disable_web_page_preview=True
 ):
+    text = themed_message(text)
     try:
         return await message.edit(
             text=text,
@@ -181,6 +185,7 @@ async def edit_reply_markup(message, buttons):
 
 
 async def send_file(message, file, caption="", buttons=None):
+    caption = themed_message(caption)
     try:
         return await message.reply_document(
             document=file,

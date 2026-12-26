@@ -1,3 +1,4 @@
+from ..telegram_helper.panel_theme import themed_message
 from ..ext_utils.file_filters import for_listener, NO_ELIGIBLE
 from asyncio import gather, sleep
 from html import escape
@@ -221,7 +222,7 @@ class TaskListener(TaskConfig):
                         await TgClient.bot.send_document(
                             chat_id=chat_id,
                             document=source_file,
-                            caption=header + "\nFull source attached.",
+                            caption=themed_message(header + "\nFull source attached."),
                             disable_notification=True,
                             **topic_kwargs,
                         )
@@ -760,7 +761,7 @@ class TaskListener(TaskConfig):
                         try:
                             return await TgClient.bot.send_message(
                                 chat_id=custom_chat,
-                                text=text,
+                                text=themed_message(text),
                                 message_thread_id=custom_thread,
                                 disable_web_page_preview=True,
                                 disable_notification=True,

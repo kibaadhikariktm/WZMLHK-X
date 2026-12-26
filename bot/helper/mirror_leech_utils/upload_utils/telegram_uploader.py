@@ -39,6 +39,7 @@ from ...ext_utils.bot_utils import sync_to_async
 from ...ext_utils.files_utils import get_base_name, is_archive
 from ...ext_utils.status_utils import get_readable_file_size, get_readable_time
 from ...telegram_helper.message_utils import send_message
+from ...telegram_helper.panel_theme import themed_message
 from ...ext_utils.media_utils import (
     get_audio_thumbnail,
     get_document_type,
@@ -206,7 +207,7 @@ class TelegramUploader:
             await self._flood_retry(TgClient.bot.resolve_peer, self._listener.up_dest)
             self._log_msg = await self._flood_retry(TgClient.bot.send_message,
                 chat_id=self._listener.up_dest,
-                text=msg,
+                text=themed_message(msg),
                 disable_web_page_preview=True,
                 message_thread_id=self._listener.chat_thread_id,
                 disable_notification=True,

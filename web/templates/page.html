@@ -2,7 +2,7 @@
 <html lang="en" data-theme="dark">
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="referrer" content="no-referrer">
-<title>Monarch Cloud // File Selector</title>
+<title>File Selector</title>
 <style>
 :root{color-scheme:dark;--bg:#0e1420;--panel:#151e2c;--raised:#1b2636;--line:#2a384b;--text:#eaf0fa;--muted:#a6b5ca;--accent:#6e9bff;--action:#376ce8;--green:#69daa5;--orange:#ffcc82;--red:#ff9b9b;--shadow:0 12px 32px #0003;font:14px/1.5 system-ui,-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif}
 :root[data-theme=light]{color-scheme:light;--bg:#f4f6fa;--panel:#fff;--raised:#edf2f8;--line:#d7e0ec;--text:#18263b;--muted:#526379;--accent:#2456cb;--action:#285bd2;--green:#08794c;--orange:#996100;--red:#b52938;--shadow:0 12px 32px #1528450c}
@@ -22,10 +22,6 @@
 .top,.brand,.taskhead>div,.list-top,.searchrow,.pagination,.pagination .pair,
 .bottominner,.bottominner .summary,.auth,.auth form,dialog form{min-width:0}
 .top .brand{flex:1;min-width:0}.brand .logo{flex:none}.brand h1{overflow-wrap:anywhere}
-/* Monarch Cloud identity: original, lightweight CSS crown-and-cloud mark. */
-.brand-mark{position:relative;display:block;flex:none;width:44px;height:44px;border-radius:12px;background:linear-gradient(145deg,#305fda,#203f9e);box-shadow:inset 0 0 0 1px #ffffff30,0 3px 8px #142e7926}
-.brand-mark::before{content:"";position:absolute;top:7px;left:10px;right:10px;height:13px;background:#ffd78a;clip-path:polygon(0 14%,26% 45%,50% 0,74% 45%,100% 14%,86% 100%,14% 100%);}
-.brand-mark::after{content:"";position:absolute;left:6px;right:6px;bottom:7px;height:18px;background:radial-gradient(circle at 27% 58%,#fff 0 6px,transparent 6.5px),radial-gradient(circle at 51% 40%,#fff 0 7.5px,transparent 8px),radial-gradient(circle at 76% 58%,#fff 0 6px,transparent 6.5px),linear-gradient(#fff,#fff) center 88% / 72% 7px no-repeat}
 .brand-copy{display:flex;flex-direction:column;min-width:0;gap:2px}
 .brand-copy h1{line-height:1.2;letter-spacing:-.035em;font-weight:750}
 .brand-copy .brand-subtitle{font-size:12px;line-height:1.3;color:var(--muted)}
@@ -55,9 +51,7 @@ html{scroll-padding-bottom:calc(var(--selector-footer-height, 100px) + 16px)}
  .panel{padding:13px}.list-panel{padding:0}
  .top{margin-bottom:12px;flex-wrap:wrap;gap:8px}
  h1{font-size:18px}.logo{width:32px;height:32px}
- .brand{gap:8px}.brand-mark{width:40px;height:40px;border-radius:10px}
- .brand-mark::before{top:6px;left:9px;right:9px;height:12px}
- .brand-mark::after{left:5px;right:5px;bottom:5px}
+ .brand{gap:8px}
  .brand-copy .brand-subtitle{font-size:11px}
  .top>button,.taskhead>button{padding:10px;max-width:100%}
  .stat{padding:10px}.stat strong{font-size:19px}.stats{gap:8px}
@@ -157,7 +151,6 @@ html{scroll-padding-bottom:calc(var(--selector-footer-height, 100px) + 16px)}
 :root[data-theme=light]{--bg:#eff5f5;--panel:#fff;--raised:#e8f1f0;--line:#c7d9da;--text:#142e37;--muted:#48636b;--accent:#086b61;--action:#08796d;--green:#08796d;--orange:#85500a;--red:#af2838;--shadow:0 8px 24px #17363f0d}
 .brand-copy h1,.brand-subtitle,.stat strong,.meter-label span:last-child,.bottominner .summary strong,.pill,.pagination{font-family:ui-monospace,SFMono-Regular,Consolas,"Liberation Mono",monospace;letter-spacing:0}
 .brand-copy h1{font-size:clamp(14px,3.2vw,20px);font-weight:750}
-.brand-mark{background:linear-gradient(145deg,#137b70,#12423f);box-shadow:inset 0 0 0 1px #ffffff30}
 .panel,dialog{border-radius:8px}
 .stat{border-radius:6px}
 .meter{border-radius:2px}
@@ -169,7 +162,7 @@ details.tool-section>summary{font-family:ui-monospace,SFMono-Regular,Consolas,mo
 </head>
 <body>
 <div class="wrap">
-<header class="top"><div class="brand"><span class="brand-mark" aria-hidden="true"></span><div class="brand-copy"><h1>[ MONARCH // CLOUD ]</h1><p class="brand-subtitle">File Selector</p></div></div><button id="theme" aria-label="Switch color theme">☀ Light</button></header>
+<header class="top"><div class="brand"><div class="brand-copy"><h1>File Selector</h1></div></div><button id="theme" aria-label="Switch color theme">☀ Light</button></header>
 <section id="auth" class="panel auth"><h2>Open your selection</h2><p class="muted">Enter the PIN from your Telegram task, if required.</p><form id="authForm"><label for="pin">PIN</label><input id="pin" inputmode="numeric" maxlength="6" autocomplete="off" placeholder="6-digit PIN"><button class="primary wide" style="margin-top:12px">Open files</button></form><div id="authMsg" class="message" role="alert" hidden></div></section>
 <main id="main" hidden>
 <section class="panel"><div class="taskhead"><div><div class="live"><span class="dot"></span> Waiting for selection · <span id="engine"></span></div><h2 id="taskName"></h2></div><button id="refresh">↻ Refresh</button></div>

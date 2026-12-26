@@ -388,7 +388,7 @@ class BatchTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_topic_reply_route(self):
         client=NS(send_message=AsyncMock())
-        env={"TgClient":NS(bot=client)}
+        env={"TgClient":NS(bot=client), "ParseMode":NS(HTML="html"), "themed_message":lambda x:x}
         nodes=ast.parse((ROOT/"bot/helper/telegram_helper/message_utils.py").read_text()).body
         send=next(node for node in nodes if getattr(node,"name","")=="send_message")
         exec(compile(ast.Module([send],[]),"message_utils","exec"),env)

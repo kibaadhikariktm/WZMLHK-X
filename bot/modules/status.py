@@ -121,9 +121,8 @@ async def status_pages(_, query):
         seed_speed = 0
 
         async with task_dict_lock:
-            status_results = await gather(
-                *(get_download_status(download) for download in task_dict.values())
-            )
+            snapshot = list(task_dict.values())
+        status_results = await gather(*(get_download_status(t) for t in snapshot))
 
         eng_status = EngineStatus()
         torrent_totals = any(

@@ -1,3 +1,5 @@
+import asyncio
+import os
 from asyncio import create_subprocess_exec, gather
 from datetime import datetime
 from os import execl as osexecl
@@ -66,14 +68,19 @@ async def send_incomplete_task_message(cid, msg_id, msg):
                 disable_web_page_preview=True,
                 disable_notification=True,
             )
+        return True
     except Exception as e:
         LOGGER.error(e)
+        return False
 
 
 async def restart_notification():
     if await aiopath.isfile(".restartmsg"):
-        with open(".restartmsg") as f:
-            chat_id, msg_id = map(int, f)
+        try:
+            with open(".restartmsg") as f:
+                chat_id, msg_id = map(int, f)
+        except (OSError, ValueError):
+            chat_id, msg_id = 0, 0
     else:
         chat_id, msg_id = 0, 0
 
@@ -90,12 +97,31 @@ async def restart_notification():
         except OSError:
             pass
 
+    if msg_id:
+        try:
+            await asyncio.wait_for(TgClient.bot.edit_message_text(
+                chat_id=chat_id,
+                message_id=msg_id,
+                text=f"""<b>[ MONARCH // CLOUD ]</b>\n<b>Restarted Successfully!</b>
+├ <b>Date:</b> {now.strftime("%d/%m/%y")}
+├ <b>Time:</b> {now.strftime("%I:%M:%S %p")}
+├ <b>TimeZone:</b> Asia/Kolkata
+└ <b>Version:</b> {get_version()} (<code>{commit_hash}</code>)""",
+            ), 10)
+        except Exception as e:
+            LOGGER.error(e)
+        else:
+            await remove(".restartmsg")
+
+
+    chat_id, msg_id = 0, 0
     if (
         Config.INCOMPLETE_TASK_NOTIFIER or Config.INCOMPLETE_TASK_RESUME
     ) and Config.DATABASE_URL:
         notifier_dict, task_docs = await database.get_incomplete_tasks()
         if Config.INCOMPLETE_TASK_NOTIFIER and notifier_dict:
             for cid, data in notifier_dict.items():
+                delivered = True
                 msg = f"""<b>[ MONARCH // CLOUD ]</b>\n<b>{"Restarted Successfully!" if cid == chat_id else "Bot Restarted!"}</b>
 ├ <b>Date:</b> {now.strftime("%d/%m/%y")}
 ├ <b>Time:</b> {now.strftime("%I:%M:%S %p")}
@@ -106,10 +132,15 @@ async def restart_notification():
                     for index, link in enumerate(links, start=1):
                         msg += f" <a href='{link}'>{index}</a> |"
                         if len(msg.encode()) > 4000:
-                            await send_incomplete_task_message(cid, msg_id, msg)
+                            delivered = await send_incomplete_task_message(cid, msg_id, msg) and delivered
                             msg = ""
                 if msg:
-                    await send_incomplete_task_message(cid, msg_id, msg)
+                    delivered = await send_incomplete_task_message(cid, msg_id, msg) and delivered
+
+                if delivered and not Config.INCOMPLETE_TASK_RESUME:
+                    for row in task_docs:
+                        if row["cid"] == cid:
+                            await database.acknowledge_notification(row)
 
         if Config.INCOMPLETE_TASK_RESUME and task_docs:
             for doc in task_docs:
@@ -119,7 +150,8 @@ async def restart_notification():
                     message = await TgClient.bot.get_messages(
                         chat_id=cid, message_ids=m_id
                     )
-                    if message:
+                    if message and not getattr(message, "empty", False):
+                        handled = False
                         for group in TgClient.bot.dispatcher.groups.values():
                             for handler in group:
                                 try:
@@ -127,32 +159,21 @@ async def restart_notification():
                                     if hasattr(res, "__await__"):
                                         res = await res
                                     if res:
+                                        handled = True
                                         await handler.callback(TgClient.bot, message)
                                         break
                                 except Exception as err:
                                     LOGGER.error(
                                         f"Error checking handler for auto-resume: {err}"
                                     )
+                                if handled:
+                                    break
+                            if handled:
+                                break
                 except Exception as e:
                     LOGGER.error(
                         f"Failed to auto-resume incomplete task ({doc.get('_id')}): {e}"
                     )
-
-    if await aiopath.isfile(".restartmsg"):
-        try:
-            await TgClient.bot.edit_message_text(
-                chat_id=chat_id,
-                message_id=msg_id,
-                text=f"""<b>[ MONARCH // CLOUD ]</b>\n<b>Restarted Successfully!</b>
-├ <b>Date:</b> {now.strftime("%d/%m/%y")}
-├ <b>Time:</b> {now.strftime("%I:%M:%S %p")}
-├ <b>TimeZone:</b> Asia/Kolkata
-└ <b>Version:</b> {get_version()} (<code>{commit_hash}</code>)""",
-            )
-        except Exception as e:
-            LOGGER.error(e)
-        await remove(".restartmsg")
-
 
 @new_task
 async def confirm_restart(_, query):
@@ -162,62 +183,85 @@ async def confirm_restart(_, query):
     reply_to = message.reply_to_message
     await delete_message(message)
     if data[1] == "confirm":
+        if intervals.get("stopAll"):
+            return
         intervals["stopAll"] = True
-        restart_message = await send_message(reply_to, "<b>[ MONARCH // CLOUD ]</b>\n<b>RESTART</b>\n<i>Restarting…</i>")
-        await delete_message(message)
-        from ..helper.auto_cycle import shutdown
-
-        await shutdown()
-        await TgClient.stop()
-        if scheduler.running:
-            scheduler.shutdown(wait=False)
-        if qb := intervals["qb"]:
-            qb.cancel()
-        if jd := intervals["jd"]:
-            jd.cancel()
-        if nzb := intervals["nzb"]:
-            nzb.cancel()
-        if st := intervals["status"]:
-            for intvl in list(st.values()):
-                intvl.cancel()
-        await mega_cleanup()
-        await clean_all()
-        await TorrentManager.close_all()
-        if sabnzbd_client.LOGGED_IN:
-            await gather(
-                sabnzbd_client.pause_all(),
-                sabnzbd_client.delete_job("all", True),
-                sabnzbd_client.purge_all(True),
-                sabnzbd_client.delete_history("all", delete_files=True),
-            )
-            await sabnzbd_client.close()
-        if jdownloader.is_connected:
-            await gather(
-                jdownloader.device.downloadcontroller.stop_downloads(),
-                jdownloader.device.linkgrabber.clear_list(),
-                jdownloader.device.downloads.cleanup(
-                    "DELETE_ALL",
-                    "REMOVE_LINKS_AND_DELETE_FILES",
-                    "ALL",
-                ),
-            )
-            await jdownloader.close()
-        from ..core.web_service import stop_web
-        await stop_web()
-        proc1 = await create_subprocess_exec(
-            "pkill",
-            "-9",
-            "-f",
-            f"gunicorn|{BinConfig.ARIA2_NAME}|{BinConfig.QBIT_NAME}|{BinConfig.FFMPEG_NAME}|{BinConfig.RCLONE_NAME}|java|{BinConfig.SABNZBD_NAME}|7z|split",
-        )
-        # update.py truncates log.txt; drain the previous session first.
         from ..core.log_archive import stop_log_archive
-        LOGGER.info("Manual bot restart requested; archiving current logs")
-        await stop_log_archive()
-        proc2 = await create_subprocess_exec("python3", "update.py")
-        await gather(proc1.wait(), proc2.wait())
-        async with aiopen(".restartmsg", "w") as f:
-            await f.write(f"{restart_message.chat.id}\n{restart_message.id}\n")
-        osexecl(executable, executable, "-m", "bot")
+        LOGGER.info("Manual bot restart requested")
+        try:
+            async with asyncio.timeout(8):
+                result = await send_message(reply_to, "<b>[ MONARCH // CLOUD ]</b>\n<b>RESTART</b>\n<i>Restarting…</i>", block=False)
+                if getattr(result, "id", None):
+                    async with aiopen(".restartmsg.tmp", "w") as f:
+                        await f.write(f"{result.chat.id}\n{result.id}\n")
+                    os.replace(".restartmsg.tmp", ".restartmsg")
+        except Exception:
+            LOGGER.warning("Could not persist restart notification", exc_info=True)
+        try:
+            async with asyncio.timeout(35):
+                await _shutdown_services()
+        except Exception:
+            LOGGER.exception("Restart cleanup incomplete, continuing restart")
+        try:
+            from ..core.web_service import stop_web
+            await asyncio.wait_for(stop_web(), 12)
+        except Exception:
+            LOGGER.exception("Web shutdown incomplete")
+        try:
+            # Limit cleanup to this container's engine processes.
+            proc = await create_subprocess_exec(
+                "pkill", "-9", "-f",
+                f"gunicorn|{BinConfig.ARIA2_NAME}|{BinConfig.QBIT_NAME}|{BinConfig.FFMPEG_NAME}|{BinConfig.RCLONE_NAME}|java|{BinConfig.SABNZBD_NAME}|7z|split",
+            )
+            await asyncio.wait_for(proc.wait(), 5)
+        except Exception:
+            LOGGER.exception("Engine shutdown incomplete")
+        try:
+            await stop_log_archive()
+        finally:
+            try:
+                osexecl("/bin/bash", "bash", "start.sh")
+            except OSError:
+                LOGGER.exception("Restart exec failed, retrying directly")
+                osexecl(executable, executable, "-m", "bot")
     else:
         await delete_message(message, reply_to)
+
+
+async def _shutdown_services():
+    from ..helper.auto_cycle import shutdown
+    await shutdown()
+    await TgClient.stop()
+    if scheduler.running:
+        scheduler.shutdown(wait=False)
+    if qb := intervals["qb"]:
+        qb.cancel()
+    if jd := intervals["jd"]:
+        jd.cancel()
+    if nzb := intervals["nzb"]:
+        nzb.cancel()
+    if st := intervals["status"]:
+        for intvl in list(st.values()):
+            intvl.cancel()
+    await mega_cleanup()
+    await clean_all()
+    await TorrentManager.close_all()
+    if sabnzbd_client.LOGGED_IN:
+        await gather(
+            sabnzbd_client.pause_all(),
+            sabnzbd_client.delete_job("all", True),
+            sabnzbd_client.purge_all(True),
+            sabnzbd_client.delete_history("all", delete_files=True),
+        )
+        await sabnzbd_client.close()
+    if jdownloader.is_connected:
+        await gather(
+            jdownloader.device.downloadcontroller.stop_downloads(),
+            jdownloader.device.linkgrabber.clear_list(),
+            jdownloader.device.downloads.cleanup(
+                "DELETE_ALL",
+                "REMOVE_LINKS_AND_DELETE_FILES",
+                "ALL",
+            ),
+        )
+        await jdownloader.close()

@@ -69,11 +69,14 @@ async def update_aria2_options():
 async def update_nzb_options():
     if Config.USENET_SERVERS:
         LOGGER.info("Get SABnzbd options from server")
-        while True:
+        for attempt in range(5):
             try:
-                no = (await sabnzbd_client.get_config())["config"]["misc"]
+                no = (await wait_for(sabnzbd_client.get_config(), 5))["config"]["misc"]
                 nzb_options.update(no)
             except Exception:
+                if attempt == 4:
+                    LOGGER.warning("SABnzbd unavailable, continuing startup")
+                    return
                 await sleep(0.5)
                 continue
             break
@@ -360,7 +363,8 @@ async def load_configurations():
         if await process.wait():
             LOGGER.warning("qBittorrent startup returned an error")
     from .web_service import start_web
-    await start_web()
+    if not environ.get("PORT"):
+        await start_web()
 
     if await aiopath.exists("cfg.zip"):
         if await aiopath.exists("/JDownloader/cfg"):

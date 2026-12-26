@@ -200,6 +200,7 @@ if UPSTREAM_REPO:
             srun(
                 command,
                 check=True,
+                timeout=45,
                 capture_output=True,
                 text=True,
             )
@@ -251,6 +252,7 @@ if UPDATE_PKGS:
     try:
         srun(
             ["uv", "pip", "install", "-U", "-r", "requirements.txt"],
+            timeout=180,
             check=True,
         )
         log_info("Successfully Updated all the Packages !")

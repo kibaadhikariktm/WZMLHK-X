@@ -1,4 +1,5 @@
 from importlib import import_module
+from uuid import uuid4
 
 from deployment_config import MODE_KEY, persistable_values
 
@@ -189,7 +190,7 @@ class DbManager:
     async def add_incomplete_task(self, cid, link, tag, msg_id=None):
         if self._return:
             return
-        doc = {"_id": link, "cid": cid, "tag": tag}
+        doc = {"_id": link, "cid": cid, "tag": tag, "revision": uuid4().hex}
         if msg_id is not None:
             doc["msg_id"] = msg_id
         await self.db.tasks[TgClient.ID].replace_one({"_id": link}, doc, upsert=True)
@@ -232,8 +233,13 @@ class DbManager:
                         notifier_dict[row["cid"]][row["tag"]] = [row["_id"]]
                 else:
                     notifier_dict[row["cid"]] = {row["tag"]: [row["_id"]]}
-        await self.db.tasks[TgClient.ID].drop()
         return notifier_dict, task_docs
+
+    async def acknowledge_notification(self, row):
+        if not self._return:
+            await self.db.tasks[TgClient.ID].delete_one({
+                "_id": row["_id"], "revision": row.get("revision")
+            })
 
     async def update_plugins(self, plugins_dict):
         if self._return:

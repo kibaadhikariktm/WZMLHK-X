@@ -78,13 +78,29 @@ def _batch_notification(callback):
     """Allow a batch to finish only after the child's notification has returned."""
     @wraps(callback)
     async def notify(self, *args, **kwargs):
-        if not hasattr(self, "batch"):
-            return await callback(self, *args, **kwargs)
-        self.batch_reporting = getattr(self, "batch_reporting", 0) + 1
+        batch = hasattr(self, "batch")
+        if batch:
+            self.batch_reporting = getattr(self, "batch_reporting", 0) + 1
         try:
             return await callback(self, *args, **kwargs)
+        except BaseException:
+            async with task_dict_lock:
+                current = task_dict.get(self.mid)
+                if current is not None and getattr(current, "listener", None) is self:
+                    task_dict.pop(self.mid, None)
+            if current is None or getattr(current, "listener", None) is self:
+                async with queue_dict_lock:
+                    for waiting in (queued_dl, queued_up):
+                        event = waiting.pop(self.mid, None)
+                        if event:
+                            event.set()
+                    non_queued_dl.discard(self.mid)
+                    non_queued_up.discard(self.mid)
+                await start_from_queued(self.mid)
+            raise
         finally:
-            self.batch_reporting -= 1
+            if batch:
+                self.batch_reporting -= 1
     return notify
 
 
@@ -148,9 +164,12 @@ class TaskListener(TaskConfig):
         ):
             if hasattr(self, "batch"):
                 return
-            await database.add_incomplete_task(
-                self.message.chat.id, self.message.link, self.tag, self.message.id
-            )
+            try:
+                await database.add_incomplete_task(
+                    self.message.chat.id, self.message.link, self.tag, self.message.id
+                )
+            except Exception as exc:
+                LOGGER.warning("Task resume record unavailable (%s)", type(exc).__name__)
 
     async def _send_links_log(self, chat_id, mode_name, **topic_kwargs):
         username = getattr(self.user, "username", None)
@@ -628,7 +647,10 @@ class TaskListener(TaskConfig):
             and Config.DATABASE_URL
         ):
             if not hasattr(self, "batch"):
-                await database.rm_complete_task(self.message.link)
+                try:
+                    await database.rm_complete_task(self.message.link)
+                except Exception as exc:
+                    LOGGER.warning("Task record cleanup failed (%s)", type(exc).__name__)
         msg = (
             f"<b>[ MONARCH // CLOUD ]</b>\n<b>{'TRANSFER COMPLETE' if fully_uploaded else 'TRANSFER FINISHED'}</b>\n<b>{escape(self.name)}</b>"
             f"\n├ <b>SIZE</b>  {get_readable_file_size(self.size)}"
@@ -925,6 +947,19 @@ class TaskListener(TaskConfig):
             if self.mid in task_dict:
                 del task_dict[self.mid]
             count = len(task_dict)
+        async with queue_dict_lock:
+            if self.mid in queued_dl:
+                queued_dl[self.mid].set()
+                del queued_dl[self.mid]
+            if self.mid in queued_up:
+                queued_up[self.mid].set()
+                del queued_up[self.mid]
+            if self.mid in non_queued_dl:
+                non_queued_dl.remove(self.mid)
+            if self.mid in non_queued_up:
+                non_queued_up.remove(self.mid)
+
+        await start_from_queued(self.mid)
         await self.remove_from_same_dir()
         error_msg = (
             error
@@ -992,21 +1027,11 @@ class TaskListener(TaskConfig):
             and not intervals.get("stopAll", False)
         ):
             if not hasattr(self, "batch"):
-                await database.rm_complete_task(self.message.link)
+                try:
+                    await database.rm_complete_task(self.message.link)
+                except Exception as exc:
+                    LOGGER.warning("Task record cleanup failed (%s)", type(exc).__name__)
 
-        async with queue_dict_lock:
-            if self.mid in queued_dl:
-                queued_dl[self.mid].set()
-                del queued_dl[self.mid]
-            if self.mid in queued_up:
-                queued_up[self.mid].set()
-                del queued_up[self.mid]
-            if self.mid in non_queued_dl:
-                non_queued_dl.remove(self.mid)
-            if self.mid in non_queued_up:
-                non_queued_up.remove(self.mid)
-
-        await start_from_queued(self.mid)
         await sleep(3)
         await clean_download(self.dir)
         if self.up_dir:
@@ -1026,6 +1051,19 @@ class TaskListener(TaskConfig):
             if self.mid in task_dict:
                 del task_dict[self.mid]
             count = len(task_dict)
+        async with queue_dict_lock:
+            if self.mid in queued_dl:
+                queued_dl[self.mid].set()
+                del queued_dl[self.mid]
+            if self.mid in queued_up:
+                queued_up[self.mid].set()
+                del queued_up[self.mid]
+            if self.mid in non_queued_dl:
+                non_queued_dl.remove(self.mid)
+            if self.mid in non_queued_up:
+                non_queued_up.remove(self.mid)
+
+        await start_from_queued(self.mid)
         task_ref = (
             self.name
             if self.name
@@ -1064,21 +1102,11 @@ class TaskListener(TaskConfig):
             and not intervals.get("stopAll", False)
         ):
             if not hasattr(self, "batch"):
-                await database.rm_complete_task(self.message.link)
+                try:
+                    await database.rm_complete_task(self.message.link)
+                except Exception as exc:
+                    LOGGER.warning("Task record cleanup failed (%s)", type(exc).__name__)
 
-        async with queue_dict_lock:
-            if self.mid in queued_dl:
-                queued_dl[self.mid].set()
-                del queued_dl[self.mid]
-            if self.mid in queued_up:
-                queued_up[self.mid].set()
-                del queued_up[self.mid]
-            if self.mid in non_queued_dl:
-                non_queued_dl.remove(self.mid)
-            if self.mid in non_queued_up:
-                non_queued_up.remove(self.mid)
-
-        await start_from_queued(self.mid)
         await sleep(3)
         await clean_download(self.dir)
         if self.up_dir:

@@ -1,4 +1,4 @@
-from asyncio import gather, iscoroutinefunction
+from asyncio import gather, iscoroutinefunction, wait_for
 from html import escape, unescape
 from pyrogram.enums import ButtonStyle
 from re import findall, sub
@@ -89,12 +89,16 @@ STATUSES = {
 
 async def get_task_by_gid(gid: str):
     async with task_dict_lock:
-        for tk in task_dict.values():
+        snapshot = list(task_dict.items())
+    for mid, tk in snapshot:
+        try:
             if hasattr(tk, "seeding"):
-                await tk.update()
-            if tk.gid() == gid or tk.gid().startswith(gid):
+                await wait_for(tk.update(), 5)
+            if task_dict.get(mid) is tk and tk.gid().startswith(gid):
                 return tk
-        return None
+        except Exception:
+            LOGGER.warning("Task lookup failed for %s", mid)
+    return None
 
 
 async def get_specific_tasks(status, user_id):
@@ -127,8 +131,7 @@ async def get_specific_tasks(status, user_id):
 
 
 async def get_all_tasks(req_status: str, user_id):
-    async with task_dict_lock:
-        return await get_specific_tasks(req_status, user_id)
+    return await get_specific_tasks(req_status, user_id)
 
 
 def get_raw_file_size(size):

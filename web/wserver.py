@@ -25,7 +25,7 @@ getLogger("aiohttp").setLevel(WARNING)
 
 SERVICES = {
     "nzb": {"url": "http://localhost:8070/"},
-    "qbit": {"url": "http://localhost:8090", "password": "wzmlx"},
+    "qbit": {"url": "http://localhost:8090"},
 }
 app = FastAPI()
 templates = Jinja2Templates(directory="web/templates/")
@@ -115,17 +115,32 @@ async def proxy_fetch(
             )
 
 
-async def protected_proxy(
-    service: str, path: str, request: Request, password: str = None
-):
-    service_info = SERVICES.get(service)
-    if not service_info:
-        raise HTTPException(status_code=404, detail="Service not found")
-    if "password" in service_info and password != service_info["password"]:
-        raise HTTPException(status_code=403, detail="Unauthorized access")
+def require_admin(request):
+    secret = getenv("WZ_ADMIN_PASSWORD", "")
+    if len(secret) < 16:
+        raise HTTPException(status_code=404, detail="Service disabled")
+    scheme, _, value = request.headers.get("authorization", "").partition(" ")
+    try:
+        supplied = b64decode(value, validate=True) if scheme.lower() == "basic" else b""
+    except ValueError:
+        supplied = b""
+    if not compare_digest(supplied, ("admin:" + secret).encode()):
+        raise HTTPException(status_code=401, detail="Authentication required",
+                            headers={"WWW-Authenticate": 'Basic realm="Engine admin"'})
+    origin = request.headers.get("origin")
+    if (request.headers.get("sec-fetch-site") == "cross-site"
+            or (origin and urlparse(origin).netloc != request.headers.get("host"))):
+        raise HTTPException(status_code=403, detail="Cross-site request refused")
+
+
+async def protected_proxy(service: str, path: str, request: Request):
+    require_admin(request)
+    if service == "qbit" and getenv("WZ_DISABLE_TORRENTS") == "1":
+        raise HTTPException(status_code=404, detail="Service disabled")
+    service_info = SERVICES[service]
     base = service_info["url"]
     url = f"{base}/{path}" if path else base
-    headers = {k: v for k, v in request.headers.items() if k.lower() != "host"}
+    headers = {k: v for k, v in request.headers.items() if k.lower() not in {"host", "authorization", "proxy-authorization", "content-length"}}
     body = await request.body()
     return await proxy_fetch(
         request.method, url, headers, dict(request.query_params), body, f"/{service}"
@@ -139,13 +154,7 @@ async def sabnzbd_proxy(path: str = "", request: Request = None):
 
 @app.api_route("/qbit/{path:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH"])
 async def qbittorrent_proxy(path: str = "", request: Request = None):
-    password = request.query_params.get("pass") or request.cookies.get("qbit_pass")
-    if not password:
-        raise HTTPException(status_code=403, detail="Missing password")
-    response = await protected_proxy("qbit", path, request, password)
-    if "pass" in request.query_params:
-        response.set_cookie("qbit_pass", password)
-    return response
+    return await protected_proxy("qbit", path, request)
 
 
 @app.exception_handler(Exception)

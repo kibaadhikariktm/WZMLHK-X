@@ -139,81 +139,86 @@ async def _qb_listener():
                     intervals["qb"] = ""
                     break
                 for tor_info in torrents:
-                    tag = tor_info.tags[0]
-                    if tag not in qb_torrents:
+                    if not tor_info.tags:
                         continue
-                    state = tor_info.state
-                    if state == "metaDL":
-                        qb_torrents[tag]["stalled_time"] = time()
-                        if (
-                            Config.TORRENT_TIMEOUT
-                            and time() - qb_torrents[tag]["start_time"]
-                            >= Config.TORRENT_TIMEOUT
-                        ):
-                            await _on_download_error("Dead Torrent!", tor_info)
-                        else:
-                            await TorrentManager.qbittorrent.torrents.reannounce(
-                                [tor_info.hash]
-                            )
-                    elif state == "downloading":
-                        qb_torrents[tag]["stalled_time"] = time()
-                        if not qb_torrents[tag]["stop_dup_check"]:
-                            qb_torrents[tag]["stop_dup_check"] = True
-                            await _stop_duplicate(tor_info)
-                        if not qb_torrents[tag]["size_check"]:
-                            qb_torrents[tag]["size_check"] = True
-                            await _size_check(tor_info)
-                    elif state == "stalledDL":
-                        if (
-                            not qb_torrents[tag]["rechecked"]
-                            and 0.99989999999999999 < tor_info.progress < 1
-                        ):
-                            msg = f"Force recheck - Name: {tor_info.name} Hash: "
-                            msg += f"{tor_info.hash} Downloaded Bytes: {tor_info.downloaded} "
-                            msg += f"Size: {tor_info.size} Total Size: {tor_info.total_size}"
-                            LOGGER.warning(msg)
+                    try:
+                        tag = tor_info.tags[0]
+                        if tag not in qb_torrents:
+                            continue
+                        state = tor_info.state
+                        if state == "metaDL":
+                            qb_torrents[tag]["stalled_time"] = time()
+                            if (
+                                Config.TORRENT_TIMEOUT
+                                and time() - qb_torrents[tag]["start_time"]
+                                >= Config.TORRENT_TIMEOUT
+                            ):
+                                await _on_download_error("Dead Torrent!", tor_info)
+                            else:
+                                await TorrentManager.qbittorrent.torrents.reannounce(
+                                    [tor_info.hash]
+                                )
+                        elif state == "downloading":
+                            qb_torrents[tag]["stalled_time"] = time()
+                            if not qb_torrents[tag]["stop_dup_check"]:
+                                qb_torrents[tag]["stop_dup_check"] = True
+                                await _stop_duplicate(tor_info)
+                            if not qb_torrents[tag]["size_check"]:
+                                qb_torrents[tag]["size_check"] = True
+                                await _size_check(tor_info)
+                        elif state == "stalledDL":
+                            if (
+                                not qb_torrents[tag]["rechecked"]
+                                and 0.99989999999999999 < tor_info.progress < 1
+                            ):
+                                msg = f"Force recheck - Name: {tor_info.name} Hash: "
+                                msg += f"{tor_info.hash} Downloaded Bytes: {tor_info.downloaded} "
+                                msg += f"Size: {tor_info.size} Total Size: {tor_info.total_size}"
+                                LOGGER.warning(msg)
+                                await TorrentManager.qbittorrent.torrents.recheck(
+                                    [tor_info.hash]
+                                )
+                                qb_torrents[tag]["rechecked"] = True
+                            elif (
+                                Config.TORRENT_TIMEOUT
+                                and time() - qb_torrents[tag]["stalled_time"]
+                                >= Config.TORRENT_TIMEOUT
+                            ):
+                                await _on_download_error("Dead Torrent!", tor_info)
+                            else:
+                                await TorrentManager.qbittorrent.torrents.reannounce(
+                                    [tor_info.hash]
+                                )
+                        elif state == "missingFiles":
                             await TorrentManager.qbittorrent.torrents.recheck(
                                 [tor_info.hash]
                             )
-                            qb_torrents[tag]["rechecked"] = True
-                        elif (
-                            Config.TORRENT_TIMEOUT
-                            and time() - qb_torrents[tag]["stalled_time"]
-                            >= Config.TORRENT_TIMEOUT
-                        ):
-                            await _on_download_error("Dead Torrent!", tor_info)
-                        else:
-                            await TorrentManager.qbittorrent.torrents.reannounce(
-                                [tor_info.hash]
+                        elif state == "error":
+                            await _on_download_error(
+                                "No enough space for this torrent on device", tor_info
                             )
-                    elif state == "missingFiles":
-                        await TorrentManager.qbittorrent.torrents.recheck(
-                            [tor_info.hash]
-                        )
-                    elif state == "error":
-                        await _on_download_error(
-                            "No enough space for this torrent on device", tor_info
-                        )
-                    elif (
-                        int(tor_info.completion_on.timestamp()) != -1
-                        and not qb_torrents[tag]["uploaded"]
-                        and state
-                        in [
-                            "queuedUP",
-                            "stalledUP",
-                            "uploading",
-                            "forcedUP",
-                        ]
-                    ):
-                        qb_torrents[tag]["uploaded"] = True
-                        await _on_download_complete(tor_info)
-                    elif (
-                        state in ["stoppedUP", "stoppedDL"]
-                        and qb_torrents[tag]["seeding"]
-                    ):
-                        qb_torrents[tag]["seeding"] = False
-                        await _on_seed_finish(tor_info)
-                        await sleep(0.5)
+                        elif (
+                            int(tor_info.completion_on.timestamp()) != -1
+                            and not qb_torrents[tag]["uploaded"]
+                            and state
+                            in [
+                                "queuedUP",
+                                "stalledUP",
+                                "uploading",
+                                "forcedUP",
+                            ]
+                        ):
+                            qb_torrents[tag]["uploaded"] = True
+                            await _on_download_complete(tor_info)
+                        elif (
+                            state in ["stoppedUP", "stoppedDL"]
+                            and qb_torrents[tag]["seeding"]
+                        ):
+                            qb_torrents[tag]["seeding"] = False
+                            await _on_seed_finish(tor_info)
+                            await sleep(0.5)
+                    except Exception:
+                        LOGGER.exception("Failed to process one qBittorrent task")
             except (ClientError, TimeoutError, Exception, AQError) as e:
                 LOGGER.error(str(e))
         await sleep(3)

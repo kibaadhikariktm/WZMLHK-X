@@ -1,4 +1,10 @@
-from asyncio import sleep, gather
+from asyncio import sleep, gather, Lock, timeout
+from weakref import WeakValueDictionary
+
+_panel_locks = WeakValueDictionary()
+
+def panel_lock(sid):
+    return _panel_locks.setdefault(sid, Lock())
 from re import match as re_match
 from time import time
 
@@ -272,13 +278,16 @@ async def auto_delete_message(*args, stime=90):
 
 
 async def delete_status():
-    async with task_dict_lock:
-        for key, data in list(status_dict.items()):
+    for key, data in list(status_dict.items()):
+        async with panel_lock(key):
+            if status_dict.get(key) is not data:
+                continue
+            status_dict.pop(key, None)
             try:
-                await delete_message(data["message"])
-                del status_dict[key]
-            except Exception as e:
-                LOGGER.error(str(e))
+                async with timeout(10):
+                    await delete_message(data["message"])
+            except Exception as exc:
+                LOGGER.warning("Panel deletion failed (%s)", type(exc).__name__)
 
 
 async def get_tg_link_message(link):
@@ -387,74 +396,23 @@ async def send_status_page(msg, sid, is_user, page_no=1, status="All", page_step
 async def update_status_message(sid, force=False):
     if intervals["stopAll"]:
         return
-    async with task_dict_lock:
-        if not status_dict.get(sid):
-            if obj := intervals["status"].get(sid):
-                obj.cancel()
-                del intervals["status"][sid]
-            return
-        if not force and time() - status_dict[sid]["time"] < 3:
-            return
-        status_dict[sid]["time"] = time()
-        page_no = status_dict[sid]["page_no"]
-        status = status_dict[sid]["status"]
-        is_user = status_dict[sid]["is_user"]
-        page_step = status_dict[sid]["page_step"]
-        text, buttons = await get_readable_message(
-            sid, is_user, page_no, status, page_step,
-            compact=status_dict[sid].get("status_compact", False),
-        )
-        if text is None:
-            del status_dict[sid]
-            if obj := intervals["status"].get(sid):
-                obj.cancel()
-                del intervals["status"][sid]
-            return
-        if text != status_dict[sid]["message"].text:
-            message = await edit_message(
-                status_dict[sid]["message"], text, buttons, block=False
-            )
-            if status_too_long(message):
-                status_dict[sid]["status_compact"] = True
-                page_no = status_dict[sid]["page_no"]
-                text, buttons = await get_readable_message(
-                    sid, is_user, page_no, status, page_step, compact=True
-                )
-                if text is not None:
-                    message = await edit_message(
-                        status_dict[sid]["message"], text, buttons, block=False
-                    )
-                if text is None or status_too_long(message):
-                    # Keep the current panel and its timer alive for a later refresh.
-                    LOGGER.warning("Status %s exceeded Telegram's text limit", sid)
-                    return
-            if isinstance(message, str):
-                if message.startswith("Telegram says: [40"):
-                    del status_dict[sid]
-                    if obj := intervals["status"].get(sid):
-                        obj.cancel()
-                        del intervals["status"][sid]
-                else:
-                    LOGGER.error(
-                        f"Status with id: {sid} haven't been updated. Error: {message}"
-                    )
+    try:
+        async with panel_lock(sid), timeout(15):
+            if not status_dict.get(sid):
+                if obj := intervals["status"].get(sid):
+                    obj.cancel()
+                    del intervals["status"][sid]
                 return
-            status_dict[sid]["message"].text = text
+            if not force and time() - status_dict[sid]["time"] < 3:
+                return
             status_dict[sid]["time"] = time()
-
-
-async def send_status_message(msg, user_id=0):
-    if intervals["stopAll"]:
-        return
-    sid = user_id or msg.chat.id
-    is_user = bool(user_id)
-    async with task_dict_lock:
-        if sid in status_dict:
             page_no = status_dict[sid]["page_no"]
             status = status_dict[sid]["status"]
+            is_user = status_dict[sid]["is_user"]
             page_step = status_dict[sid]["page_step"]
-            message, text, compact = await send_status_page(
-                msg, sid, is_user, page_no, status, page_step
+            text, buttons = await get_readable_message(
+                sid, is_user, page_no, status, page_step,
+                compact=status_dict[sid].get("status_compact", False),
             )
             if text is None:
                 del status_dict[sid]
@@ -462,38 +420,99 @@ async def send_status_message(msg, user_id=0):
                     obj.cancel()
                     del intervals["status"][sid]
                 return
-            old_message = status_dict[sid]["message"]
-            if not isinstance(message, Message):
-                LOGGER.error(
-                    f"Status with id: {sid} haven't been sent. Error: {message}"
+            if text != status_dict[sid]["message"].text:
+                message = await edit_message(
+                    status_dict[sid]["message"], text, buttons, block=False
                 )
-                return
-            await delete_message(old_message)
-            message.text = text
-            status_dict[sid].update({"message": message, "time": time(), "status_compact": compact})
-        else:
-            message, text, compact = await send_status_page(msg, sid, is_user)
-            if text is None:
-                return
-            if not isinstance(message, Message):
-                LOGGER.error(
-                    f"Status with id: {sid} haven't been sent. Error: {message}"
+                if status_too_long(message):
+                    status_dict[sid]["status_compact"] = True
+                    page_no = status_dict[sid]["page_no"]
+                    text, buttons = await get_readable_message(
+                        sid, is_user, page_no, status, page_step, compact=True
+                    )
+                    if text is not None:
+                        message = await edit_message(
+                            status_dict[sid]["message"], text, buttons, block=False
+                        )
+                    if text is None or status_too_long(message):
+                        # Keep the current panel and its timer alive for a later refresh.
+                        LOGGER.warning("Status %s exceeded Telegram's text limit", sid)
+                        return
+                if isinstance(message, str):
+                    if message.startswith("Telegram says: [40"):
+                        del status_dict[sid]
+                        if obj := intervals["status"].get(sid):
+                            obj.cancel()
+                            del intervals["status"][sid]
+                    else:
+                        LOGGER.error(
+                            f"Status with id: {sid} haven't been updated. Error: {message}"
+                        )
+                    return
+                status_dict[sid]["message"].text = text
+                status_dict[sid]["time"] = time()
+    except TimeoutError:
+        LOGGER.warning("Status refresh timed out for %s", sid)
+    except Exception:
+        LOGGER.exception("Status panel unavailable for %s", sid)
+
+
+async def send_status_message(msg, user_id=0):
+    if intervals["stopAll"]:
+        return
+    sid = user_id or msg.chat.id
+    is_user = bool(user_id)
+    try:
+        async with panel_lock(sid), timeout(15):
+            if sid in status_dict:
+                page_no = status_dict[sid]["page_no"]
+                status = status_dict[sid]["status"]
+                page_step = status_dict[sid]["page_step"]
+                message, text, compact = await send_status_page(
+                    msg, sid, is_user, page_no, status, page_step
                 )
-                return
-            message.text = text
-            status_dict[sid] = {
-                "message": message,
-                "time": time(),
-                "page_no": 1,
-                "page_step": 1,
-                "status": "All",
-                "is_user": is_user,
-                "status_compact": compact,
-            }
-        if not intervals["status"].get(sid) and not is_user:
-            intervals["status"][sid] = SetInterval(
-                Config.STATUS_UPDATE_INTERVAL, update_status_message, sid
-            )
+                if text is None:
+                    del status_dict[sid]
+                    if obj := intervals["status"].get(sid):
+                        obj.cancel()
+                        del intervals["status"][sid]
+                    return
+                old_message = status_dict[sid]["message"]
+                if not isinstance(message, Message):
+                    LOGGER.error(
+                        f"Status with id: {sid} haven't been sent. Error: {message}"
+                    )
+                    return
+                await delete_message(old_message)
+                message.text = text
+                status_dict[sid].update({"message": message, "time": time(), "status_compact": compact})
+            else:
+                message, text, compact = await send_status_page(msg, sid, is_user)
+                if text is None:
+                    return
+                if not isinstance(message, Message):
+                    LOGGER.error(
+                        f"Status with id: {sid} haven't been sent. Error: {message}"
+                    )
+                    return
+                message.text = text
+                status_dict[sid] = {
+                    "message": message,
+                    "time": time(),
+                    "page_no": 1,
+                    "page_step": 1,
+                    "status": "All",
+                    "is_user": is_user,
+                    "status_compact": compact,
+                }
+            if not intervals["status"].get(sid) and not is_user:
+                intervals["status"][sid] = SetInterval(
+                    Config.STATUS_UPDATE_INTERVAL, update_status_message, sid
+                )
+    except TimeoutError:
+        LOGGER.warning("Status refresh timed out for %s", sid)
+    except Exception:
+        LOGGER.exception("Status panel unavailable for %s", sid)
 
 
 async def open_drive_clean(message):

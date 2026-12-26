@@ -365,6 +365,7 @@ class CleanupTests(unittest.IsolatedAsyncioTestCase):
             edit=AsyncMock(side_effect=[ERROR,second])
             env=functions(MESSAGE_UTILS,{"update_status_message","status_too_long"},dict(
                 intervals=intervals,status_dict=state,task_dict_lock=asyncio.Lock(),time=time,
+                panel_lock=lambda sid:asyncio.Lock(),timeout=asyncio.timeout,
                 get_readable_message=AsyncMock(side_effect=[("full",None),("compact",None)]),
                 edit_message=edit,LOGGER=logging.getLogger("edit-test")))
             await env["update_status_message"](1,force=True)

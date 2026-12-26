@@ -87,13 +87,30 @@ async def stop_web():
         await _stop_unlocked()
 
 
-async def start_web():
+_early_mode = None
+
+
+async def start_web(early=False):
     global _monitor, _keepalive, _selector_server, _selector_dir
+    global _early_mode
     async with _lock:
+        mode = (Config.WEB_SINGLE_PROCESS, Config.DISABLE_TORRENTS)
+        if not early and _early_mode == mode and _monitor and not _monitor.done():
+            _early_mode = None
+            if Config.KEEPALIVE_ENABLED and os.getenv("PORT") and (Config.BASE_URL or os.getenv("BASE_URL")):
+                _keepalive = asyncio.create_task(_ping())
+            return
+        _early_mode = mode if early else None
         await _stop_unlocked()
         port = os.getenv("PORT") or Config.BASE_URL_PORT
         if port:
-            from ..helper.ext_utils.selection_session import socket_handler
+            async def socket_handler(reader, writer):
+                # Delay bot imports until deployed settings have been loaded.
+                if _early_mode is not None:
+                    writer.close()
+                    return
+                from ..helper.ext_utils.selection_session import socket_handler as handle
+                await handle(reader, writer)
             _selector_dir = tempfile.TemporaryDirectory(prefix="wz-selector-")
             try:
                 _selector_server = await asyncio.start_unix_server(
@@ -103,5 +120,5 @@ async def start_web():
                 _selector_dir.cleanup()
                 _selector_dir = None
             _monitor = asyncio.create_task(_serve(port))
-        if Config.KEEPALIVE_ENABLED and os.getenv("PORT") and (Config.BASE_URL or os.getenv("BASE_URL")):
+        if not early and Config.KEEPALIVE_ENABLED and os.getenv("PORT") and (Config.BASE_URL or os.getenv("BASE_URL")):
             _keepalive = asyncio.create_task(_ping())

@@ -1,3 +1,4 @@
+from copy import deepcopy
 from importlib import import_module
 from os import getenv
 from re import fullmatch
@@ -238,6 +239,15 @@ class Config:
             raise KeyError(f"{key} is not a valid configuration key.")
 
     @classmethod
+    def reset_value(cls, key, value):
+        """Apply a validated, typed settings default; do not coerce by old type."""
+        if cls.deployment_locked(key):
+            raise ValueError(f"{key} is controlled by deployment configuration.")
+        if key not in CONFIG_DEFAULTS:
+            raise KeyError(key)
+        setattr(cls, key, deepcopy(value))
+
+    @classmethod
     def get_all(cls):
         return {
             key: getattr(cls, key)
@@ -331,7 +341,7 @@ class Config:
             return value if value in ("ghost", "black_ops") else "ghost"
         # This setting accepts both an integer and a chat|topic string.
         # Do not coerce it to the type of the previously loaded value.
-        if key in ("LINKS_LOG_ID", "AUTO_CYCLE_DUMP_CHAT"):
+        if key in ("LINKS_LOG_ID", "AUTO_CYCLE_DUMP_CHAT", "RSS_CHAT", "LEECH_DUMP_CHAT", "MIRROR_LOG_ID"):
             return value
         original_value = getattr(cls, key, None)
         if original_value is None:
@@ -384,6 +394,10 @@ class Config:
                 value = value.strip()
             if not value:
                 raise ValueError(f"{key} variable is missing!")
+
+
+# Preserve declared defaults before loading deployment or saved configuration.
+CONFIG_DEFAULTS = deepcopy(Config.get_all())
 
 
 class BinConfig:

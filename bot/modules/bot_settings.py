@@ -1,4 +1,6 @@
 from html import escape
+from ast import literal_eval
+from copy import deepcopy
 from asyncio import (
     Lock,
     create_subprocess_exec,
@@ -41,7 +43,7 @@ from ..helper.ext_utils.bot_utils import (
     SetInterval,
     new_task,
 )
-from ..core.config_manager import Config, parse_links_log_id
+from ..core.config_manager import CONFIG_DEFAULTS, Config, parse_links_log_id
 from ..core.tg_client import TgClient
 from ..core.torrent_manager import TorrentManager
 from ..core.startup import update_qb_options, update_nzb_options, update_variables
@@ -50,7 +52,12 @@ from ..core.jdownloader_booter import jdownloader
 from ..helper.ext_utils.task_manager import start_from_queued
 from ..helper.mirror_leech_utils.rclone_utils.serve import rclone_serve_booter
 from ..helper.telegram_helper.button_build import ButtonMaker
+from ..helper.telegram_helper.bot_commands import BotCommands
 from ..helper.telegram_helper.panel_theme import THEMES, normalize_theme
+from ..helper.telegram_helper.settings_menu import (
+    CATEGORIES, MenuSession, MenuSessions, READ_ONLY, REQUIRED, RESTART_KEYS,
+    description, display_value, matching_keys, page_info, panel_key, sensitive,
+)
 from ..helper.telegram_helper.message_utils import (
     delete_message,
     edit_message,
@@ -61,9 +68,8 @@ from ..helper.telegram_helper.message_utils import (
 from .rss import add_job
 from .search import initiate_search_tools
 
-start = 0
-state = "view"
-handler_dict = {}
+sessions = MenuSessions()
+pending_inputs = {}
 _admin_password_lock = Lock()
 DEFAULT_VALUES = {
     "LEECH_SPLIT_SIZE": TgClient.MAX_SPLIT_SIZE,
@@ -87,50 +93,111 @@ DEFAULT_VALUES = {
 }
 
 
-async def get_buttons(key=None, edit_type=None, edit_mode=False):
+def default_value(key):
+    return deepcopy(DEFAULT_VALUES.get(key, CONFIG_DEFAULTS.get(key)))
+
+
+def read_only(key):
+    return key in READ_ONLY or Config.deployment_locked(key)
+
+
+def cancel_input(message):
+    panel = panel_key(message)
+    for slot, pending in list(pending_inputs.items()):
+        if pending[0] == panel:
+            pending_inputs.pop(slot, None)
+
+
+def page_buttons(buttons, section, start, total):
+    if start:
+        buttons.data_button("‹ Prev", f"botset start {section} {start - 10}", "footer")
+    if start + 10 < total:
+        buttons.data_button("Next ›", f"botset start {section} {start + 10}", "footer")
+
+
+def config_detail(buttons, key):
+    value = Config.get(key)
+    msg = (f"<b>[ MONARCH // CLOUD ]</b>\n<b>SETTING</b>\n<code>{escape(key)}</code>\n\n"
+           f"{escape(description(key))}\n\n"
+           f"├ <b>Current</b>  <code>{display_value(key, value)}</code>\n"
+           f"└ <b>Default</b>  <code>{display_value(key, default_value(key), limit=300)}</code>")
+    if read_only(key):
+        msg += "\n\n<i>Managed through deployment configuration.</i>"
+    else:
+        if key == "BOT_THEME":
+            buttons.data_button("Choose Theme", "botset appearance")
+        elif isinstance(CONFIG_DEFAULTS.get(key), bool):
+            buttons.data_button("Turn OFF" if value else "Turn ON", f"botset toggle {key}")
+        else:
+            buttons.data_button("Change Value", f"botset change {key}")
+        if key not in REQUIRED:
+            buttons.data_button("Reset to Default", f"botset resetvar {key}")
+        if sensitive(key):
+            msg += "\n\n<i>Credentials are hidden; edit in the owner's private chat.</i>"
+        if key in RESTART_KEYS:
+            msg += "\n\n<i>May require a bot restart to take effect.</i>"
+    if not sensitive(key) and len(str(value)) > 850:
+        buttons.data_button("Full Value", f"botset full {key}")
+    buttons.data_button("Back", "botset var", "footer")
+    buttons.data_button("Close", "botset close", "footer", style=ButtonStyle.DANGER)
+    return msg
+
+
+async def get_buttons(key=None, edit_type=None, edit_mode=False, session=None):
+    session = session or MenuSession()
+    start, state = session.engine_start, session.mode
     buttons = ButtonMaker()
     if key is None:
-        buttons.data_button("Config Variables", "botset var")
-        buttons.data_button("Appearance", "botset appearance")
+        buttons.data_button("Search Settings", "botset search", "header")
+        for category, title in CATEGORIES.items():
+            if category not in ("all", "search"):
+                buttons.data_button(title, f"botset cat {category}")
+        buttons.data_button("Engine Settings", "botset engines")
         buttons.data_button("Private Files", "botset private open")
-        buttons.data_button("Qbit Settings", "botset qbit")
-        buttons.data_button("Aria2c Settings", "botset aria")
-        buttons.data_button("Sabnzbd Settings", "botset nzb")
-        buttons.data_button("JDownloader Sync", "botset syncjd")
+        buttons.data_button("All Variables", "botset cat all")
+        buttons.data_button("Close", "botset close", "footer", style=ButtonStyle.DANGER)
+        msg = (f"<b>[ MONARCH // CLOUD ]</b>\n<b>BOT SETTINGS</b>\n"
+               f"<code>{len(Config.get_all())} settings</code> · Select a category or search.")
+    elif key == "engines":
+        for label, action in (
+            ("qBittorrent", "qbit"), ("Aria2c", "aria"),
+            ("SABnzbd", "nzb"), ("JDownloader Sync", "syncjd"),
+        ):
+            buttons.data_button(label, f"botset {action}")
+        buttons.data_button("Back", "botset back")
         buttons.data_button("Close", "botset close", style=ButtonStyle.DANGER)
-        msg = "<b>[ MONARCH // CLOUD ]</b>\n<b>BOT SETTINGS</b>"
+        msg = "<b>[ MONARCH // CLOUD ]</b>\n<b>ENGINE SETTINGS</b>"
+    elif key == "search":
+        buttons.data_button("Back", "botset var")
+        buttons.data_button("Close", "botset close", style=ButtonStyle.DANGER)
+        msg = ("<b>[ MONARCH // CLOUD ]</b>\n<b>SEARCH SETTINGS</b>\n"
+               "Send a variable name or keyword, e.g. <code>torrent timeout</code> or "
+               "<code>auto cycle</code>.\n<i>Timeout: 60 seconds.</i>")
+    elif edit_type == "detail":
+        msg = config_detail(buttons, key)
     elif key == "appearance":
         current = normalize_theme(Config.BOT_THEME)
         for name, title in THEMES.items():
             buttons.data_button(("✓ " if current == name else "") + title, f"botset theme {name}")
-        buttons.data_button("Back", "botset back")
+        buttons.data_button("Back", "botset var")
         buttons.data_button("Close", "botset close", style=ButtonStyle.DANGER)
         msg = (f"<b>[ MONARCH // CLOUD ]</b>\n<b>APPEARANCE</b>\n"
                f"├ <b>Theme</b>  {THEMES[current]}\n"
                "└ Choose a theme. Changes apply without restarting.")
     elif edit_type is not None:
         if edit_type == "botvar":
-            msg = ""
-            buttons.data_button("Back", "botset var")
-            if key not in ["TELEGRAM_HASH", "TELEGRAM_API", "OWNER_ID", "BOT_TOKEN"]:
-                buttons.data_button("Default", f"botset resetvar {key}")
+            buttons.data_button("Back", f"botset botvar {key}")
             buttons.data_button("Close", "botset close", style=ButtonStyle.DANGER)
-            if key in [
-                "CMD_SUFFIX",
-                "OWNER_ID",
-                "USER_SESSION_STRING",
-                "TELEGRAM_HASH",
-                "TELEGRAM_API",
-                "BOT_TOKEN",
-                "TG_PROXY",
-            ]:
-                msg += "Restart required for this edit to take effect! You will not see the changes in bot vars, the edit will be in database only!\n\n"
+            msg = f"Send a valid value for <code>{escape(key)}</code>.\n"
             if key == "WZ_ADMIN_PASSWORD":
-                msg += ("Send a unique password with at least 16 characters. "
-                        "Current value is hidden. Use Default to disable the admin interface. "
-                        "Only the web service reloads. Timeout: 60 sec")
+                msg += "Use at least 16 characters. Reset to Default disables admin access. Only the web service reloads.\n"
+            elif not sensitive(key):
+                msg += f"Current: <code>{display_value(key, Config.get(key))}</code>\n"
             else:
-                msg += f"Send a valid value for {key}. Current value is '{escape(str(Config.get(key)))}'. Timeout: 60 sec"
+                msg += "Current value is hidden.\n"
+            if key in RESTART_KEYS:
+                msg += "May require a restart to take effect.\n"
+            msg += "<i>Timeout: 60 seconds.</i>"
         elif edit_type == "ariavar":
             buttons.data_button("Back", "botset aria")
             if key != "newkey":
@@ -139,46 +206,45 @@ async def get_buttons(key=None, edit_type=None, edit_mode=False):
             msg = (
                 "Send a key with value. Example: https-proxy-user:value. Timeout: 60 sec"
                 if key == "newkey"
-                else f"Send a valid value for {key}. Current value is '{aria2_options[key]}'. Timeout: 60 sec"
+                else f"Send a valid value for {key}. Current value is '{display_value(key, aria2_options[key])}'. Timeout: 60 sec"
             )
         elif edit_type == "qbitvar":
             buttons.data_button("Back", "botset qbit")
             buttons.data_button("Empty String", f"botset emptyqbit {key}")
             buttons.data_button("Close", "botset close", style=ButtonStyle.DANGER)
-            msg = f"Send a valid value for {key}. Current value is '{qbit_options[key]}'. Timeout: 60 sec"
+            msg = f"Send a valid value for {key}. Current value is '{display_value(key, qbit_options[key])}'. Timeout: 60 sec"
         elif edit_type == "nzbvar":
             buttons.data_button("Back", "botset nzb")
             buttons.data_button("Default", f"botset resetnzb {key}")
             buttons.data_button("Empty String", f"botset emptynzb {key}")
             buttons.data_button("Close", "botset close", style=ButtonStyle.DANGER)
-            msg = f"Send a valid value for {key}. Current value is '{nzb_options[key]}'.\nIf the value is list then seperate them by space or ,\nExample: .exe,info or .exe .info\nTimeout: 60 sec"
+            msg = f"Send a valid value for {key}. Current value is '{display_value(key, nzb_options[key])}'.\nIf the value is list then seperate them by space or ,\nExample: .exe,info or .exe .info\nTimeout: 60 sec"
         elif edit_type.startswith("nzbsevar"):
             index = 0 if key == "newser" else int(edit_type.replace("nzbsevar", ""))
-            buttons.data_button("Back", f"botset nzbser{index}")
+            buttons.data_button("Back", "botset nzbserver" if key == "newser" else f"botset nzbser{index}")
             if key != "newser":
                 buttons.data_button("Empty", f"botset emptyserkey {index} {key}")
             buttons.data_button("Close", "botset close", style=ButtonStyle.DANGER)
             if key == "newser":
                 msg = "Send one server as dictionary {}, like in config.py without []. Timeout: 60 sec"
             else:
-                msg = f"Send a valid value for {key} in server {Config.USENET_SERVERS[index]['name']}. Current value is {Config.USENET_SERVERS[index][key]}. Timeout: 60 sec"
+                msg = f"Send a valid value for {key} in server {escape(str(Config.USENET_SERVERS[index]['name']))}. Current value is {display_value(key, Config.USENET_SERVERS[index][key])}. Timeout: 60 sec"
     elif key == "var":
-        conf_dict = sorted(Config.get_all().keys())
-        for k in conf_dict[start : 10 + start]:
-            if k == "DATABASE_URL" and state != "view":
-                continue
+        conf_dict = matching_keys(Config.get_all(), session.category, session.query)
+        session.start, page, pages = page_info(len(conf_dict), session.start)
+        for k in conf_dict[session.start:session.start + 10]:
             buttons.data_button(k, f"botset botvar {k}")
-        if state == "view":
-            buttons.data_button("Edit", "botset edit var", style=ButtonStyle.PRIMARY)
-        else:
-            buttons.data_button("View", "botset view var", style=ButtonStyle.PRIMARY)
-        buttons.data_button("Back", "botset back")
-        buttons.data_button("Close", "botset close", style=ButtonStyle.DANGER)
-        for x in range(0, len(conf_dict), 10):
-            buttons.data_button(
-                f"{int(x / 10)}", f"botset start var {x}", position="footer"
-            )
-        msg = f"<b>[ MONARCH // CLOUD ]</b>\n<b>CONFIG VARIABLES</b>\n├ <b>Page</b>  {int(start / 10)}\n└ <b>State</b>  {state}"
+        buttons.data_button("Search Settings", "botset search", "l_body")
+        buttons.data_button("Back", "botset back", "l_body")
+        buttons.data_button("Close", "botset close", "l_body", style=ButtonStyle.DANGER)
+        page_buttons(buttons, "var", session.start, len(conf_dict))
+        title = CATEGORIES.get(session.category, "All Variables").upper()
+        msg = (f"<b>[ MONARCH // CLOUD ]</b>\n<b>{escape(title)}</b>\n"
+               f"<code>{len(conf_dict)} settings · Page {page}/{pages}</code>")
+        if session.category == "search":
+            msg += f"\nSearch: <code>{escape(session.query)}</code>"
+        if not conf_dict:
+            msg += "\n\nNo matching settings. Try another keyword."
     elif key == "private":
         if edit_mode:
             buttons.data_button("Stop Invoke File", "botset private stop", "header")
@@ -213,6 +279,8 @@ async def get_buttons(key=None, edit_type=None, edit_mode=False):
         if edit_mode:
             msg += "\n\n<i>Send the file name to delete the file, file to save the file & for new file create, follow below format.</i> \n\n<b>Format:</b> \nfile_name\n\ncontents of file</i>\n\n<b>Time Left :</b> <code>60 sec</code>"
     elif key == "aria":
+        session.engine_start, page, pages = page_info(len(aria2_options), start)
+        start = session.engine_start
         for k in list(aria2_options.keys())[start : 10 + start]:
             if k not in ["checksum", "index-out", "out", "pause", "select-file"]:
                 buttons.data_button(k, f"botset ariavar {k}")
@@ -221,14 +289,13 @@ async def get_buttons(key=None, edit_type=None, edit_mode=False):
         else:
             buttons.data_button("View", "botset view aria")
         buttons.data_button("Add new key", "botset ariavar newkey")
-        buttons.data_button("Back", "botset back")
+        buttons.data_button("Back", "botset engines")
         buttons.data_button("Close", "botset close", style=ButtonStyle.DANGER)
-        for x in range(0, len(aria2_options), 10):
-            buttons.data_button(
-                f"{int(x / 10)}", f"botset start aria {x}", position="footer"
-            )
-        msg = f"<b>[ MONARCH // CLOUD ]</b>\n<b>ARIA2C OPTIONS</b>\n├ <b>Page</b>  {int(start / 10)}\n└ <b>State</b>  {state}"
+        page_buttons(buttons, "aria", start, len(aria2_options))
+        msg = f"<b>[ MONARCH // CLOUD ]</b>\n<b>ARIA2C OPTIONS</b>\n├ <b>Page</b>  {page}/{pages}\n└ <b>State</b>  {state}"
     elif key == "qbit":
+        session.engine_start, page, pages = page_info(len(qbit_options), start)
+        start = session.engine_start
         for k in list(qbit_options.keys())[start : 10 + start]:
             buttons.data_button(k, f"botset qbitvar {k}")
         if state == "view":
@@ -236,14 +303,13 @@ async def get_buttons(key=None, edit_type=None, edit_mode=False):
         else:
             buttons.data_button("View", "botset view qbit")
         buttons.data_button("Sync Qbittorrent", "botset syncqbit")
-        buttons.data_button("Back", "botset back")
+        buttons.data_button("Back", "botset engines")
         buttons.data_button("Close", "botset close", style=ButtonStyle.DANGER)
-        for x in range(0, len(qbit_options), 10):
-            buttons.data_button(
-                f"{int(x / 10)}", f"botset start qbit {x}", position="footer"
-            )
-        msg = f"<b>[ MONARCH // CLOUD ]</b>\n<b>QBITTORRENT OPTIONS</b>\n├ <b>Page</b>  {int(start / 10)}\n└ <b>State</b>  {state}"
+        page_buttons(buttons, "qbit", start, len(qbit_options))
+        msg = f"<b>[ MONARCH // CLOUD ]</b>\n<b>QBITTORRENT OPTIONS</b>\n├ <b>Page</b>  {page}/{pages}\n└ <b>State</b>  {state}"
     elif key == "nzb":
+        session.engine_start, page, pages = page_info(len(nzb_options), start)
+        start = session.engine_start
         for k in list(nzb_options.keys())[start : 10 + start]:
             buttons.data_button(k, f"botset nzbvar {k}")
         if state == "view":
@@ -252,31 +318,28 @@ async def get_buttons(key=None, edit_type=None, edit_mode=False):
             buttons.data_button("View", "botset view nzb")
         buttons.data_button("Servers", "botset nzbserver")
         buttons.data_button("Sync Sabnzbd", "botset syncnzb")
-        buttons.data_button("Back", "botset back")
+        buttons.data_button("Back", "botset engines")
         buttons.data_button("Close", "botset close", style=ButtonStyle.DANGER)
-        for x in range(0, len(nzb_options), 10):
-            buttons.data_button(
-                f"{int(x / 10)}", f"botset start nzb {x}", position="footer"
-            )
-        msg = f"<b>[ MONARCH // CLOUD ]</b>\n<b>SABNZBD OPTIONS</b>\n├ <b>Page</b>  {int(start / 10)}\n└ <b>State</b>  {state}"
+        page_buttons(buttons, "nzb", start, len(nzb_options))
+        msg = f"<b>[ MONARCH // CLOUD ]</b>\n<b>SABNZBD OPTIONS</b>\n├ <b>Page</b>  {page}/{pages}\n└ <b>State</b>  {state}"
     elif key == "nzbserver":
+        session.engine_start, page, pages = page_info(len(Config.USENET_SERVERS), start)
+        start = session.engine_start
         if len(Config.USENET_SERVERS) > 0:
-            for index, k in enumerate(Config.USENET_SERVERS[start : 10 + start]):
-                buttons.data_button(k["name"], f"botset nzbser{index}")
+            for index, k in enumerate(Config.USENET_SERVERS[start : 10 + start], start):
+                buttons.data_button(str(k.get("name", f"Server {index + 1}")), f"botset nzbser{index}")
         buttons.data_button("Add New", "botset nzbsevar newser")
         buttons.data_button("Back", "botset nzb")
         buttons.data_button("Close", "botset close", style=ButtonStyle.DANGER)
-        if len(Config.USENET_SERVERS) > 10:
-            for x in range(0, len(Config.USENET_SERVERS), 10):
-                buttons.data_button(
-                    f"{int(x / 10)}", f"botset start nzbser {x}", position="footer"
-                )
-        msg = f"<b>[ MONARCH // CLOUD ]</b>\n<b>USENET SERVERS</b>\n├ <b>Page</b>  {int(start / 10)}\n└ <b>State</b>  {state}"
-    elif key.startswith("nzbser"):
+        page_buttons(buttons, "nzbserver", start, len(Config.USENET_SERVERS))
+        msg = f"<b>[ MONARCH // CLOUD ]</b>\n<b>USENET SERVERS</b>\n├ <b>Page</b>  {page}/{pages}\n└ <b>State</b>  {state}"
+    elif key.startswith("nzbser") and key.removeprefix("nzbser").isdigit():
         index = int(key.replace("nzbser", ""))
         LOGGER.info(f"Data: {key}, {index}")
-        if index >= len(Config.USENET_SERVERS):
-            return await get_buttons("nzbserver")
+        if index < 0 or index >= len(Config.USENET_SERVERS):
+            return await get_buttons("nzbserver", session=session)
+        session.engine_start, page, pages = page_info(len(Config.USENET_SERVERS[index]), start)
+        start = session.engine_start
         for k in list(Config.USENET_SERVERS[index].keys())[start : 10 + start]:
             buttons.data_button(k, f"botset nzbsevar{index} {k}")
         if state == "view":
@@ -286,20 +349,18 @@ async def get_buttons(key=None, edit_type=None, edit_mode=False):
         buttons.data_button("Remove Server", f"botset remser {index}")
         buttons.data_button("Back", "botset nzbserver")
         buttons.data_button("Close", "botset close", style=ButtonStyle.DANGER)
-        if len(Config.USENET_SERVERS[index].keys()) > 10:
-            for x in range(0, len(Config.USENET_SERVERS[index]), 10):
-                buttons.data_button(
-                    f"{int(x / 10)}", f"botset start {key} {x}", position="footer"
-                )
-        msg = f"<b>[ MONARCH // CLOUD ]</b>\n<b>SERVER KEYS</b>\n├ <b>Page</b>  {int(start / 10)}\n└ <b>State</b>  {state}"
+        page_buttons(buttons, key, start, len(Config.USENET_SERVERS[index]))
+        msg = f"<b>[ MONARCH // CLOUD ]</b>\n<b>SERVER KEYS</b>\n├ <b>Page</b>  {page}/{pages}\n└ <b>State</b>  {state}"
 
-    if edit_type is not None:
+    else:
+        return await get_buttons(session=session)
+    if edit_type is not None and edit_type != "detail":
         msg = "<b>[ MONARCH // CLOUD ]</b>\n<b>EDIT SETTING</b>\n" + msg
-    return msg, buttons.build_menu(1 if key is None else 2)
+    return msg, buttons.build_menu(1 if key == "var" else 2, h_cols=1, lb_cols=2, f_cols=2)
 
 
 async def update_buttons(message, key=None, edit_type=None, edit_mode=False):
-    msg, button = await get_buttons(key, edit_type, edit_mode)
+    msg, button = await get_buttons(key, edit_type, edit_mode, sessions.get(message))
     await edit_message(message, msg, button)
 
 
@@ -337,23 +398,62 @@ async def change_admin_password(value):
 
 @new_task
 async def edit_variable(_, message, pre_message, key):
-    handler_dict[message.chat.id] = False
-    if Config.deployment_locked(key):
+    # Never quote credentials in error notices or leave them visible unnecessarily.
+    if sensitive(key):
+        if not admin_password_owner(message.from_user, message.chat):
+            await delete_message(message)
+            return await update_buttons(pre_message, key, "detail")
+        await delete_message(message)
+    try:
+        await apply_variable(pre_message, key, message.text)
+    except (ValueError, TypeError, SyntaxError, KeyError, OverflowError):
+        await send_message(pre_message, "Invalid value. Check the expected type and try again.")
+        await update_buttons(pre_message, key, "detail")
+    except Exception as exc:
+        LOGGER.warning("Settings edit failed for %s (%s)", key, type(exc).__name__)
+        await send_message(pre_message, "Update could not finish. Check the current setting and logs.")
+        await update_buttons(pre_message, key, "detail")
+    finally:
+        if not sensitive(key):
+            await delete_message(message)
+
+
+async def apply_variable(pre_message, key, value):
+    """One mutation path for typed edits and direct boolean switches."""
+    message = pre_message
+    if key not in CONFIG_DEFAULTS or read_only(key):
         await send_message(message, "This setting is controlled by deployment configuration.")
         return await update_buttons(pre_message, "var")
-    value = message.text
+    if Config.DATABASE_URL and getattr(database, "_return", False):
+        await send_message(pre_message, "Database unavailable. Setting not changed.")
+        return await update_buttons(pre_message, key, "detail")
     if key == "WZ_ADMIN_PASSWORD":
-        if not admin_password_owner(message.from_user, message.chat):
-            return await update_buttons(pre_message, "var")
-        # Never echo the submitted password and remove the input message promptly.
-        await delete_message(message)
         value = value.strip()
         if len(value) < 16:
-            await send_message(pre_message, "Use at least 16 characters, or Default to disable.")
-            return await update_buttons(pre_message, "var")
+            await send_message(pre_message, "Use at least 16 characters, or Reset to Default to disable.")
+            return await update_buttons(pre_message, key, "detail")
         result = await change_admin_password(value)
-        await update_buttons(pre_message, "var")
+        await update_buttons(pre_message, key, "detail")
         return await send_message(pre_message, result)
+    # Validate according to the declared type rather than accepting arbitrary truthy strings.
+    default = CONFIG_DEFAULTS[key]
+    if isinstance(default, bool) and str(value).strip().lower() not in ("true", "false"):
+        raise ValueError("Expected boolean")
+    numeric = isinstance(default, int) and not isinstance(default, bool)
+    fractional = numeric and isinstance(Config.get(key), float)
+    if numeric:
+        value = str(value).strip()
+        number = float(value) if fractional else int(value)
+        if fractional and not 0 <= number < float("inf"):
+            raise ValueError("Expected finite nonnegative value")
+        if number < 0 or (key in ("STATUS_UPDATE_INTERVAL", "RSS_DELAY") and number == 0):
+            raise ValueError("Expected valid nonnegative value")
+    if key in ("LINKS_LOG_ID", "AUTO_CYCLE_DUMP_CHAT"):
+        value = str(value)
+    if isinstance(default, (list, dict)):
+        parsed = literal_eval(value)
+        if not isinstance(parsed, type(default)):
+            raise ValueError("Incorrect collection type")
     if key == "BOT_THEME":
         value = value.strip().lower()
         if value not in THEMES:
@@ -391,9 +491,9 @@ async def edit_variable(_, message, pre_message, key):
         value = (
             f"{chat_id}|{topic_id}" if topic_id is not None else chat_id or ""
         )
-    elif value.lower() == "true":
+    elif isinstance(default, bool) and value.strip().lower() == "true":
         value = True
-    elif value.lower() == "false":
+    elif isinstance(default, bool) and value.strip().lower() == "false":
         value = False
         if (
             key in ["INCOMPLETE_TASK_NOTIFIER", "INCOMPLETE_TASK_RESUME"]
@@ -447,37 +547,35 @@ async def edit_variable(_, message, pre_message, key):
                 return await update_buttons(pre_message, "var")
     elif key == "AUTHORIZED_CHATS":
         aid = value.split()
-        auth_chats.clear()
+        parsed_chats = {}
         for id_ in aid:
             chat_id, *thread_ids = id_.split("|")
             chat_id = int(chat_id.strip())
             if thread_ids:
                 thread_ids = list(map(lambda x: int(x.strip()), thread_ids))
-                auth_chats[chat_id] = thread_ids
+                parsed_chats[chat_id] = thread_ids
             else:
-                auth_chats[chat_id] = []
+                parsed_chats[chat_id] = []
+        auth_chats.clear()
+        auth_chats.update(parsed_chats)
     elif key == "SUDO_USERS":
-        sudo_users.clear()
-        aid = value.split()
-        for id_ in aid:
-            sudo_users.append(int(id_.strip()))
+        parsed_users = [int(id_.strip()) for id_ in value.split()]
+        sudo_users[:] = parsed_users
     elif key == "LOGIN_PASS":
         value = str(value)
     elif key == "DEBRID_LINK_API":
         value = str(value)
-    elif value.isdigit():
-        value = int(value)
-    elif value.startswith("[") and value.endswith("]"):
-        value = eval(value)
-    elif value.startswith("{") and value.endswith("}"):
-        value = eval(value)
+    elif numeric:
+        value = number
+    elif isinstance(default, (list, dict)):
+        value = parsed
+    elif default is None:
+        value = literal_eval(value) if value.strip().startswith(("{", "None")) else value
     Config.set(key, value)
     if key in ("BASE_URL", "BASE_URL_PORT", "KEEPALIVE_ENABLED", "WEB_SINGLE_PROCESS"):
         from ..core.web_service import start_web
         await start_web()
-    await update_buttons(pre_message, "var")
-    await delete_message(message)
-    await database.update_config({key: value})
+    await database.update_config({key: Config.get(key)})
     if key in ["SEARCH_PLUGINS", "SEARCH_API_LINK"]:
         await initiate_search_tools()
     elif key in ["QUEUE_ALL", "QUEUE_DOWNLOAD", "QUEUE_UPLOAD", "QUEUE_FCFS"]:
@@ -496,11 +594,11 @@ async def edit_variable(_, message, pre_message, key):
     elif key == "USENET_SERVERS":
         for s in value:
             await sabnzbd_client.set_special_config("servers", s)
+    await update_buttons(pre_message, key, "detail")
 
 
 @new_task
 async def edit_aria(_, message, pre_message, key):
-    handler_dict[message.chat.id] = False
     value = message.text
     if key == "newkey":
         key, value = [x.strip() for x in value.split(":", 1)]
@@ -516,7 +614,6 @@ async def edit_aria(_, message, pre_message, key):
 
 @new_task
 async def edit_qbit(_, message, pre_message, key):
-    handler_dict[message.chat.id] = False
     value = message.text
     if value.lower() == "true":
         value = True
@@ -535,13 +632,12 @@ async def edit_qbit(_, message, pre_message, key):
 
 @new_task
 async def edit_nzb(_, message, pre_message, key):
-    handler_dict[message.chat.id] = False
     value = message.text
     if value.isdigit():
         value = int(value)
     elif value.startswith("[") and value.endswith("]"):
         try:
-            value = ",".join(eval(value))
+            value = ",".join(literal_eval(value))
         except Exception as e:
             LOGGER.error(e)
             await update_buttons(pre_message, "nzb")
@@ -555,12 +651,11 @@ async def edit_nzb(_, message, pre_message, key):
 
 @new_task
 async def edit_nzb_server(_, message, pre_message, key, index=0):
-    handler_dict[message.chat.id] = False
     value = message.text
     if key == "newser":
         if value.startswith("{") and value.endswith("}"):
             try:
-                value = eval(value)
+                value = literal_eval(value)
             except Exception:
                 await send_message(message, "Invalid dict format!")
                 await update_buttons(pre_message, "nzbserver")
@@ -606,7 +701,6 @@ async def sync_jdownloader():
 
 @new_task
 async def update_private_file(_, message, pre_message, key, new_file=False):
-    handler_dict[message.chat.id] = False
     if Config.USE_MONGODB_CONFIG:
         candidate = (message.text or "").split("\n", 1)[0].strip() if not message.media else getattr(message.document, "file_name", "")
         if candidate and candidate.rsplit("/", 1)[-1] == "config.py":
@@ -705,67 +799,174 @@ async def update_private_file(_, message, pre_message, key, new_file=False):
     await database.update_private_file(file_name)
 
 
+@new_task
+async def search_settings(_, message, pre_message):
+    session = sessions.get(pre_message)
+    session.category = "search"
+    session.query = (message.text or "").strip()[:120]
+    session.start = 0
+    await delete_message(message)
+    await update_buttons(pre_message, "var")
+
+
+def is_bot_command(text):
+    if not text or not text.startswith("/"):
+        return False
+    command = text.split(None, 1)[0][1:].split("@", 1)[0]
+    for name in dir(BotCommands):
+        if not name.endswith("Command"):
+            continue
+        commands = getattr(BotCommands, name)
+        if command in (commands if isinstance(commands, list) else [commands]):
+            return True
+    # Individual task cancel shortcuts are dynamically generated.
+    return command.startswith("c") and "_" in command and command[1:].split("_", 1)[0].isdigit()
+
+
 async def event_handler(client, query, pfunc, rfunc, document=False):
     chat_id = query.message.chat.id
-    handler_dict[chat_id] = True
+    slot = (chat_id, query.from_user.id)
+    token = (panel_key(query.message), object(), rfunc)
+    previous = pending_inputs.get(slot)
+    # Opening another prompt for the same administrator in this chat supersedes
+    # the old one, but cannot consume another administrator's input.
+    pending_inputs[slot] = token
     start_time = update_time = time()
 
     async def event_filter(_, __, event):
         user = event.from_user or event.sender_chat
         return bool(
-            user.id == query.from_user.id
-            and event.chat.id == chat_id
-            and (event.text or event.document and document)
+            pending_inputs.get(slot) == token
+            and user and user.id == slot[1] and event.chat.id == chat_id
+            and (event.text and not is_bot_command(event.text) or event.document and document)
         )
 
-    handler = client.add_handler(
-        MessageHandler(pfunc, filters=create(event_filter)), group=-1
-    )
-    while handler_dict[chat_id]:
-        await sleep(0.5)
+    async def receive(client_, event):
+        if pending_inputs.get(slot) != token:
+            return
+        pending_inputs.pop(slot, None)
+        await pfunc(client_, event)
 
-        if time() - start_time > 60:
-            handler_dict[chat_id] = False
-            await rfunc()
-        elif document:
-            if time() - update_time > 6 and handler_dict[chat_id]:
+    handler = client.add_handler(
+        MessageHandler(receive, filters=create(event_filter)), group=-1
+    )
+    try:
+        if previous and previous[0] != token[0]:
+            await previous[2]()
+        while pending_inputs.get(slot) == token:
+            await sleep(0.5)
+            if pending_inputs.get(slot) != token:
+                break
+            if time() - start_time > 60:
+                pending_inputs.pop(slot, None)
+                await rfunc()
+            elif document and time() - update_time > 6:
                 update_time = time()
                 msg = await client.get_messages(chat_id, query.message.id)
+                if pending_inputs.get(slot) != token:
+                    break
                 text = getattr(msg.text, "html", msg.text).split("\n")
                 text[-1] = (
                     f"<b>Time Left :</b> <code>{round(60 - (time() - start_time), 2)} sec</code>"
                 )
                 await edit_message(msg, "\n".join(text), msg.reply_markup)
-    client.remove_handler(*handler)
+    finally:
+        if pending_inputs.get(slot) == token:
+            pending_inputs.pop(slot, None)
+        client.remove_handler(*handler)
 
 
 @new_task
 async def edit_bot_settings(client, query):
     data = query.data.split()
     message = query.message
-    handler_dict[message.chat.id] = False
-    if (len(data) >= 3 and data[1] in ("botvar", "resetvar")
-            and data[2] == "WZ_ADMIN_PASSWORD"):
-        if not admin_password_owner(query.from_user, message.chat):
-            return await query.answer("Change this setting in the bot owner's private chat.", show_alert=True)
-        if Config.deployment_locked("WZ_ADMIN_PASSWORD"):
-            return await query.answer("Change this setting through configuration.", show_alert=True)
-        if data[1] == "resetvar":
+    if len(data) < 2:
+        return await query.answer()
+    session = sessions.get(message, query.from_user.id)
+    if session.owner is not None and session.owner != query.from_user.id:
+        return await query.answer("Open your own /bsetting panel.", show_alert=True)
+    cancel_input(message)
+    state = session.mode
+    action = data[1]
+    if action.startswith("nzbsevar") and len(data) >= 3 and data[2] != "newser":
+        index = action.removeprefix("nzbsevar")
+        if not index.isdigit() or int(index) >= len(Config.USENET_SERVERS) or data[2] not in Config.USENET_SERVERS[int(index)]:
+            return await query.answer("Server changed. Open the server list again.", show_alert=True)
+    if action in ("ariavar", "qbitvar", "nzbvar", "emptyaria", "emptyqbit", "emptynzb", "resetnzb", "emptyserkey") or action.startswith("nzbsevar"):
+        option = data[-1]
+        if (sensitive(option) or option in ("newser", "newkey")) and (
+            state == "edit" or action.startswith("empty") or action == "resetnzb"
+            or option in ("newser", "newkey")
+        ) and not admin_password_owner(query.from_user, message.chat):
+            return await query.answer("Edit credentials in the bot owner's private chat.", show_alert=True)
+    if action in ("botvar", "change", "toggle", "resetvar", "full"):
+        if len(data) != 3 or data[2] not in Config.get_all():
+            return await query.answer("Unknown setting.", show_alert=True)
+        key = data[2]
+        if action in ("change", "toggle", "resetvar"):
+            if read_only(key):
+                return await query.answer("Change this setting through deployment configuration.", show_alert=True)
+            if sensitive(key) and not admin_password_owner(query.from_user, message.chat):
+                return await query.answer("Change credentials in the bot owner's private chat.", show_alert=True)
+        if action == "resetvar" and Config.DATABASE_URL and getattr(database, "_return", False):
+            return await query.answer("Database unavailable. Setting not changed.", show_alert=True)
+        if action == "resetvar" and key in REQUIRED:
+            return await query.answer("This required setting cannot be reset.", show_alert=True)
+        if action == "resetvar" and key == "WZ_ADMIN_PASSWORD":
             await query.answer()
             result = await change_admin_password("")
-            await update_buttons(message, "var")
+            await update_buttons(message, key, "detail")
             return await send_message(message, result)
-        if state == "view":
-            configured = bool(Config.WZ_ADMIN_PASSWORD)
-            return await query.answer("Configured (hidden)" if configured else "Disabled", show_alert=True)
+        if action == "botvar":
+            await query.answer()
+            return await update_buttons(message, key, "detail")
+        if action == "full":
+            if sensitive(key):
+                return await query.answer("Credential hidden.", show_alert=True)
+            await query.answer()
+            with BytesIO(str(Config.get(key)).encode()) as out_file:
+                out_file.name = f"{key}.txt"
+                return await send_file(message, out_file)
+        if action == "change":
+            await query.answer()
+            await update_buttons(message, key, "botvar")
+            await event_handler(client, query, partial(edit_variable, pre_message=message, key=key),
+                                partial(update_buttons, message, key, "detail"))
+            return
+        if action == "toggle":
+            if not isinstance(CONFIG_DEFAULTS.get(key), bool):
+                return await query.answer("Not a boolean setting.", show_alert=True)
+            await query.answer()
+            try:
+                return await apply_variable(message, key, "false" if Config.get(key) else "true")
+            except Exception as exc:
+                LOGGER.warning("Settings toggle failed for %s (%s)", key, type(exc).__name__)
+                await send_message(message, "Update could not finish. Check the current setting and logs.")
+                return await update_buttons(message, key, "detail")
+    if action == "cat":
+        if len(data) != 3 or data[2] not in CATEGORIES or data[2] == "search":
+            return await query.answer("Unknown category.", show_alert=True)
+        session.category, session.start = data[2], 0
+        await query.answer()
+        return await update_buttons(message, "var")
+    if action == "search":
+        await query.answer()
+        await update_buttons(message, "search")
+        return await event_handler(client, query, partial(search_settings, pre_message=message),
+                                   partial(update_buttons, message, "var"))
     if data[1] == "close":
         await query.answer()
+        sessions.discard(message)
         await delete_message(message.reply_to_message)
         await delete_message(message)
     elif data[1] == "back":
         await query.answer()
-        globals()["start"] = 0
+        session.start = session.engine_start = 0
+        session.mode, session.engine = "view", ""
         await update_buttons(message, None)
+    elif data[1] == "engines":
+        await query.answer()
+        await update_buttons(message, "engines")
     elif data[1] == "appearance":
         await query.answer()
         await update_buttons(message, "appearance")
@@ -801,17 +1002,17 @@ async def edit_bot_settings(client, query):
     elif data[1] in ["var", "aria", "qbit", "nzb", "nzbserver"] or data[1].startswith(
         "nzbser"
     ):
-        if data[1] == "nzbserver":
-            globals()["start"] = 0
+        if data[1] != "var" and session.engine != data[1]:
+            session.engine, session.engine_start = data[1], 0
+            session.mode = "view"
         await query.answer()
         await update_buttons(message, data[1])
     elif data[1] == "resetvar":
         if Config.deployment_locked(data[2]):
             return await query.answer("Change this setting in the deployment configuration.", show_alert=True)
         await query.answer()
-        value = ""
+        value = default_value(data[2])
         if data[2] in DEFAULT_VALUES:
-            value = DEFAULT_VALUES[data[2]]
             if (
                 data[2] == "STATUS_UPDATE_INTERVAL"
                 and len(task_dict) != 0
@@ -863,18 +1064,18 @@ async def edit_bot_settings(client, query):
         elif data[2] == "EXCLUDED_EXTENSIONS":
             from ..helper.ext_utils.file_filters import extensions
             excluded_extensions[:] = extensions(["aria2", "!qB"] + extensions(value))
-        Config.set(data[2], value)
+        Config.reset_value(data[2], value)
         if data[2] in ("BASE_URL", "BASE_URL_PORT", "KEEPALIVE_ENABLED", "WEB_SINGLE_PROCESS"):
             from ..core.web_service import start_web
             await start_web()
-        await update_buttons(message, "var")
-        if data[2] == "DATABASE_URL":
-            await database.disconnect()
         await database.update_config({data[2]: value})
+        await update_buttons(message, data[2], "detail")
         if data[2] in ["SEARCH_PLUGINS", "SEARCH_API_LINK"]:
             await initiate_search_tools()
         elif data[2] in ["QUEUE_ALL", "QUEUE_DOWNLOAD", "QUEUE_UPLOAD", "QUEUE_FCFS"]:
             await start_from_queued()
+        elif data[2] == "RSS_DELAY":
+            add_job()
         elif data[2] in [
             "RCLONE_SERVE_URL",
             "RCLONE_SERVE_PORT",
@@ -914,7 +1115,7 @@ async def edit_bot_settings(client, query):
         await database.update_aria2(data[2], "")
     elif data[1] == "emptyqbit":
         await query.answer()
-        await TorrentManager.qbittorrent.app.set_preferences({data[2]: value})
+        await TorrentManager.qbittorrent.app.set_preferences({data[2]: ""})
         qbit_options[data[2]] = ""
         await update_buttons(message, "qbit")
         await database.update_qbittorrent(data[2], "")
@@ -946,25 +1147,6 @@ async def edit_bot_settings(client, query):
             )
             rfunc = partial(update_buttons, message, data[1])
             await event_handler(client, query, pfunc, rfunc, True)
-    elif data[1] == "botvar" and state == "edit":
-        if Config.deployment_locked(data[2]):
-            return await query.answer("Change this setting in the deployment configuration.", show_alert=True)
-        await query.answer()
-        await update_buttons(message, data[2], data[1])
-        pfunc = partial(edit_variable, pre_message=message, key=data[2])
-        rfunc = partial(update_buttons, message, "var")
-        await event_handler(client, query, pfunc, rfunc)
-    elif data[1] == "botvar" and state == "view":
-        value = f"{Config.get(data[2])}"
-        if len(value) > 200:
-            await query.answer()
-            with BytesIO(str.encode(value)) as out_file:
-                out_file.name = f"{data[2]}.txt"
-                await send_file(message, out_file)
-            return
-        elif value == "":
-            value = None
-        await query.answer(f"{value}", show_alert=True)
     elif data[1] == "ariavar" and (state == "edit" or data[2] == "newkey"):
         await query.answer()
         await update_buttons(message, data[2], data[1])
@@ -972,6 +1154,8 @@ async def edit_bot_settings(client, query):
         rfunc = partial(update_buttons, message, "aria")
         await event_handler(client, query, pfunc, rfunc)
     elif data[1] == "ariavar" and state == "view":
+        if sensitive(data[2]):
+            return await query.answer("Credential hidden.", show_alert=True)
         value = f"{aria2_options[data[2]]}"
         if len(value) > 200:
             await query.answer()
@@ -989,6 +1173,8 @@ async def edit_bot_settings(client, query):
         rfunc = partial(update_buttons, message, "qbit")
         await event_handler(client, query, pfunc, rfunc)
     elif data[1] == "qbitvar" and state == "view":
+        if sensitive(data[2]):
+            return await query.answer("Credential hidden.", show_alert=True)
         value = f"{qbit_options[data[2]]}"
         if len(value) > 200:
             await query.answer()
@@ -1006,6 +1192,8 @@ async def edit_bot_settings(client, query):
         rfunc = partial(update_buttons, message, "nzb")
         await event_handler(client, query, pfunc, rfunc)
     elif data[1] == "nzbvar" and state == "view":
+        if sensitive(data[2]):
+            return await query.answer("Credential hidden.", show_alert=True)
         value = f"{nzb_options[data[2]]}"
         if len(value) > 200:
             await query.answer()
@@ -1031,10 +1219,12 @@ async def edit_bot_settings(client, query):
         await update_buttons(message, data[2], data[1])
         pfunc = partial(edit_nzb_server, pre_message=message, key=data[2], index=index)
         LOGGER.info(f"Query Data: {data[1]}")
-        rfunc = partial(update_buttons, message, data[1])
+        rfunc = partial(update_buttons, message, "nzbserver" if data[2] == "newser" else f"nzbser{index}")
         await event_handler(client, query, pfunc, rfunc)
     elif data[1].startswith("nzbsevar") and state == "view":
         index = int(data[1].replace("nzbsevar", ""))
+        if sensitive(data[2]):
+            return await query.answer("Credential hidden.", show_alert=True)
         value = f"{Config.USENET_SERVERS[index][data[2]]}"
         if len(value) > 200:
             await query.answer()
@@ -1047,17 +1237,25 @@ async def edit_bot_settings(client, query):
         await query.answer(f"{value}", show_alert=True)
     elif data[1] == "edit":
         await query.answer()
-        globals()["state"] = "edit"
+        if data[2] != "var":
+            session.mode = "edit"
         await update_buttons(message, data[2])
     elif data[1] == "view":
         await query.answer()
-        globals()["state"] = "view"
+        if data[2] != "var":
+            session.mode = "view"
         await update_buttons(message, data[2])
     elif data[1] == "start":
         await query.answer()
-        if start != int(data[3]):
-            globals()["start"] = int(data[3])
-            await update_buttons(message, data[2])
+        if len(data) != 4 or not data[3].isdigit():
+            return
+        section, offset = data[2], int(data[3])
+        if section == "var":
+            session.start = offset
+        else:
+            session.engine_start = offset
+            session.engine = section
+        await update_buttons(message, section)
     elif data[1] == "push":
         await query.answer()
         filename = data[2].rsplit(".zip", 1)[0]
@@ -1083,10 +1281,14 @@ async def edit_bot_settings(client, query):
 
 @new_task
 async def send_bot_settings(_, message):
-    handler_dict[message.chat.id] = False
+    owner = (message.from_user or message.sender_chat).id
+    previous = pending_inputs.pop((message.chat.id, owner), None)
+    if previous:
+        await previous[2]()
     msg, button = await get_buttons()
-    globals()["start"] = 0
-    await send_message(message, msg, button)
+    panel = await send_message(message, msg, button)
+    if getattr(panel, "id", None) is not None:
+        sessions.get(panel, owner)
 
 
 async def load_config():

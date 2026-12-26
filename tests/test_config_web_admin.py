@@ -2,6 +2,7 @@
 import ast
 import asyncio
 import logging
+import runpy
 import os
 import sys
 import tempfile
@@ -13,6 +14,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 PASSWORD = "test-only-password-2026"
+MENU = runpy.run_path(str(ROOT / "bot/helper/telegram_helper/settings_menu.py"))
 
 
 def load(path, names, **env):
@@ -30,11 +32,14 @@ class AdminConfig(unittest.IsolatedAsyncioTestCase):
         cfg = NS(WZ_ADMIN_PASSWORD="", OWNER_ID=123, DATABASE_URL="mock" if configured else "",
                  deployment_locked=lambda key:False)
         cfg.set = lambda k,v:setattr(cfg,k,v)
+        cfg.get_all = lambda: {"WZ_ADMIN_PASSWORD": cfg.WZ_ADMIN_PASSWORD}
         db = NS(update_config=AsyncMock(side_effect=db_error), _return=not connected)
         env = load("bot/modules/bot_settings.py",
                    {"change_admin_password", "admin_password_owner", "edit_bot_settings"},
                    __package__="bot.modules", Config=cfg, database=db, LOGGER=Mock(),
-                   _admin_password_lock=asyncio.Lock(), handler_dict={}, state="view",
+                   _admin_password_lock=asyncio.Lock(), sessions=MENU["MenuSessions"](),
+                   cancel_input=Mock(), sensitive=MENU["sensitive"], REQUIRED=MENU["REQUIRED"],
+                   read_only=lambda key: False,
                    update_buttons=AsyncMock(), send_message=AsyncMock())
         return cfg, db, env
 
@@ -69,7 +74,7 @@ class AdminConfig(unittest.IsolatedAsyncioTestCase):
         cfg,db,env=self.settings()
         for user,chat in ((123,-100987),(999,999),(999,123)):
             q=NS(data="botset resetvar WZ_ADMIN_PASSWORD",from_user=NS(id=user),
-                 message=NS(chat=NS(id=chat)),answer=AsyncMock())
+                 message=NS(id=1,chat=NS(id=chat)),answer=AsyncMock())
             await env["edit_bot_settings"](None,q)
             self.assertTrue(q.answer.await_args.kwargs["show_alert"])
         db.update_config.assert_not_awaited()
@@ -78,9 +83,9 @@ class AdminConfig(unittest.IsolatedAsyncioTestCase):
         cfg,db,env=self.settings()
         cfg.WZ_ADMIN_PASSWORD=PASSWORD
         q=NS(data="botset botvar WZ_ADMIN_PASSWORD",from_user=NS(id=123),
-             message=NS(chat=NS(id=123)),answer=AsyncMock())
+             message=NS(id=1,chat=NS(id=123)),answer=AsyncMock())
         await env["edit_bot_settings"](None,q)
-        self.assertEqual(q.answer.await_args.args[0],"Configured (hidden)")
+        env["update_buttons"].assert_awaited_once_with(q.message,"WZ_ADMIN_PASSWORD","detail")
         self.assertNotIn(PASSWORD,str(q.answer.await_args))
 
     async def test_child_secret_comes_from_config_not_inherited_environment(self):

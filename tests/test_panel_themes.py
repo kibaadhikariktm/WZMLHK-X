@@ -9,6 +9,7 @@ from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, Mock
 
 ROOT = Path(__file__).resolve().parents[1]
+MENU = runpy.run_path(str(ROOT / "bot/helper/telegram_helper/settings_menu.py"))
 THEME = runpy.run_path(str(ROOT / "bot/helper/telegram_helper/panel_theme.py"))
 render = THEME["render_panel"]
 prefix = THEME["PANEL_PREFIX"]
@@ -121,9 +122,9 @@ class SettingsFlow(unittest.IsolatedAsyncioTestCase):
         cfg.set=lambda k,v:setattr(cfg,k,v)
         db=NS(update_config=AsyncMock(side_effect=RuntimeError("db down") if fail else None),
               _return=not database_available)
-        query=NS(data="botset theme black_ops", message=NS(chat=NS(id=1)),
+        query=NS(data="botset theme black_ops", message=NS(id=1,chat=NS(id=1)), from_user=NS(id=1),
                  answer=AsyncMock())
-        env=dict(Config=cfg, database=db, THEMES=THEME["THEMES"], handler_dict={},
+        env=dict(Config=cfg, database=db, THEMES=THEME["THEMES"], sessions=MENU["MenuSessions"](), cancel_input=Mock(),
                  LOGGER=Mock(), update_buttons=AsyncMock())
         edit=load("bot/modules/bot_settings.py","edit_bot_settings",env)
         return cfg,db,query,env,edit

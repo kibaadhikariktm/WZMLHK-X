@@ -57,11 +57,11 @@ class ThemeRendering(unittest.TestCase):
             self.assertNotIn("<b>[ MONARCH",data)
 
     def test_completion_never_has_brand(self):
-        msg=prefix+"<b>TRANSFER COMPLETE</b>\n<b>EXAMPLE.mkv</b>\n├ <b>SIZE</b>  134.38GB\n└ <b>RUN</b>  3h31m"
+        msg=prefix+"EXAMPLE.mkv\n├ <b>SIZE</b>  134.38GB\n└ <b>RUN</b>  3h31m"
         for name in THEME["THEMES"]:
             result=render(msg,name)
             self.assertNotIn("MONARCH",result)
-            self.assertIn("EXAMPLE.mkv",result)
+            self.assertEqual(result.splitlines()[0],"EXAMPLE.mkv")
             self.assertIn("<code>134.38GB</code>",result)
             self.assertIn("<code>3h31m</code>",result)
 
@@ -78,6 +78,40 @@ class ThemeRendering(unittest.TestCase):
         self.assertEqual(THEME["normalize_theme"]("bad"),"ghost")
         self.assertEqual(THEME["normalize_theme"](None),"ghost")
         self.assertEqual(THEME["normalize_theme"](" BLACK_OPS "),"black_ops")
+
+
+class CompletionPages(unittest.IsolatedAsyncioTestCase):
+    async def test_autocycle_title_and_links_on_all_pages(self):
+        path=ROOT/"bot/helper/auto_cycle/completion.py"
+        nodes=[n for n in ast.parse(path.read_text()).body
+               if isinstance(n,(ast.FunctionDef,ast.AsyncFunctionDef))]
+        env=dict(escape=html.escape,time=lambda:123,get_readable_file_size=str,
+                 get_readable_time=lambda seconds:f"{seconds}s")
+        exec(compile(ast.Module(nodes,[]),str(path),"exec"),env)
+        job={"_id":"job","kind":"telegram","name":"MEGAPACK & <VIDEO>",
+             "user_id":123,"username":"test","completed_bytes":12345,
+             "created":3,"done":list(range(80)),"total_files":80,
+             "destinations":[{"chat":-1001234567890,"topic":42}]}
+        class Rows:
+            def find(self,query): return self
+            def sort(self,order): return self
+            def batch_size(self,count): return self
+            async def __aiter__(self):
+                for i in range(80):
+                    yield {"_id":f"job:tg:{i}:0:0","name":f"file & <{i}>.mkv",
+                           "chat":-1001234567890,"message_id":i+1}
+        pages=[page async for page in env["completion_pages"](job,Rows())]
+        self.assertGreater(len(pages),1)
+        for theme in THEME["THEMES"]:
+            rendered=[render(page,theme) for page in pages]
+            for page in rendered:
+                self.assertEqual(page.splitlines()[0],"MEGAPACK &amp; &lt;VIDEO&gt;")
+                self.assertNotIn("MONARCH",page)
+                self.assertNotIn("AUTO CYCLE COMPLETE",page)
+                self.assertNotIn("FILES LIST · CONTINUED",page)
+            self.assertEqual(sum(page.count("<a href=") for page in rendered),80)
+            self.assertIn("80/80",rendered[0])
+            self.assertIn('https://t.me/c/1234567890/42/80',"".join(rendered))
 
 
 class SettingsFlow(unittest.IsolatedAsyncioTestCase):

@@ -364,7 +364,7 @@ class CleanupTests(unittest.IsolatedAsyncioTestCase):
             task_dict_lock=asyncio.Lock(),non_queued_up=set(),task_dict={},start_from_queued=AsyncMock()))
         def listener(**kw):
             values=dict(is_super_chat=False,is_leech=True,is_yt=False,private_output=False,
-                        bot_pm=False, name="test",size=100,message=NS(date=datetime.now(timezone.utc),chat=NS(id=1)),
+                        bot_pm=False, name="EXAMPLE & <MEDIA>",size=100,message=NS(date=datetime.now(timezone.utc),chat=NS(id=1)),
                         tag="@example",mode=("#qBit","#Leech"),is_cancelled=False,
                         seed=False,up_dir="",dir="",mid=1,pm_msg=None,clean=AsyncMock())
             values.update(kw)
@@ -374,8 +374,18 @@ class CleanupTests(unittest.IsolatedAsyncioTestCase):
              (listener(batch=NS()),0,False),(listener(batch=NS()),1,False),
              (listener(seed=True),0,True)]:
             delete.reset_mock()
+            env["send_message"].reset_mock()
             await env["on_upload_complete"](item,None,{},1,failed)
             self.assertEqual(delete.await_count, int(expected))
+            raw=env["send_message"].await_args.args[1]
+            formatter=runpy.run_path(str(ROOT/"bot/helper/telegram_helper/panel_theme.py"))
+            for theme in ("ghost","black_ops"):
+                rendered=formatter["render_panel"](raw,theme)
+                self.assertEqual(rendered.splitlines()[0],"EXAMPLE &amp; &lt;MEDIA&gt;")
+                self.assertNotIn("TRANSFER COMPLETE",rendered)
+                self.assertNotIn("TRANSFER FINISHED",rendered)
+                self.assertEqual("Incomplete delivery" in rendered, bool(
+                    failed or item.is_cancelled or getattr(item,"pm_copy_failures",0)))
             if hasattr(item,"batch"):
                 self.assertEqual(item.batch_keep_sources,bool(failed))
 

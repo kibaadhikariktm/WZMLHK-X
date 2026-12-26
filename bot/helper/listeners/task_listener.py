@@ -653,11 +653,15 @@ class TaskListener(TaskConfig):
                 except Exception as exc:
                     LOGGER.warning("Task record cleanup failed (%s)", type(exc).__name__)
         msg = (
-            f"<b>[ MONARCH // CLOUD ]</b>\n<b>{'TRANSFER COMPLETE' if fully_uploaded else 'TRANSFER FINISHED'}</b>\n<b>{escape(self.name)}</b>"
+            f"<b>[ MONARCH // CLOUD ]</b>\n{escape(self.name)}"
             f"\n├ <b>SIZE</b>  {get_readable_file_size(self.size)}"
             f"\n├ <b>RUN</b>  {get_readable_time(time() - self.message.date.timestamp())}"
             f"\n├ <b>MODE</b>  {self.mode[0]} → {self.mode[1]}"
         )
+
+        # No success heading. Retain an explicit warning for partial delivery.
+        if not fully_uploaded:
+            msg += "\n├ <b>STATUS</b>  Incomplete delivery"
 
         LOGGER.info(f"Task Done: {self.name}")
         if self.is_yt:

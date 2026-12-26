@@ -9,7 +9,7 @@ def summary(job):
     user = "@" + job["username"] if job.get("username") else str(job["user_id"])
     mode = {"telegram": "Leech", "rclone": "RClone", "gdrive": "GDrive"}[job["kind"]]
     return (
-        f"<b>[ MONARCH // CLOUD ]</b>\n<b>AUTO CYCLE COMPLETE</b>\n<b>{escape(job['name'][:200])}</b>"
+        f"<b>[ MONARCH // CLOUD ]</b>\n{escape(job['name'][:200])}"
         f"\n├ <b>SIZE</b>  {get_readable_file_size(job['completed_bytes'])}"
         f"\n├ <b>RUN</b>  {get_readable_time(job.get('finished_at', time()) - job['created'])}"
         f"\n├ <b>MODE</b>  #qBit → #{mode} · #AutoCycle"
@@ -51,7 +51,7 @@ async def completion_pages(job, receipts):
         if len((page + line).encode()) > 3900 or page_count >= 40:
             yield page
             page_count = 0
-            page = "<b>[ MONARCH // CLOUD ]</b>\n<b>FILES LIST · CONTINUED</b>"
+            page = f"<b>[ MONARCH // CLOUD ]</b>\n{escape(job['name'][:200])}"
         page += line
         count += 1
         page_count += 1

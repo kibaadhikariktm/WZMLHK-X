@@ -101,6 +101,7 @@ class Config:
     LOG_ARCHIVE_RETENTION_HOURS = 72
     KEEPALIVE_ENABLED = True
     WEB_SINGLE_PROCESS = True
+    WZ_ADMIN_PASSWORD = ""  # Empty disables the optional engine administration UI.
     FILELION_API = ""
     MEDIA_STORE = False
     FORCE_SUB_IDS = ""
@@ -276,6 +277,9 @@ class Config:
         for attr in dir(settings):
             if attr != MODE_KEY and hasattr(cls, attr):
                 value = getattr(settings, attr)
+                if attr == "WZ_ADMIN_PASSWORD":
+                    setattr(cls, attr, cls._convert_env_type(attr, value))
+                    continue
                 if not value and not isinstance(value, (bool, int, float)):
                     continue
                 if isinstance(value, str):
@@ -310,8 +314,8 @@ class Config:
     def load_env(cls):
         config_vars = cls.get_all()
         for key in config_vars:
-            if key == MODE_KEY:
-                continue
+            if key in (MODE_KEY, "WZ_ADMIN_PASSWORD"):
+                continue  # Admin password is managed via config.py / MongoDB only.
             env_value = getenv(key)
             if env_value is not None:
                 converted_value = cls._convert_env_type(key, env_value)
@@ -319,6 +323,9 @@ class Config:
 
     @classmethod
     def _convert_env_type(cls, key, value):
+        if key == "WZ_ADMIN_PASSWORD":
+            value = value.strip() if isinstance(value, str) else ""
+            return value if len(value) >= 16 else ""
         if key == "BOT_THEME":
             value = str(value).strip().lower()
             return value if value in ("ghost", "black_ops") else "ghost"

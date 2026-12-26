@@ -1,5 +1,6 @@
 from html import escape
 from asyncio import (
+    Lock,
     create_subprocess_exec,
     create_subprocess_shell,
     gather,
@@ -63,6 +64,7 @@ from .search import initiate_search_tools
 start = 0
 state = "view"
 handler_dict = {}
+_admin_password_lock = Lock()
 DEFAULT_VALUES = {
     "LEECH_SPLIT_SIZE": TgClient.MAX_SPLIT_SIZE,
     "RSS_DELAY": 600,
@@ -123,7 +125,12 @@ async def get_buttons(key=None, edit_type=None, edit_mode=False):
                 "TG_PROXY",
             ]:
                 msg += "Restart required for this edit to take effect! You will not see the changes in bot vars, the edit will be in database only!\n\n"
-            msg += f"Send a valid value for {key}. Current value is '{escape(str(Config.get(key)))}'. Timeout: 60 sec"
+            if key == "WZ_ADMIN_PASSWORD":
+                msg += ("Send a unique password with at least 16 characters. "
+                        "Current value is hidden. Use Default to disable the admin interface. "
+                        "Only the web service reloads. Timeout: 60 sec")
+            else:
+                msg += f"Send a valid value for {key}. Current value is '{escape(str(Config.get(key)))}'. Timeout: 60 sec"
         elif edit_type == "ariavar":
             buttons.data_button("Back", "botset aria")
             if key != "newkey":
@@ -296,6 +303,38 @@ async def update_buttons(message, key=None, edit_type=None, edit_mode=False):
     await edit_message(message, msg, button)
 
 
+def admin_password_owner(user, chat):
+    return (getattr(user, "id", None) == Config.OWNER_ID
+            and getattr(chat, "id", None) == Config.OWNER_ID
+            and Config.OWNER_ID > 0)
+
+
+async def change_admin_password(value):
+    """Persist before activation; only reload the web child, not the bot."""
+    if not isinstance(value, str) or (value and len(value.strip()) < 16):
+        return "Use at least 16 characters, or Default to disable."
+    value = value.strip()
+    async with _admin_password_lock:
+        if Config.DATABASE_URL and getattr(database, "_return", False):
+            return "Database unavailable. Password not changed."
+        try:
+            await database.update_config({"WZ_ADMIN_PASSWORD": value})
+        except Exception:
+            LOGGER.warning("Could not save web admin password")
+            return "Could not save the password. Try again."
+        Config.set("WZ_ADMIN_PASSWORD", value)
+        try:
+            from ..core.web_service import start_web
+            await start_web()
+        except Exception:
+            LOGGER.warning("Could not reload web service after admin password change")
+            return "Password saved, but web service reload failed. Apply at next startup."
+        return ("Web admin password set. Web service reloading." if value
+                else "Web admin disabled. Web service reloading.") + (
+                    "" if Config.DATABASE_URL else " Change lasts until restart."
+                )
+
+
 @new_task
 async def edit_variable(_, message, pre_message, key):
     handler_dict[message.chat.id] = False
@@ -303,6 +342,18 @@ async def edit_variable(_, message, pre_message, key):
         await send_message(message, "This setting is controlled by deployment configuration.")
         return await update_buttons(pre_message, "var")
     value = message.text
+    if key == "WZ_ADMIN_PASSWORD":
+        if not admin_password_owner(message.from_user, message.chat):
+            return await update_buttons(pre_message, "var")
+        # Never echo the submitted password and remove the input message promptly.
+        await delete_message(message)
+        value = value.strip()
+        if len(value) < 16:
+            await send_message(pre_message, "Use at least 16 characters, or Default to disable.")
+            return await update_buttons(pre_message, "var")
+        result = await change_admin_password(value)
+        await update_buttons(pre_message, "var")
+        return await send_message(pre_message, result)
     if key == "BOT_THEME":
         value = value.strip().lower()
         if value not in THEMES:
@@ -693,6 +744,20 @@ async def edit_bot_settings(client, query):
     data = query.data.split()
     message = query.message
     handler_dict[message.chat.id] = False
+    if (len(data) >= 3 and data[1] in ("botvar", "resetvar")
+            and data[2] == "WZ_ADMIN_PASSWORD"):
+        if not admin_password_owner(query.from_user, message.chat):
+            return await query.answer("Change this setting in the bot owner's private chat.", show_alert=True)
+        if Config.deployment_locked("WZ_ADMIN_PASSWORD"):
+            return await query.answer("Change this setting through configuration.", show_alert=True)
+        if data[1] == "resetvar":
+            await query.answer()
+            result = await change_admin_password("")
+            await update_buttons(message, "var")
+            return await send_message(message, result)
+        if state == "view":
+            configured = bool(Config.WZ_ADMIN_PASSWORD)
+            return await query.answer("Configured (hidden)" if configured else "Disabled", show_alert=True)
     if data[1] == "close":
         await query.answer()
         await delete_message(message.reply_to_message)

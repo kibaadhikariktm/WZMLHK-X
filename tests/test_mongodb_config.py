@@ -351,6 +351,14 @@ class UpdaterTests(unittest.TestCase):
         self.assertIn(["git","reset","--hard","-q","origin/saved-branch"],commands)
         self.assertTrue(any(cmd[:3] == ["uv","pip","install"] for cmd in commands))
 
+    def test_repository_update_does_not_enable_package_updates(self):
+        saved = SAVED | {"UPSTREAM_REPO": "https://db.example/repo.git", "UPDATE_PKGS": False}
+        runner, *_ = self.run_updater(saved=saved, git_overwrites=True)
+        commands = [call.args[0] for call in runner.call_args_list]
+        self.assertIn(["git", "fetch", "origin", "-q"], commands)
+        self.assertIn(["git", "reset", "--hard", "-q", "origin/saved-branch"], commands)
+        self.assertFalse(any(cmd[:3] == ["uv", "pip", "install"] for cmd in commands))
+
     def test_git_restore_env_only(self):
         saved = SAVED | {"UPSTREAM_REPO":"https://db.example/repo.git"}
         self.run_updater(local={}, saved=saved, git_overwrites=True, config_exists=False,

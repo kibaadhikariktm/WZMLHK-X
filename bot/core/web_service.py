@@ -19,7 +19,8 @@ _selector_dir = None
 async def _serve(port):
     global _process
     env = dict(os.environ, WZ_DISABLE_TORRENTS="1" if Config.DISABLE_TORRENTS else "0",
-               WZ_SELECTOR_SOCKET=os.path.join(_selector_dir.name, "selector.sock") if _selector_dir else "")
+               WZ_SELECTOR_SOCKET=os.path.join(_selector_dir.name, "selector.sock") if _selector_dir else "",
+               WZ_ADMIN_PASSWORD="" if _early_mode is not None else getattr(Config, "WZ_ADMIN_PASSWORD", ""))
     if Config.WEB_SINGLE_PROCESS:
         command = [sys.executable, "-m", "uvicorn", "web.wserver:app",
                    "--host", "0.0.0.0", "--port", str(port), "--workers", "1"]
@@ -94,7 +95,10 @@ async def start_web(early=False):
     global _monitor, _keepalive, _selector_server, _selector_dir
     global _early_mode
     async with _lock:
-        mode = (Config.WEB_SINGLE_PROCESS, Config.DISABLE_TORRENTS)
+        # Never expose the admin proxy using pre-MongoDB or stale settings.
+        # Early web startup uses an empty password; rebind only if final config differs.
+        mode = (Config.WEB_SINGLE_PROCESS, Config.DISABLE_TORRENTS,
+                "" if early else getattr(Config, "WZ_ADMIN_PASSWORD", ""))
         if not early and _early_mode == mode and _monitor and not _monitor.done():
             _early_mode = None
             if Config.KEEPALIVE_ENABLED and os.getenv("PORT") and (Config.BASE_URL or os.getenv("BASE_URL")):

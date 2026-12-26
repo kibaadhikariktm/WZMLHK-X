@@ -88,7 +88,7 @@ class Stability(unittest.IsolatedAsyncioTestCase):
         with patch.dict(sys.modules, modules):
             await env["confirm_restart"](None,NS(data="botrestart confirm",answer=AsyncMock(),
                                                   message=NS(reply_to_message=None)))
-        execute.assert_called_once_with("/bin/bash","bash","start.sh")
+        execute.assert_called_once_with("/bin/bash","bash","start.sh","--manual-restart")
         archive.assert_awaited_once()
 
     async def test_no_bulk_delete_and_revision_guard(self):

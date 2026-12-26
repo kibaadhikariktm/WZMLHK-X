@@ -66,6 +66,9 @@ LOG_ARCHIVE_INTERVAL = 5
 LOG_ARCHIVE_RETENTION_HOURS = 72
 KEEPALIVE_ENABLED = True
 WEB_SINGLE_PROCESS = True
+# Optional engine-admin UI: set a unique password of at least 16 characters.
+# Blank disables it. Torrent file selection is always independent.
+WZ_ADMIN_PASSWORD = ""
 UPLOAD_PATHS = {}
 
 # Hyper Tg Downloader

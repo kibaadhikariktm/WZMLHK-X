@@ -221,7 +221,7 @@ async def confirm_restart(_, query):
             await stop_log_archive()
         finally:
             try:
-                osexecl("/bin/bash", "bash", "start.sh")
+                osexecl("/bin/bash", "bash", "start.sh", "--manual-restart")
             except OSError:
                 LOGGER.exception("Restart exec failed, retrying directly")
                 osexecl(executable, executable, "-m", "bot")

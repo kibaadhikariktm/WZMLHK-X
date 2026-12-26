@@ -4,6 +4,10 @@ OWNER_ID = 0
 TELEGRAM_API = 0
 TELEGRAM_HASH = ""
 DATABASE_URL = ""
+# Existing bot only: load settings from MongoDB, keep BOT_TOKEN, DATABASE_URL
+# and BASE_URL from this deployment (or their explicit environment overrides).
+# False retains the original deployment/config merge behavior.
+USE_MONGODB_CONFIG = False
 
 # OPTIONAL CONFIG
 DEFAULT_LANG = "en"

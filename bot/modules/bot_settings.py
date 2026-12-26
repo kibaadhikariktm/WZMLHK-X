@@ -287,6 +287,9 @@ async def update_buttons(message, key=None, edit_type=None, edit_mode=False):
 @new_task
 async def edit_variable(_, message, pre_message, key):
     handler_dict[message.chat.id] = False
+    if Config.deployment_locked(key):
+        await send_message(message, "This setting is controlled by deployment configuration.")
+        return await update_buttons(pre_message, "var")
     value = message.text
     if key in ("FILE_BLACKLIST_KEYWORDS", "FILE_BLACKLIST_REGEX"):
         if key == "FILE_BLACKLIST_REGEX":
@@ -536,6 +539,11 @@ async def sync_jdownloader():
 @new_task
 async def update_private_file(_, message, pre_message, key, new_file=False):
     handler_dict[message.chat.id] = False
+    if Config.USE_MONGODB_CONFIG:
+        candidate = (message.text or "").split("\n", 1)[0].strip() if not message.media else getattr(message.document, "file_name", "")
+        if candidate and candidate.rsplit("/", 1)[-1] == "config.py":
+            await send_message(message, "MongoDB config mode: change config.py in the deployment and restart.")
+            return await update_buttons(pre_message, key)
     if not message.media and (file_name := message.text):
         if new_file:
             file_name, content = file_name.split("\n", 1)
@@ -585,7 +593,11 @@ async def update_private_file(_, message, pre_message, key, new_file=False):
             await (await create_subprocess_exec("chmod", "600", ".netrc")).wait()
             await (await create_subprocess_exec("cp", ".netrc", "/root/.netrc")).wait()
         elif file_name == "config.py":
-            await load_config()
+            try:
+                await load_config()
+            except ValueError as exc:
+                await send_message(message, escape(str(exc)))
+                return await update_buttons(pre_message, key)
         if "@github.com" in Config.UPSTREAM_REPO:
             buttons = ButtonMaker()
             msg = "Push to UPSTREAM_REPO ?"
@@ -692,6 +704,8 @@ async def edit_bot_settings(client, query):
         await query.answer()
         await update_buttons(message, data[1])
     elif data[1] == "resetvar":
+        if Config.deployment_locked(data[2]):
+            return await query.answer("Change this setting in the deployment configuration.", show_alert=True)
         await query.answer()
         value = ""
         if data[2] in DEFAULT_VALUES:
@@ -831,6 +845,8 @@ async def edit_bot_settings(client, query):
             rfunc = partial(update_buttons, message, data[1])
             await event_handler(client, query, pfunc, rfunc, True)
     elif data[1] == "botvar" and state == "edit":
+        if Config.deployment_locked(data[2]):
+            return await query.answer("Change this setting in the deployment configuration.", show_alert=True)
         await query.answer()
         await update_buttons(message, data[2], data[1])
         pfunc = partial(edit_variable, pre_message=message, key=data[2])
@@ -972,7 +988,7 @@ async def send_bot_settings(_, message):
 
 
 async def load_config():
-    Config.load()
+    Config.load(deployment=False)
     drives_ids.clear()
     drives_names.clear()
     index_urls.clear()

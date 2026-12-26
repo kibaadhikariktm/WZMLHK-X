@@ -11,9 +11,17 @@ from logging import (
     ERROR,
 )
 from os import path, remove, environ
+from pathlib import Path
+from time import sleep
 from pymongo.mongo_client import MongoClient
 from pymongo.server_api import ServerApi
+from pymongo.errors import PyMongoError
 from subprocess import run as srun, CalledProcessError
+
+from deployment_config import (
+    DB_ATTEMPTS, DB_RETRY_DELAY, DB_TIMEOUT, MODE_KEY,
+    deployment_values, mongo_mode, saved_values,
+)
 
 getLogger("pymongo").setLevel(ERROR)
 
@@ -63,7 +71,21 @@ env_updates = {
     if key in var_list
 }
 
-if env_updates:
+try:
+    use_mongodb = mongo_mode(config_file)
+except ValueError as exc:
+    log_error(str(exc))
+    exit(1)
+if use_mongodb:
+    try:
+        config_file = deployment_values(config_file)
+    except ValueError as exc:
+        log_error(str(exc))
+        exit(1)
+else:
+    config_file.pop(MODE_KEY, None)
+
+if env_updates and not use_mongodb:
     log_info("Config data is updated with ENVs!")
     config_file.update(env_updates)
 
@@ -75,7 +97,41 @@ if not BOT_TOKEN:
 
 BOT_ID = BOT_TOKEN.split(":", 1)[0]
 
-if DATABASE_URL := config_file.get("DATABASE_URL", "").strip():
+def read_mongodb_update_config(database_url, bot_id):
+    for attempt in range(1, DB_ATTEMPTS + 1):
+        try:
+            with MongoClient(
+                database_url, server_api=ServerApi("1"),
+                serverSelectionTimeoutMS=DB_TIMEOUT * 1000,
+                timeoutMS=DB_TIMEOUT * 1000,
+            ) as conn:
+                document = conn.wzmlx.settings.config.find_one(
+                    {"_id": bot_id}, {"_id": 0}
+                )
+        except (PyMongoError, TimeoutError, ConnectionError, OSError) as exc:
+            log_error(
+                f"MongoDB config read failed ({attempt}/{DB_ATTEMPTS}): {type(exc).__name__}"
+            )
+            if attempt == DB_ATTEMPTS:
+                raise RuntimeError("USE_MONGODB_CONFIG: unable to read saved configuration") from None
+            sleep(DB_RETRY_DELAY)
+        else:
+            return saved_values(document)
+
+
+if use_mongodb:
+    try:
+        saved = read_mongodb_update_config(config_file["DATABASE_URL"], BOT_ID)
+    except (ValueError, RuntimeError) as exc:
+        log_error(str(exc))
+        exit(1)
+    config_file.update({
+        "UPSTREAM_REPO": saved.get("UPSTREAM_REPO", ""),
+        "UPSTREAM_BRANCH": saved.get("UPSTREAM_BRANCH", "master"),
+        "UPDATE_PKGS": saved.get("UPDATE_PKGS", True),
+    })
+    log_info("MongoDB startup update settings loaded")
+elif DATABASE_URL := config_file.get("DATABASE_URL", "").strip():
     try:
         conn = MongoClient(DATABASE_URL, server_api=ServerApi("1"))
         db = conn.wzmlx
@@ -83,6 +139,8 @@ if DATABASE_URL := config_file.get("DATABASE_URL", "").strip():
         old_config = db.settings.deployConfig.find_one(
             {"_id": BOT_ID}, {"_id": 0}
         )
+        if old_config is not None:
+            old_config.pop(MODE_KEY, None)
         config_dict = db.settings.config.find_one({"_id": BOT_ID})
 
         if (
@@ -108,6 +166,10 @@ UPSTREAM_BRANCH = (
 )
 
 if UPSTREAM_REPO:
+    deployment_file = Path("config.py")
+    had_deployment_file = use_mongodb and deployment_file.is_file()
+    deployment_bytes = deployment_file.read_bytes() if had_deployment_file else None
+    deployment_permissions = deployment_file.stat().st_mode & 0o777 if had_deployment_file else None
     try:
         log_info("Starting Git repository update...")
 
@@ -159,6 +221,16 @@ if UPSTREAM_REPO:
 
     except Exception as e:
         log_error(f"Git update ERROR: {e}")
+
+    finally:
+        if use_mongodb:
+            # git reset --hard can replace even a deployment-supplied config.py.
+            if had_deployment_file:
+                if not deployment_file.is_file() or deployment_file.read_bytes() != deployment_bytes:
+                    deployment_file.write_bytes(deployment_bytes)
+                    deployment_file.chmod(deployment_permissions)
+            elif deployment_file.exists():
+                deployment_file.unlink()
 
     log_info(
         f"UPSTREAM_REPO: {UPSTREAM_REPO} | "

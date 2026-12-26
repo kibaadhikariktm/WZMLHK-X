@@ -337,6 +337,17 @@ async def prioritize_queued(listener, state):
         return False
 
 
+async def release_download_reservation(mid):
+    """Release a failed engine admission before any Telegram/network cleanup."""
+    async with queue_dict_lock:
+        event = queued_dl.pop(mid, None)
+        if event is not None:
+            event.set()
+        non_queued_dl.discard(mid)
+        _order.pop(mid, None)
+        _drain_queues()
+
+
 async def start_from_queued(finished=None):
     async with queue_dict_lock:
         if finished is not None:

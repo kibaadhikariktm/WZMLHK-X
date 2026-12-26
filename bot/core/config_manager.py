@@ -2,6 +2,11 @@ from importlib import import_module
 from os import getenv
 from re import fullmatch
 
+from deployment_config import (
+    MODE_KEY, deployment_values, editable_key, mongo_mode,
+    persistable_values, read_local_config,
+)
+
 
 def parse_links_log_id(value):
     """Return (chat_id, topic_id); an empty destination disables logging."""
@@ -36,6 +41,7 @@ def auto_cycle_dump():
 
 
 class Config:
+    USE_MONGODB_CONFIG = False
     AS_DOCUMENT = False
     AUTHORIZED_CHATS = ""
     BASE_URL = ""
@@ -221,6 +227,8 @@ class Config:
 
     @classmethod
     def set(cls, key, value):
+        if cls.deployment_locked(key):
+            raise ValueError(f"{key} is controlled by deployment configuration.")
         if hasattr(cls, key):
             value = cls._convert_env_type(key, value)
             setattr(cls, key, value)
@@ -236,9 +244,27 @@ class Config:
         }
 
     @classmethod
-    def load(cls):
+    def load(cls, *, deployment=True):
+        local = read_local_config()
+        enabled = mongo_mode(local)
+        if not deployment and (enabled or cls.USE_MONGODB_CONFIG):
+            raise ValueError("MongoDB config mode must be changed through deployment.")
+        cls.USE_MONGODB_CONFIG = enabled
+        if enabled:
+            for key, value in deployment_values(local).items():
+                setattr(cls, key, value)
+            # MongoDB supplies the remaining required fields; defer validation.
+            return
         cls.load_config()
         cls.load_env()
+
+    @classmethod
+    def deployment_locked(cls, key):
+        return not editable_key(key, cls.USE_MONGODB_CONFIG)
+
+    @classmethod
+    def persisted_values(cls):
+        return persistable_values(cls.get_all(), cls.USE_MONGODB_CONFIG)
 
     @classmethod
     def load_config(cls):
@@ -247,7 +273,7 @@ class Config:
         except ModuleNotFoundError:
             return
         for attr in dir(settings):
-            if hasattr(cls, attr):
+            if attr != MODE_KEY and hasattr(cls, attr):
                 value = getattr(settings, attr)
                 if not value and not isinstance(value, (bool, int, float)):
                     continue
@@ -281,6 +307,8 @@ class Config:
     def load_env(cls):
         config_vars = cls.get_all()
         for key in config_vars:
+            if key == MODE_KEY:
+                continue
             env_value = getenv(key)
             if env_value is not None:
                 converted_value = cls._convert_env_type(key, env_value)
@@ -318,7 +346,7 @@ class Config:
     @classmethod
     def load_dict(cls, config_dict):
         for key, value in config_dict.items():
-            if hasattr(cls, key):
+            if not cls.deployment_locked(key) and hasattr(cls, key):
                 if key == "DEFAULT_UPLOAD" and value != "gd":
                     value = "rc"
                 elif key in [

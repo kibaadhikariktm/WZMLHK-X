@@ -1,10 +1,15 @@
-from asyncio import create_subprocess_exec, create_subprocess_shell, sleep
+from asyncio import create_subprocess_exec, create_subprocess_shell, sleep, wait_for
 from importlib import import_module
 from os import environ, getcwd, path as ospath
 
 from aiofiles import open as aiopen
 from aiofiles.os import makedirs, remove, path as aiopath
 from aioshutil import rmtree
+from pymongo.errors import PyMongoError
+
+from deployment_config import (
+    DB_ATTEMPTS, DB_RETRY_DELAY, DB_TIMEOUT, MODE_KEY, saved_values,
+)
 
 
 from .. import (
@@ -74,58 +79,98 @@ async def update_nzb_options():
             break
 
 
+async def _load_mongodb_config(bot_id):
+    """Bound configuration reads; never start with sample settings on failure."""
+    for attempt in range(1, DB_ATTEMPTS + 1):
+        try:
+            await wait_for(database.connect(), DB_TIMEOUT)
+            if database.db is None:
+                raise ConnectionError("MongoDB connection unavailable")
+            document = await wait_for(
+                database.db.settings.config.find_one({"_id": bot_id}, {"_id": 0}),
+                DB_TIMEOUT,
+            )
+        except (PyMongoError, TimeoutError, ConnectionError, OSError) as exc:
+            LOGGER.warning(
+                "MongoDB config read failed (%s/%s): %s",
+                attempt, DB_ATTEMPTS, type(exc).__name__,
+            )
+            if attempt == DB_ATTEMPTS:
+                raise RuntimeError("USE_MONGODB_CONFIG: unable to read saved configuration") from None
+            await sleep(DB_RETRY_DELAY)
+        else:
+            Config.load_dict(saved_values(document))
+            LOGGER.info("MongoDB configuration loaded; deployment identity and BASE_URL retained")
+            return
+
+
+async def _load_legacy_config(BOT_ID):
+    try:
+        settings = import_module("config")
+        config_file = {
+            key: value.strip() if isinstance(value, str) else value
+            for key, value in vars(settings).items()
+            if not key.startswith("__")
+        }
+    except ModuleNotFoundError:
+        config_file = {}
+    config_file.update(
+        {
+            key: value.strip() if isinstance(value, str) else value
+            for key, value in environ.items()
+            if key in var_list
+        }
+    )
+
+    config_file.pop(MODE_KEY, None)
+    old_config = await database.db.settings.deployConfig.find_one(
+        {"_id": BOT_ID}, {"_id": 0}
+    )
+    if old_config is not None:
+        old_config.pop(MODE_KEY, None)
+    if old_config is None:
+        await database.db.settings.deployConfig.replace_one(
+            {"_id": BOT_ID}, config_file, upsert=True
+        )
+    if old_config and old_config != config_file:
+        LOGGER.info("Saving.. Deploy Config imported from Bot")
+        await database.db.settings.deployConfig.replace_one(
+            {"_id": BOT_ID}, config_file, upsert=True
+        )
+        config_dict = (
+            await database.db.settings.config.find_one({"_id": BOT_ID}, {"_id": 0})
+            or {}
+        )
+        config_dict.update(config_file)
+        if config_dict:
+            Config.load_dict(config_dict)
+    else:
+        LOGGER.info("Updating.. Saved Config imported from MongoDB")
+        config_dict = await database.db.settings.config.find_one(
+            {"_id": BOT_ID}, {"_id": 0}
+        )
+        if config_dict:
+            Config.load_dict(config_dict)
+
+
 async def load_settings():
     if not Config.DATABASE_URL:
         return
-    for p in ["thumbnails", "tokens", "rclone"]:
-        if await aiopath.exists(p):
-            await rmtree(p, ignore_errors=True)
-    await database.connect()
+    BOT_ID = Config.BOT_TOKEN.split(":", 1)[0]
+    if Config.USE_MONGODB_CONFIG:
+        await _load_mongodb_config(BOT_ID)
+    else:
+        for p in ["thumbnails", "tokens", "rclone"]:
+            if await aiopath.exists(p):
+                await rmtree(p, ignore_errors=True)
+        await database.connect()
+        if database.db is not None:
+            await _load_legacy_config(BOT_ID)
     if database.db is not None:
-        BOT_ID = Config.BOT_TOKEN.split(":", 1)[0]
-        try:
-            settings = import_module("config")
-            config_file = {
-                key: value.strip() if isinstance(value, str) else value
-                for key, value in vars(settings).items()
-                if not key.startswith("__")
-            }
-        except ModuleNotFoundError:
-            config_file = {}
-        config_file.update(
-            {
-                key: value.strip() if isinstance(value, str) else value
-                for key, value in environ.items()
-                if key in var_list
-            }
-        )
-
-        old_config = await database.db.settings.deployConfig.find_one(
-            {"_id": BOT_ID}, {"_id": 0}
-        )
-        if old_config is None:
-            await database.db.settings.deployConfig.replace_one(
-                {"_id": BOT_ID}, config_file, upsert=True
-            )
-        if old_config and old_config != config_file:
-            LOGGER.info("Saving.. Deploy Config imported from Bot")
-            await database.db.settings.deployConfig.replace_one(
-                {"_id": BOT_ID}, config_file, upsert=True
-            )
-            config_dict = (
-                await database.db.settings.config.find_one({"_id": BOT_ID}, {"_id": 0})
-                or {}
-            )
-            config_dict.update(config_file)
-            if config_dict:
-                Config.load_dict(config_dict)
-        else:
-            LOGGER.info("Updating.. Saved Config imported from MongoDB")
-            config_dict = await database.db.settings.config.find_one(
-                {"_id": BOT_ID}, {"_id": 0}
-            )
-            if config_dict:
-                Config.load_dict(config_dict)
+        if Config.USE_MONGODB_CONFIG:
+            for p in ["thumbnails", "tokens", "rclone"]:
+                if await aiopath.exists(p):
+                    await rmtree(p, ignore_errors=True)
 
         if pf_dict := await database.db.settings.files.find_one(
             {"_id": BOT_ID}, {"_id": 0}
@@ -133,6 +178,8 @@ async def load_settings():
             for key, value in pf_dict.items():
                 if value:
                     file_ = key.replace("__", ".")
+                    if Config.USE_MONGODB_CONFIG and ospath.abspath(file_) == ospath.abspath("config.py"):
+                        continue  # Keep the actual deployment file on disk.
                     async with aiopen(file_, "wb+") as f:
                         await f.write(value)
 
@@ -204,7 +251,7 @@ async def load_settings():
 async def save_settings():
     if database.db is None:
         return
-    config_file = Config.get_all()
+    config_file = Config.persisted_values()
     await database.db.settings.config.update_one(
         {"_id": TgClient.ID}, {"$set": config_file}, upsert=True
     )

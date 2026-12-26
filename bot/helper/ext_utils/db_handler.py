@@ -1,5 +1,7 @@
 from importlib import import_module
 
+from deployment_config import MODE_KEY, persistable_values
+
 from aiofiles import open as aiopen
 from aiofiles.os import path as aiopath
 from pymongo import AsyncMongoClient
@@ -39,7 +41,7 @@ class DbManager:
         self._conn = None
 
     async def update_deploy_config(self):
-        if self._return:
+        if self._return or Config.USE_MONGODB_CONFIG:
             return
         settings = import_module("config")
         config_file = {
@@ -47,12 +49,16 @@ class DbManager:
             for key, value in vars(settings).items()
             if not key.startswith("__")
         }
+        config_file.pop(MODE_KEY, None)
         await self.db.settings.deployConfig.replace_one(
             {"_id": TgClient.ID}, config_file, upsert=True
         )
 
     async def update_config(self, dict_):
         if self._return:
+            return
+        dict_ = persistable_values(dict_, Config.USE_MONGODB_CONFIG)
+        if not dict_:
             return
         await self.db.settings.config.update_one(
             {"_id": TgClient.ID}, {"$set": dict_}, upsert=True
@@ -80,7 +86,7 @@ class DbManager:
         )
 
     async def update_private_file(self, path):
-        if self._return:
+        if self._return or (Config.USE_MONGODB_CONFIG and path == "config.py"):
             return
         db_path = path.replace(".", "__")
         if await aiopath.exists(path):

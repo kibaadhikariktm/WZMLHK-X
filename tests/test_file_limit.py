@@ -3,6 +3,7 @@ import ast
 import asyncio
 import importlib
 import json
+import logging
 import sys
 import tempfile
 import types
@@ -187,18 +188,28 @@ if __name__ == "__main__":
             l = listener((10,20), mid=123, name="", link="magnet:test", message=None,
                          multi=1, is_rss=False, select=False, custom_name="",
                          on_download_start=AsyncMock(), on_download_error=AsyncMock())
-            slot = NS(wait=AsyncMock())
+            slot = NS(wait=AsyncMock(), is_set=lambda: True)
+            class PendingBase:
+                def __init__(self, listener, *args):
+                    self.listener = listener
             env = dict(TorrentManager=NS(qbittorrent=NS(torrents=q, app=NS(version=AsyncMock(return_value="v5.1.0")))),
                 AddFormBuilder=Form, aiopath=NS(exists=AsyncMock(return_value=False)),
                 check_running_tasks=AsyncMock(return_value=(True, slot)), task_dict_lock=asyncio.Lock(),
-                task_dict={}, QbittorrentStatus=lambda *a,**k:object(), QueueStatus=lambda *a:object(),
+                task_dict={}, QbittorrentStatus=lambda *a,**k:object(), QueueStatus=PendingBase,
                 send_status_message=AsyncMock(), monotonic=monotonic, Path=Path, suppress=suppress,
                 Config=NS(BASE_URL="mock",TORRENT_TIMEOUT=120), filter_qbit=tf.filter_qbit,
                 check_blacklisted_keywords=AsyncMock(return_value=(False,None)),
                 stop_duplicate_check=AsyncMock(return_value=(None,None)), limit_checker=AsyncMock(return_value=None),
                 on_download_start=AsyncMock(), send_message=AsyncMock(), bt_selection_buttons=lambda *a:None,
-                qb_torrents={}, sleep=AsyncMock(), AQError=RuntimeError)
-            run = code_from("bot/helper/mirror_leech_utils/download_utils/qbit_download.py","_add_filtered_qb",env)
+                qb_torrents={}, sleep=AsyncMock(), AQError=RuntimeError,
+                timeout=asyncio.timeout, TimeoutError=TimeoutError, CancelledError=asyncio.CancelledError,
+                current_task=asyncio.current_task, QB_REGISTRATION_TIMEOUT=60, QB_CLEANUP_TIMEOUT=8,
+                LOGGER=logging.getLogger("qbit-test"), release_download_reservation=AsyncMock())
+            qbit_path="bot/helper/mirror_leech_utils/download_utils/qbit_download.py"
+            for symbol in ("PendingQbitStatus", "QbitRegistrationTimeout", "_pending_status",
+                           "_add_and_find_torrent", "_remove_owned_registration", "_abort_registration"):
+                code_from(qbit_path,symbol,env)
+            run = code_from(qbit_path,"_add_filtered_qb",env)
             await run(l,"/tmp/test-range",None,None)
             l.on_download_error.assert_not_awaited()
             slot.wait.assert_awaited_once()

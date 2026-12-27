@@ -346,7 +346,16 @@ class CycleStatus:
 
     def gid(self): return self.job["_id"]
     def task(self): return self
-    def status(self): return self.phase
+    def status(self):
+        view = getattr(self, "prefetch_status", None)
+        return view.status() if view is not None and not self.job.get("batch") else self.phase
+
+    def status_queue_mid(self):
+        view = getattr(self, "prefetch_status", None)
+        if view is not None and not self.job.get("batch"):
+            return view.queue_mid
+        return getattr(self, "queue_mid", self.mid)
+
     def name(self):
         return self.job.get("name", "Torrent")
 
@@ -378,6 +387,27 @@ class CycleStatus:
                 f"{get_readable_file_size(current)} / {get_readable_file_size(total)}"
                 + (" · Pause requested" if self.job.get("pause_requested") else ""))
 
+    def pipeline_text(self):
+        view = getattr(self, "prefetch_status", None)
+        next_ = self.job.get("pipeline_next")
+        if view is not None:
+            current, total = view.batch_values()
+            state = view.status()
+            if state == MirrorStatus.STATUS_QUEUEUP and next_ and next_.get("verified"):
+                state = "Ready"
+            detail = f"#{view.job.get('batch_number', '?')} · {state} · {get_readable_file_size(current)} / {get_readable_file_size(total)}"
+            if state == MirrorStatus.STATUS_DOWNLOAD:
+                detail += f" · {view.speed()}"
+            if view.queue_mid in queued_up:
+                position = next((i for i, key in enumerate(queued_up, 1) if key == view.queue_mid), None)
+                if position:
+                    detail += f" · UL queue #{position}"
+            return detail
+        if next_:
+            total = sum(f["size"] for f in next_.get("batch", []))
+            return f"#{next_['number']} · Saved ({next_.get('stage', 'planned')}) · {get_readable_file_size(total)}"
+        return ""
+
     def progress(self):
         return f"{100 * self.job['completed_bytes'] / max(1, self.job['total_bytes']):.1f}%"
     def processed_bytes(self): return get_readable_file_size(self.job["completed_bytes"])
@@ -400,12 +430,18 @@ class CycleStatus:
         schedule_progress(self)
 
     def speed(self):
+        view = getattr(self, "prefetch_status", None)
+        if view is not None and not self.job.get("batch"):
+            return view.speed()
         if self.phase == MirrorStatus.STATUS_UPLOAD:
             rate = self.upload_rate if monotonic() - self.last_update < 8 else 0
             return f"{get_readable_file_size(rate)}/s"
         return f"{get_readable_file_size(self.dlspeed)}/s"
 
     def eta(self):
+        view = getattr(self, "prefetch_status", None)
+        if view is not None and not self.job.get("batch"):
+            return view.eta()
         current, total = self.batch_values()
         if self.phase == MirrorStatus.STATUS_DOWNLOAD:
             rate = self.dlspeed
@@ -668,7 +704,8 @@ async def wait_space(status, minimum):
 
 def fit_pending_batch(status, batch, batch_dir, piece):
     job = status.job
-    available = max(0, disk_usage(ROOT).free - reserve_bytes(Config.STORAGE_LIMIT))
+    available = max(0, disk_usage(ROOT).free - reserve_bytes(Config.STORAGE_LIMIT)
+                    - getattr(status, "extra_reserve", 0))
     chosen, needed, overhead, scratch = [], 0, 0, 0
     for entry in batch:
         path = safe_path(batch_dir, entry["name"])
@@ -700,7 +737,7 @@ async def download(qb, status, row, files, batch, batch_dir, piece):
         allocated = path.stat().st_blocks * 512 if path.is_file() else 0
         remaining += max(0, entry["size"] - allocated)
     scratch = max(work_space(f, job["split_size"], job.get("media_split"), job.get("convert_video")) for f in batch)
-    await wait_space(status, reserve_bytes(Config.STORAGE_LIMIT) + remaining
+    await wait_space(status, reserve_bytes(Config.STORAGE_LIMIT) + getattr(status, "extra_reserve", 0) + remaining
                      + 2 * piece * len(batch) + scratch)
     # A wait for disk space can outlive the original torrent or its selection.
     current = await qb.owned(job["_id"], batch_dir)
@@ -759,7 +796,7 @@ async def download(qb, status, row, files, batch, batch_dir, piece):
             status.dlspeed = 0
             return
         # Stop before the disk reserve is exhausted. qB may have outstanding pieces.
-        if disk_usage(ROOT).free < reserve_bytes(Config.STORAGE_LIMIT) + 2 * piece:
+        if disk_usage(ROOT).free < reserve_bytes(Config.STORAGE_LIMIT) + getattr(status, "extra_reserve", 0) + 2 * piece:
             await qb.stop(current)
             raise SpaceUnavailable("Disk reserve reached. Replanning unfinished work.")
         progress = sum(int(float(f["progress"]) * int(f["size"])) for f in rows)
@@ -777,6 +814,7 @@ async def publish_progress(status):
 
 
 def schedule_progress(status):
+    status = getattr(status, "pipeline_parent", status)
     # Refresh only Auto Cycle panels, and never block a checkpoint or transfer.
     now = monotonic()
     if now - status.refresh_at < 3 or (status.refresh_task and not status.refresh_task.done()):
@@ -909,98 +947,104 @@ async def _run_cycle(qb, status, receipts):
         LOGGER.info("Auto Cycle job=%s batch=%s reusing verified local payload",
                     job["_id"][:8], job.get("batch_number", 1))
     async with slot(status, "up"):
-        await save(status, stage="uploading")
-        record_event(status, "upload-start")
-        status.phase = MirrorStatus.STATUS_UPLOAD
-        status.dlspeed = 0
-        uploader = Uploads(job, receipts, scratch)
-        uploader.status = status
-        rule = job.get("convert_video")
-        names = set()
-        if rule:
-            names = {f["name"].casefold() for f in files}
-            seen = set()
-            for f in files:
-                target = conversion_target(f["name"], rule)
-                if target:
-                    candidate = str(PurePosixPath(f["name"]).with_suffix("." + target)).casefold()
-                    if candidate in seen:
-                        names.add(candidate)
-                    seen.add(candidate)
-        async def upload_single(entry):
-            await check_cancel(status)
-            status.validate_dump()
-            path = safe_path(batch_dir, entry["name"])
-            reserve = reserve_bytes(Config.STORAGE_LIMIT)
-            if rule:
-                await wait_space(status, reserve + work_space(
-                    entry, job["split_size"], job.get("media_split"), rule))
-            # Existing jobs predate the option and used smart conversion.
-            async with prepare_video(entry, path, scratch, rule, names, reserve, status,
-                                     reencode=job.get("mp4_reencode", True)) as (item, payload):
-                await check_cancel(status)
-                status.validate_dump()
-                if rule and disk_usage(ROOT).free < reserve:
-                    raise RuntimeError("Insufficient free space after conversion.")
-                if rule:
-                    # Do not mix receipts for converted and original files after a retry.
-                    identity = [entry["index"], item["name"], item["size"]]
-                    previous = job.get("upload_identity")
-                    if previous and previous[0] == entry["index"] and previous != identity:
-                        raise ReviewRequired(f"{job['_id']}:plan:{entry['index']}", "Conversion output changed during recovery; existing receipts cannot be mixed")
-                    if previous != identity:
-                        await save(status, upload_identity=identity)
-                if job["split_size"] and item["size"] > job["split_size"]:
-                    await wait_space(status, reserve + split_space(
-                        item["size"], job["split_size"], job.get("media_split")))
-                status.phase = MirrorStatus.STATUS_UPLOAD
-                status.reset_upload()
-                status.source_size, status.payload_size = entry["size"], item["size"]
-                status.part_offset = 0
-                await uploader.upload(item, payload)
-                await check_cancel(status)
-
-        # Albums do not increase the selected torrent batch or storage budget.
-        limit = job.get("photo_album_size", 0) if (job.get("kind") == "telegram"
-            and not job.get("as_doc") and len(job["destinations"]) == 1) else 0
-        if limit:
-            from ..mirror_leech_utils.upload_utils.photo_albums import album_size, eligible_photo
-            limit = album_size(limit)
-        photos = []
-
-        async def flush_photos():
-            if not photos:
-                return
-            if len(photos) == 1:
-                await upload_single(photos[0][0])
-            else:
-                await check_cancel(status)
-                status.phase = MirrorStatus.STATUS_UPLOAD
-                await uploader.telegram_album(photos)
-            for entry, _ in photos:
-                await check_cancel(status)
-                await commit_entry(status, entry)
-            photos.clear()
-
-        for entry in batch:
-            await check_cancel(status)
-            path = safe_path(batch_dir, entry["name"])
-            if limit and entry["size"] <= job["split_size"]:
-                if await asyncio.to_thread(eligible_photo, path, entry["size"]):
-                    photos.append((entry, path))
-                    if len(photos) >= limit:
-                        await flush_photos()
-                    continue
-            await flush_photos()
-            await upload_single(entry)
-            await commit_entry(status, entry)
-        await flush_photos()
+        await upload_batch(status, receipts, batch_dir, scratch, batch, files)
     if len(job["done"]) == job["total_files"]:
         return await finish_job(qb, status, root, batch_dir)
     await clear_payload(qb, status, batch_dir)
     await save(status, batch=[], verified=None, stage="planned", retry_count=0)
     record_event(status, "batch-completed")
     return False
+
+
+async def upload_batch(status, receipts, batch_dir, scratch, batch, files):
+    """Existing batch delivery, shared by sequential and pipeline runners."""
+    job = status.job
+    await save(status, stage="uploading")
+    record_event(status, "upload-start")
+    status.phase = MirrorStatus.STATUS_UPLOAD
+    status.dlspeed = 0
+    uploader = Uploads(job, receipts, scratch)
+    uploader.status = status
+    rule = job.get("convert_video")
+    names = set()
+    if rule:
+        names = {f["name"].casefold() for f in files}
+        seen = set()
+        for f in files:
+            target = conversion_target(f["name"], rule)
+            if target:
+                candidate = str(PurePosixPath(f["name"]).with_suffix("." + target)).casefold()
+                if candidate in seen:
+                    names.add(candidate)
+                seen.add(candidate)
+    async def upload_single(entry):
+        await check_cancel(status)
+        status.validate_dump()
+        path = safe_path(batch_dir, entry["name"])
+        reserve = reserve_bytes(Config.STORAGE_LIMIT)
+        if rule:
+            await wait_space(status, reserve + work_space(
+                entry, job["split_size"], job.get("media_split"), rule))
+        # Existing jobs predate the option and used smart conversion.
+        async with prepare_video(entry, path, scratch, rule, names, reserve, status,
+                                 reencode=job.get("mp4_reencode", True)) as (item, payload):
+            await check_cancel(status)
+            status.validate_dump()
+            if rule and disk_usage(ROOT).free < reserve:
+                raise RuntimeError("Insufficient free space after conversion.")
+            if rule:
+                # Do not mix receipts for converted and original files after a retry.
+                identity = [entry["index"], item["name"], item["size"]]
+                previous = job.get("upload_identity")
+                if previous and previous[0] == entry["index"] and previous != identity:
+                    raise ReviewRequired(f"{job['_id']}:plan:{entry['index']}", "Conversion output changed during recovery; existing receipts cannot be mixed")
+                if previous != identity:
+                    await save(status, upload_identity=identity)
+            if job["split_size"] and item["size"] > job["split_size"]:
+                await wait_space(status, reserve + split_space(
+                    item["size"], job["split_size"], job.get("media_split")))
+            status.phase = MirrorStatus.STATUS_UPLOAD
+            status.reset_upload()
+            status.source_size, status.payload_size = entry["size"], item["size"]
+            status.part_offset = 0
+            await uploader.upload(item, payload)
+            await check_cancel(status)
+
+    # Albums do not increase the selected torrent batch or storage budget.
+    limit = job.get("photo_album_size", 0) if (job.get("kind") == "telegram"
+        and not job.get("as_doc") and len(job["destinations"]) == 1) else 0
+    if limit:
+        from ..mirror_leech_utils.upload_utils.photo_albums import album_size, eligible_photo
+        limit = album_size(limit)
+    photos = []
+
+    async def flush_photos():
+        if not photos:
+            return
+        if len(photos) == 1:
+            await upload_single(photos[0][0])
+        else:
+            await check_cancel(status)
+            status.phase = MirrorStatus.STATUS_UPLOAD
+            await uploader.telegram_album(photos)
+        for entry, _ in photos:
+            await check_cancel(status)
+            await commit_entry(status, entry)
+        photos.clear()
+
+    for entry in batch:
+        await check_cancel(status)
+        path = safe_path(batch_dir, entry["name"])
+        if limit and entry["size"] <= job["split_size"]:
+            if await asyncio.to_thread(eligible_photo, path, entry["size"]):
+                photos.append((entry, path))
+                if len(photos) >= limit:
+                    await flush_photos()
+                continue
+        await flush_photos()
+        await upload_single(entry)
+        await commit_entry(status, entry)
+    await flush_photos()
 
 
 def check_saved_dump(job):
@@ -1028,7 +1072,13 @@ async def process(job, jobs, receipts, guard=None):
             await save(status, status="running", retry_at=0, retry_dump_at=0)
             while True:
                 await check_cancel(status)
-                if await run_cycle(qb, status, receipts):
+                if (getattr(Config, "AUTO_CYCLE_PIPELINE", False)
+                        or job.get("pipeline_next") or job.get("pipeline_slot") == "payload-next"):
+                    from .pipeline import run_pipeline
+                    finished = await run_pipeline(qb, status, receipts)
+                else:
+                    finished = await run_cycle(qb, status, receipts)
+                if finished:
                     break
                 await save(status, retry_count=0)
     except (Cancelled, asyncio.CancelledError):
@@ -1091,12 +1141,14 @@ async def process(job, jobs, receipts, guard=None):
             async with Qbit.session_context() as session:
                 qb = Qbit(session)
                 folder = folder_for(job) / "payload"
-                if status.listener.is_cancelled or job.get("status") in TERMINAL_STATES:
-                    await qb.detach(job["_id"], folder)
-                    if folder.parent.exists():
-                        await asyncio.to_thread(rmtree, folder.parent)
+                if job.get("pipeline_slot") or job.get("pipeline_next"):
+                    from .pipeline import detach_owned
+                    await detach_owned(qb, job)
                 else:
                     await qb.detach(job["_id"], folder)
+                if status.listener.is_cancelled or job.get("status") in TERMINAL_STATES:
+                    if folder.parent.exists():
+                        await asyncio.to_thread(rmtree, folder.parent)
         try:
             await asyncio.wait_for(cleanup(), 8)
         except Exception:
@@ -1237,7 +1289,12 @@ async def terminal_cleanup(jobs):
                                        "$or": [{"lease_until": {"$exists": False}}, {"lease_until": {"$lte": time()}}]})
             if row:
                 async with Qbit.session_context() as session:
-                    await Qbit(session).detach(path.name, path / "payload")
+                    qb = Qbit(session)
+                    if row.get("pipeline_slot") or row.get("pipeline_next"):
+                        from .pipeline import detach_owned
+                        await detach_owned(qb, row)
+                    else:
+                        await qb.detach(path.name, path / "payload")
                 await asyncio.to_thread(rmtree, path)
                 return
 

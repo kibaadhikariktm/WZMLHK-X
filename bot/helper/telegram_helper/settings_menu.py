@@ -71,6 +71,7 @@ YT_PRIVACY_STATUS|YouTube upload visibility.
 """),
     "cycle": ("Auto Cycle & Batch", """
 AUTO_CYCLE_DUMP_CHAT|Dedicated Auto Cycle group/channel, optionally CHAT_ID|TOPIC_ID. Empty disables Auto Cycle.
+AUTO_CYCLE_PIPELINE|Overlap one download and one upload; queue batches in ready order and enforce all queue caps.
 DISABLE_BULK|Disable bulk tasks.
 DISABLE_MULTI|Disable multi-link tasks.
 MULTI_LIMIT|Maximum items per multi command; zero removes the limit.

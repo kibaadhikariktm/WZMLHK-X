@@ -184,6 +184,35 @@ async def _rclone_stop_duplicate_check(name):
 # A ticket survives download and conversion until the upload slot is granted.
 _order = {}
 
+# Only the opt-in pipeline (or its in-flight recovery) changes the original
+# scheduler. A prefetched upload can queue while the previous batch uploads.
+PIPELINE_ACTIVE = set()
+PIPELINE_PREDECESSORS = {}
+
+
+async def register_pipeline_upload(mid, predecessor):
+    """Record the ready-time ticket even if its predecessor is still uploading."""
+    async with queue_dict_lock:
+        PIPELINE_PREDECESSORS[mid] = predecessor
+        non_queued_dl.discard(mid)
+        queued_dl.pop(mid, None)
+        if mid not in non_queued_up:
+            queued_up.setdefault(mid, Event())
+        _drain_queues()
+
+
+async def release_pipeline_tickets(*mids):
+    async with queue_dict_lock:
+        for mid in mids:
+            queued_dl.pop(mid, None)
+            queued_up.pop(mid, None)
+            non_queued_dl.discard(mid)
+            non_queued_up.discard(mid)
+            PIPELINE_PREDECESSORS.pop(mid, None)
+            _order.pop(mid, None)
+        _drain_queues()
+
+
 
 def ordered_task(handler):
     @wraps(handler)
@@ -226,6 +255,9 @@ def ordered_task(handler):
 
 
 def queue_position(mid):
+    if getattr(Config, "AUTO_CYCLE_PIPELINE", False) or globals().get("PIPELINE_ACTIVE"):
+        waiting = queued_up if mid in queued_up else queued_dl
+        return next((i for i, key in enumerate(waiting, 1) if key == mid), None)
     if not Config.QUEUE_FCFS:
         return None
     if mid in queued_up:
@@ -284,6 +316,24 @@ def _prioritize(waiting, mid):
 def _drain_queues():
     """Called with queue_dict_lock held. Reserve each slot before waking its waiter."""
     total = safe_int(Config.QUEUE_ALL)
+    if getattr(Config, "AUTO_CYCLE_PIPELINE", False) or PIPELINE_ACTIVE:
+        # Upload order is time of admission to queued_up, not command time.
+        # An ineligible same-job successor must not reserve a spare UL slot.
+        _order.clear()
+        for waiting, active, cap in (
+            (queued_up, non_queued_up, safe_int(Config.QUEUE_UPLOAD)),
+            (queued_dl, non_queued_dl, safe_int(Config.QUEUE_DOWNLOAD)),
+        ):
+            for mid in list(waiting):
+                if total > 0 and len(non_queued_dl) + len(non_queued_up) >= total:
+                    return
+                if cap > 0 and len(active) >= cap:
+                    break
+                if waiting is queued_up and PIPELINE_PREDECESSORS.get(mid) in non_queued_up:
+                    continue
+                active.add(mid)
+                waiting.pop(mid).set()
+        return
     if Config.QUEUE_FCFS:
         return _drain_fcfs(total)
     _order.clear()

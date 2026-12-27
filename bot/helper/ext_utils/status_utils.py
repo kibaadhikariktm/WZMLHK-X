@@ -124,7 +124,8 @@ async def get_specific_tasks(status, user_id):
             coro_index += 1
         else:
             st = tk.status()
-        if (st == status) or (
+        view = getattr(tk, "prefetch_status", None)
+        if (st == status) or (view is not None and view.status() == status) or (
             status == MirrorStatus.STATUS_DOWNLOAD and st not in STATUSES.values()
         ):
             result.append(tk)
@@ -295,8 +296,12 @@ def status_header(user_id=None):
     def count(mids):
         if user_id is None:
             return len(mids)
-        return sum(1 for mid in mids if mid in task_dict
-                   and task_dict[mid].listener.user_id == user_id)
+        own = {mid for mid, task in task_dict.items() if task.listener.user_id == user_id}
+        for mid in list(own):
+            aliases = getattr(task_dict[mid], "pipeline_queue_ids", ())
+            if isinstance(aliases, (tuple, list)):
+                own.update(aliases)
+        return sum(1 for mid in mids if mid in own)
 
     dl, ul = count(non_queued_dl), count(non_queued_up)
     waiting = count(queued_dl) + count(queued_up)
@@ -330,7 +335,7 @@ def status_queue_line(mid, status):
 
 async def render_status_task(task, index, status, compact=False):
     msg = ""
-    if status != "All":
+    if status != "All" and getattr(task, "prefetch_status", None) is None:
         tstatus = status
     elif iscoroutinefunction(task.status):
         tstatus = await task.status()
@@ -343,10 +348,13 @@ async def render_status_task(task, index, status, compact=False):
         msg += f"\n├ <b>Sub Name</b>  <code>{escape(short_status_text(task.listener.subname, 256))}</code>"
     elapsed = time() - task.listener.message.date.timestamp()
 
-    queue_line = status_queue_line(task.listener.mid, tstatus)
+    queue_mid = task.listener.mid
+    if callable(getattr(task, "status_queue_mid", None)):
+        queue_mid = task.status_queue_mid()
+    queue_line = status_queue_line(queue_mid, tstatus)
     if not queue_line and getattr(Config, "QUEUE_FCFS", False):
         from .task_manager import queue_position
-        position = queue_position(task.listener.mid)
+        position = queue_position(queue_mid)
         if position:
             msg += f"\n├ <b>FCFS position</b>  #{position}"
     batch = getattr(task.listener, "batch", None)
@@ -358,6 +366,9 @@ async def render_status_task(task, index, status, compact=False):
         msg += f"\n├ <b>DATA</b>  <code>{escape(str(task.processed_bytes()))} / {escape(str(task.size()))}</code>"
         msg += f"\n├ <b>FILES</b>  <code>{escape(str(task.cycle_files()))}</code>"
         msg += f"\n├ <b>BATCH</b>  <code>{escape(str(task.batch_text()))}</code>"
+        pipeline = getattr(task, "pipeline_text", None)
+        if callable(pipeline) and (detail := pipeline()):
+            msg += f"\n├ <b>NEXT BATCH</b> <code>{escape(str(detail))}</code>"
         active = tstatus in (MirrorStatus.STATUS_DOWNLOAD, MirrorStatus.STATUS_UPLOAD)
         msg += queue_line or f"\n├ <b>{escape(str(tstatus).upper())}</b> │ <code>{escape(str(task.speed() if active else '—'))}</code>"
         msg += status_timing_line(task.eta(), elapsed)

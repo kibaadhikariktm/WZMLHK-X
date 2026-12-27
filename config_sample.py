@@ -243,6 +243,8 @@ TMDB_ACCESS_TOKEN = ""
 LEECH_DUMP_CHAT = ""
 # Dedicated Auto Cycle group/channel, optionally "-1001234567890|123". Empty disables -ac.
 AUTO_CYCLE_DUMP_CHAT = ""
+# Optional overlapping batches; ready-time FIFO and all queue caps.
+AUTO_CYCLE_PIPELINE = False
 ENFORCE_GLOBAL_DUMP = True
 LINKS_LOG_ID = ""
 MIRROR_LOG_ID = ""

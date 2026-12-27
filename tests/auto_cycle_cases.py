@@ -231,9 +231,11 @@ from functools import wraps
 manager.wraps=wraps
 manager.CancelledError=asyncio.CancelledError
 manager._order={}
+manager.PIPELINE_ACTIVE=set()
+manager.PIPELINE_PREDECESSORS={}
 manager.task_dict=bot_module.task_dict
 load_functions("bot/helper/ext_utils/task_manager.py",
-    {"check_running_tasks","start_from_queued","_prioritize","prioritize_queued","_drain_queues","_drain_fcfs","ordered_task","queue_position"},
+    {"check_running_tasks","start_from_queued","_prioritize","prioritize_queued","_drain_queues","_drain_fcfs","ordered_task","queue_position","register_pipeline_upload","release_pipeline_tickets"},
     vars(manager))
 stub("bot.helper.ext_utils.status_utils", MirrorStatus=types.SimpleNamespace(
     STATUS_METADATA="Metadata",STATUS_PAUSED="Pause",STATUS_QUEUEDL="QueueDl",STATUS_QUEUEUP="QueueUp",
@@ -2232,6 +2234,257 @@ class AutoCycleControlTests(unittest.IsolatedAsyncioTestCase):
         job = dict(self.job, batch=[{"index":0,"name":"a","size":8}])
         rows, page, count, complete = await file_page(types.SimpleNamespace(), 123, job, False, 10)
         self.assertEqual((len(rows), page, count, complete), (1, 0, 1, False))
+
+
+
+class PipelineTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.p = importlib.import_module("bot.helper.auto_cycle.pipeline")
+        for group in (manager.queued_dl, manager.queued_up, manager.non_queued_dl,
+                      manager.non_queued_up, manager._order, manager.PIPELINE_ACTIVE,
+                      manager.PIPELINE_PREDECESSORS):
+            group.clear()
+            self.addCleanup(group.clear)
+        for key, value in (("QUEUE_ALL", 3), ("QUEUE_UPLOAD", 1), ("QUEUE_DOWNLOAD", 2),
+                           ("QUEUE_FCFS", True), ("AUTO_CYCLE_PIPELINE", True)):
+            self.enterContext(patch.object(config.Config, key, value, create=True))
+        self.files = [{"index": i, "name": f"{i}.bin", "size": 8} for i in range(3)]
+        self.job = DurableRecoveryTests().job(self.files)
+        self.job.update(batch=[], cap=8, max_files=1, split_size=0)
+        self.jobs = FakeJobs(self.job)
+        self.status = controller.CycleStatus(self.job, self.jobs)
+        self.directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(controller, "ROOT", self.directory))
+        self.enterContext(patch.object(controller, "disk_usage", return_value=types.SimpleNamespace(free=100*GIB)))
+        self.enterContext(patch.object(controller, "publish_progress", AsyncMock()))
+        self.row = None
+        self.downloads = []
+        self.uploads = []
+        async def info(tag):
+            return self.row
+        async def detach(tag, folder):
+            if self.row:
+                self.assertEqual(Path(self.row["save_path"]), folder)
+                self.row = None
+        self.qb = types.SimpleNamespace(info=info, detach=detach)
+        async def metadata(qb, status, folder):
+            self.assertIsNone(self.row, "two qB registrations at the same time")
+            self.row = {"hash": "h", "save_path": str(folder)}
+            return self.row, self.files, 1
+        self.enterContext(patch.object(controller, "metadata", side_effect=metadata))
+        self.enterContext(patch.object(controller, "download", side_effect=self.write_files))
+
+    def normal(self, mid):
+        return types.SimpleNamespace(mid=mid, force_run=False, force_upload=False, force_download=False)
+
+    async def write_files(self, qb, status, row, files, batch, folder, piece):
+        for f in batch:
+            self.downloads.append(f["index"])
+            path = folder / f["name"]
+            path.write_bytes(b"x" * f["size"])
+        status.batch_downloaded = sum(f["size"] for f in batch)
+
+    async def upload(self, status, receipts, folder, scratch, batch, files):
+        for f in batch:
+            self.assertEqual((folder / f["name"]).read_bytes(), b"x" * f["size"])
+            self.uploads.append(f["index"])
+            await controller.commit_entry(status, f)
+
+    def assert_empty(self):
+        self.assertFalse(manager.non_queued_dl)
+        self.assertFalse(manager.non_queued_up)
+        self.assertFalse(manager.queued_dl)
+        self.assertFalse(manager.queued_up)
+        self.assertFalse(manager.PIPELINE_ACTIVE)
+        self.assertFalse(manager.PIPELINE_PREDECESSORS)
+
+    async def test_ready_order_and_individual_caps(self):
+        await manager.register_pipeline_upload(-1, None)
+        self.assertEqual(manager.non_queued_up, {-1})
+        await manager.check_running_tasks(self.normal(9), "dl")
+        await manager.check_running_tasks(self.normal(8), "dl")
+        waiting, event = await manager.check_running_tasks(self.normal(7), "dl")
+        self.assertTrue(waiting)
+        self.assertFalse(event.is_set())
+        # User B finishes before batch 2, despite Auto Cycle starting first.
+        _, b = await manager.check_running_tasks(self.normal(9), "up")
+        await manager.register_pipeline_upload(-2, -1)
+        _, a = await manager.check_running_tasks(self.normal(8), "up")
+        self.assertEqual(list(manager.queued_up), [9, -2, 8])
+        self.assertLessEqual(len(manager.non_queued_up), 1)
+        await manager.release_pipeline_tickets(-1)
+        self.assertTrue(b.is_set())
+        self.assertFalse(a.is_set())
+        await manager.release_pipeline_tickets(9)
+        self.assertIn(-2, manager.non_queued_up)
+        await manager.release_pipeline_tickets(-2)
+        self.assertTrue(a.is_set())
+        await manager.release_pipeline_tickets(8, 7)
+        self.assert_empty()
+
+    async def test_prefetch_with_two_upload_slots_does_not_block_normal_task(self):
+        config.Config.QUEUE_UPLOAD = 2
+        await manager.register_pipeline_upload(-1, None)
+        await manager.register_pipeline_upload(-2, -1)
+        self.assertIn(-2, manager.queued_up)
+        self.assertEqual(await manager.check_running_tasks(self.normal(9), "up"), (False, None))
+        self.assertEqual(manager.non_queued_up, {-1, 9})
+        await manager.release_pipeline_tickets(-1)
+        self.assertEqual(manager.non_queued_up, {-2, 9})
+        await manager.release_pipeline_tickets(-2, 9)
+        self.assert_empty()
+
+    async def test_full_pipeline_overlap_order_and_exactly_once(self):
+        order, waiters = [], []
+        async def normal(mid, event):
+            await event.wait()
+            order.append(mid)
+            await manager.release_pipeline_tickets(mid)
+
+        async def upload(status, receipts, folder, scratch, batch, files):
+            idx = batch[0]["index"]
+            order.append(idx)
+            if idx == 0:
+                _, first = await manager.check_running_tasks(self.normal(91), "up")
+                waiters.append(asyncio.create_task(normal(91, first)))
+                second = self.p.slot_id(status, "payload-next")
+                async def ready():
+                    while second not in manager.queued_up:
+                        await asyncio.sleep(0.001)
+                await asyncio.wait_for(ready(), 2)
+                self.assertEqual(self.downloads, [0, 1])
+                self.assertEqual(list(manager.queued_up), [91, second])
+                self.assertEqual(self.job["pipeline_next"]["batch"][0]["index"], 1)
+                self.assertEqual(self.job["pipeline_next"]["stage"], "downloaded")
+                _, later = await manager.check_running_tasks(self.normal(92), "up")
+                waiters.append(asyncio.create_task(normal(92, later)))
+                self.assertEqual(list(manager.queued_up), [91, second, 92])
+            await self.upload(status, receipts, folder, scratch, batch, files)
+
+        with patch.object(controller, "upload_batch", side_effect=upload):
+            try:
+                self.assertTrue(await asyncio.wait_for(self.p.run_pipeline(self.qb, self.status, None), 5))
+            finally:
+                await asyncio.gather(*waiters, return_exceptions=True)
+        self.assertEqual(order, [0, 91, 1, 92, 2])
+        self.assertEqual(self.downloads, [0, 1, 2])
+        self.assertEqual(self.uploads, [0, 1, 2])
+        self.assertEqual(self.jobs.job["done"], [0, 1, 2])
+        self.assertEqual(self.jobs.job["completed_bytes"], 24)
+        self.assertEqual(self.jobs.job["status"], "completed")
+        self.assertIsNone(self.row)
+        self.assert_empty()
+
+    async def test_saved_next_recovered_even_after_opt_out(self):
+        from bot.helper.auto_cycle.recovery import local_checkpoint
+        config.Config.AUTO_CYCLE_PIPELINE = False
+        root = controller.folder_for(self.job)
+        folder = root / "payload-next"
+        folder.mkdir(parents=True)
+        entry = self.files[1]
+        (folder / entry["name"]).write_bytes(b"x"*8)
+        next_ = {"slot": "payload-next", "number": 2, "batch": [entry],
+                 "stage": "downloaded", "verified": local_checkpoint(root, folder, [entry])}
+        self.job.update(done=[0], completed_bytes=8, batch_number=1, pipeline_slot="payload", pipeline_next=next_)
+        self.jobs.job = deepcopy(self.job)
+        with patch.object(controller, "upload_batch", side_effect=self.upload):
+            self.assertFalse(await asyncio.wait_for(self.p.run_pipeline(self.qb, self.status, None), 3))
+        self.assertEqual(self.downloads, [])
+        self.assertEqual(self.uploads, [1])
+        self.assertEqual(self.jobs.job["done"], [0, 1])
+        self.assertEqual(self.jobs.job["pipeline_slot"], "payload")
+        self.assertIsNone(self.jobs.job["pipeline_next"])
+        self.assert_empty()
+
+    async def test_missing_prefetched_volume_redownloads_only_unfinished_file(self):
+        config.Config.AUTO_CYCLE_PIPELINE = False
+        next_ = {"slot": "payload-next", "number": 2, "batch": [self.files[1]],
+                 "stage": "downloaded", "verified": {"volume": "gone", "files": {}}}
+        self.job.update(done=[0], completed_bytes=8, batch_number=1,
+                        pipeline_slot="payload", pipeline_next=next_)
+        self.jobs.job = deepcopy(self.job)
+        with patch.object(controller, "upload_batch", side_effect=self.upload):
+            self.assertFalse(await asyncio.wait_for(self.p.run_pipeline(self.qb, self.status, None), 3))
+        self.assertEqual(self.downloads, [1])
+        self.assertEqual(self.uploads, [1])
+        self.assertEqual(self.jobs.job["done"], [0, 1])
+        self.assert_empty()
+
+    async def test_combined_slot_one_degrades_to_sequential(self):
+        config.Config.QUEUE_ALL = 1
+        async def upload(status, receipts, folder, scratch, batch, files):
+            await asyncio.sleep(0.001)
+            self.assertEqual(len(manager.non_queued_dl), 0)
+            self.assertEqual(len(manager.non_queued_up), 1)
+            await self.upload(status, receipts, folder, scratch, batch, files)
+        with patch.object(controller, "upload_batch", side_effect=upload):
+            self.assertTrue(await asyncio.wait_for(self.p.run_pipeline(self.qb, self.status, None), 4))
+        self.assertEqual(self.downloads, [0, 1, 2])
+        self.assertEqual(self.uploads, [0, 1, 2])
+        self.assert_empty()
+
+    async def test_prefetch_space_failure_does_not_cancel_current_upload(self):
+        original = self.p.choose_batch
+        def choose(status, files, excluded, piece):
+            if getattr(status, "pipeline_parent", None):
+                return []
+            return original(status, files, excluded, piece)
+        async def upload(status, receipts, folder, scratch, batch, files):
+            await asyncio.sleep(0.002)
+            await self.upload(status, receipts, folder, scratch, batch, files)
+        with patch.object(self.p, "choose_batch", side_effect=choose), \
+             patch.object(controller, "upload_batch", side_effect=upload):
+            self.assertTrue(await asyncio.wait_for(self.p.run_pipeline(self.qb, self.status, None), 4))
+        self.assertEqual(self.downloads, [0, 1, 2])
+        self.assertEqual(self.uploads, [0, 1, 2])
+        self.assert_empty()
+
+    async def test_pause_retains_partial_successor(self):
+        started = asyncio.Event()
+        async def download(qb, status, row, files, batch, folder, piece):
+            if batch[0]["index"] == 1:
+                (folder / batch[0]["name"]).write_bytes(b"x")
+                started.set()
+                await asyncio.Event().wait()
+            await self.write_files(qb, status, row, files, batch, folder, piece)
+
+        async def upload(status, receipts, folder, scratch, batch, files):
+            await asyncio.wait_for(started.wait(), 2)
+            self.jobs.job["pause_requested"] = True
+            await self.upload(status, receipts, folder, scratch, batch, files)
+
+        with patch.object(controller, "download", side_effect=download), \
+             patch.object(controller, "upload_batch", side_effect=upload):
+            self.assertTrue(await asyncio.wait_for(self.p.run_pipeline(self.qb, self.status, None), 4))
+        self.assertEqual(self.jobs.job["status"], "paused")
+        self.assertEqual(self.jobs.job["done"], [0])
+        next_ = self.jobs.job["pipeline_next"]
+        self.assertEqual(next_["batch"][0]["index"], 1)
+        self.assertIsNone(next_["verified"])
+        self.assertTrue((controller.folder_for(self.job) / "payload-next" / "1.bin").exists())
+        self.assertIsNone(self.row)
+        self.assert_empty()
+
+    async def test_upload_failure_cancels_prefetch_and_keeps_both_checkpoints(self):
+        started = asyncio.Event()
+        async def download(qb, status, row, files, batch, folder, piece):
+            if batch[0]["index"] == 1:
+                started.set()
+                await asyncio.Event().wait()
+            await self.write_files(qb, status, row, files, batch, folder, piece)
+        async def upload(*args):
+            await asyncio.wait_for(started.wait(), 2)
+            raise RuntimeError("injected uploader failure")
+        with patch.object(controller, "download", side_effect=download), \
+             patch.object(controller, "upload_batch", side_effect=upload):
+            with self.assertRaisesRegex(RuntimeError, "injected uploader failure"):
+                await asyncio.wait_for(self.p.run_pipeline(self.qb, self.status, None), 4)
+        self.assertEqual(self.jobs.job["batch"][0]["index"], 0)
+        self.assertTrue(self.jobs.job["verified"])
+        self.assertEqual(self.jobs.job["pipeline_next"]["batch"][0]["index"], 1)
+        self.assertEqual(self.jobs.job["done"], [])
+        self.assertIsNone(self.row)
+        self.assert_empty()
 
 
 if __name__=="__main__":

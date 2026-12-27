@@ -82,6 +82,7 @@ DEFAULT_VALUES = {
     "MULTI_LIMIT": 100,
     "BULK_LIMIT": 500,
     "QUEUE_FCFS": False,
+    "AUTO_CYCLE_PIPELINE": False,
     "QUEUE_ALL": 0,
     "QUEUE_DOWNLOAD": 0,
     "QUEUE_UPLOAD": 0,
@@ -467,9 +468,9 @@ async def apply_variable(pre_message, key, value):
             except ValueError as exc:
                 await send_message(message, escape(str(exc)))
                 return await update_buttons(pre_message, "var")
-    elif key == "QUEUE_FCFS":
+    elif key in ("QUEUE_FCFS", "AUTO_CYCLE_PIPELINE"):
         if value.strip().lower() not in ("true", "false"):
-            await send_message(message, "Enter True or False for QUEUE_FCFS.")
+            await send_message(message, f"Enter True or False for {key}.")
             return await update_buttons(pre_message, "var")
         value = value.strip().lower() == "true"
     elif key in ("MULTI_LIMIT", "BULK_LIMIT"):
@@ -578,7 +579,7 @@ async def apply_variable(pre_message, key, value):
     await database.update_config({key: Config.get(key)})
     if key in ["SEARCH_PLUGINS", "SEARCH_API_LINK"]:
         await initiate_search_tools()
-    elif key in ["QUEUE_ALL", "QUEUE_DOWNLOAD", "QUEUE_UPLOAD", "QUEUE_FCFS"]:
+    elif key in ["QUEUE_ALL", "QUEUE_DOWNLOAD", "QUEUE_UPLOAD", "QUEUE_FCFS", "AUTO_CYCLE_PIPELINE"]:
         await start_from_queued()
     elif key in [
         "RCLONE_SERVE_URL",
@@ -1072,7 +1073,7 @@ async def edit_bot_settings(client, query):
         await update_buttons(message, data[2], "detail")
         if data[2] in ["SEARCH_PLUGINS", "SEARCH_API_LINK"]:
             await initiate_search_tools()
-        elif data[2] in ["QUEUE_ALL", "QUEUE_DOWNLOAD", "QUEUE_UPLOAD", "QUEUE_FCFS"]:
+        elif data[2] in ["QUEUE_ALL", "QUEUE_DOWNLOAD", "QUEUE_UPLOAD", "QUEUE_FCFS", "AUTO_CYCLE_PIPELINE"]:
             await start_from_queued()
         elif data[2] == "RSS_DELAY":
             add_job()

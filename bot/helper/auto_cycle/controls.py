@@ -113,6 +113,11 @@ def overview(job):
            f"├ <b>BATCH</b> <code>{batch_label}</code>\n"
            f"├ <b>RETRIES</b> <code>{job.get('retry_count', 0)}</code>\n"
            f"└ <b>CHECKPOINT</b> <code>{stamp(job.get('checkpoint_at'))}</code>")
+    if active and (detail := active.pipeline_text()):
+        msg += f"\n\n<b>NEXT BATCH:</b> <code>{safe(detail, 250)}</code>"
+    elif job.get("pipeline_next"):
+        next_ = job["pipeline_next"]
+        msg += f"\n\n<b>NEXT BATCH:</b> <code>#{next_['number']} · {safe(next_.get('stage', 'planned'))}</code>"
     if state in cycle.RUNNABLE_STATES and job.get("pause_requested"):
         msg += "\n\nPause requested. The current batch will finish safely."
     return msg

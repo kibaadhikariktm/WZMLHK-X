@@ -155,6 +155,17 @@ class MenuFlow(unittest.IsolatedAsyncioTestCase):
         await env["edit_bot_settings"](None, q)
         self.assertFalse(cfg.QUEUE_FCFS)
 
+    async def test_pipeline_defaults_off_and_toggle_persists(self):
+        cfg, env = self.setup_flow()
+        self.assertFalse(cfg.AUTO_CYCLE_PIPELINE)
+        await env["edit_bot_settings"](None, self.query("toggle AUTO_CYCLE_PIPELINE"))
+        self.assertTrue(cfg.AUTO_CYCLE_PIPELINE)
+        env["database"].update_config.assert_awaited_once_with({"AUTO_CYCLE_PIPELINE": True})
+        env["start_from_queued"].assert_awaited_once()
+        await env["edit_bot_settings"](None, self.query("resetvar AUTO_CYCLE_PIPELINE"))
+        self.assertFalse(cfg.AUTO_CYCLE_PIPELINE)
+        self.assertEqual(env["database"].update_config.await_args.args[0], {"AUTO_CYCLE_PIPELINE": False})
+
     async def test_reset_restores_boolean_and_queue(self):
         cfg, env = self.setup_flow()
         cfg.QUEUE_FCFS = True

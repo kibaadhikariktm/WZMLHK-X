@@ -109,13 +109,17 @@ def overview(job):
         batch_label = f"#{job['batch_number']} finished"
     msg = (heading(job) + f"├ <b>STATE</b> {safe(phase)}\n"
            f"├ <b>DATA</b> <code>{size(done)} / {size(total)} · {progress}</code>\n"
-           f"├ <b>FILES</b> <code>{len(job.get('done', []))}/{job.get('total_files') or '?'}</code>\n"
-           f"├ <b>BATCH</b> <code>{batch_label}</code>\n"
-           f"├ <b>RETRIES</b> <code>{job.get('retry_count', 0)}</code>\n"
-           f"└ <b>CHECKPOINT</b> <code>{stamp(job.get('checkpoint_at'))}</code>")
-    if active and (detail := active.pipeline_text()):
-        msg += f"\n\n<b>NEXT BATCH:</b> <code>{safe(detail, 250)}</code>"
-    elif job.get("pipeline_next"):
+           f"├ <b>FILES</b> <code>{len(job.get('done', []))}/{job.get('total_files') or '?'}</code>\n")
+    pipeline = active.pipeline_status_rows() if active else None
+    if pipeline:
+        # Share the /status stage snapshot rather than show one active batch.
+        for label, value in pipeline:
+            msg += f"├ <b>{safe(label)}</b> <code>{safe(value, 300)}</code>\n"
+    else:
+        msg += f"├ <b>BATCH</b> <code>{batch_label}</code>\n"
+    msg += (f"├ <b>RETRIES</b> <code>{job.get('retry_count', 0)}</code>\n"
+            f"└ <b>CHECKPOINT</b> <code>{stamp(job.get('checkpoint_at'))}</code>")
+    if not pipeline and job.get("pipeline_next"):
         next_ = job["pipeline_next"]
         msg += f"\n\n<b>NEXT BATCH:</b> <code>#{next_['number']} · {safe(next_.get('stage', 'planned'))}</code>"
     if state in cycle.RUNNABLE_STATES and job.get("pause_requested"):

@@ -387,26 +387,137 @@ class CycleStatus:
                 f"{get_readable_file_size(current)} / {get_readable_file_size(total)}"
                 + (" · Pause requested" if self.job.get("pause_requested") else ""))
 
-    def pipeline_text(self):
-        view = getattr(self, "prefetch_status", None)
+    def pipeline_status_snapshot(self):
+        """Describe both independent stages using their *actual* queue tickets.
+
+        A prefetched UP ticket is not an active upload until promotion. Never
+        infer an active transfer just from a persisted batch or stale phase.
+        These are display-only reads; no MongoDB/qB calls per status refresh.
+        """
         next_ = self.job.get("pipeline_next")
-        if view is not None:
+        child = getattr(self, "prefetch_status", None)
+        if not (getattr(self, "pipeline_queue_ids", ()) or next_ or child):
+            return None
+
+        def mid_of(view):
+            return getattr(view, "queue_mid", view.mid)
+
+        def position(mid, waiting):
+            return next((i for i, key in enumerate(waiting, 1) if key == mid), None)
+
+        def batch_line(view, kind, state, *, ready=False):
+            batch = view.job.get("batch", [])
+            number = view.job.get("batch_number", 0)
+            if not batch and view is self:
+                number += 1
+            label = f"#{number or 1} · {state}"
+            if not batch:
+                return label
+            total = sum(f["size"] for f in batch)
+            if kind == "dl" and ready:
+                current = total
+            else:
+                confirmed = set(view.job.get("done", []))
+                current = sum(f["size"] for f in batch if f["index"] in confirmed)
+            percent = f" · {100 * current / total:.1f}%" if total else ""
+            return f"{label} · {get_readable_file_size(current)} / {get_readable_file_size(total)}{percent}"
+
+        def transfer(view, *, final=False):
             current, total = view.batch_values()
-            state = view.status()
-            if state == MirrorStatus.STATUS_QUEUEUP and next_ and next_.get("verified"):
-                state = "Ready"
-            detail = f"#{view.job.get('batch_number', '?')} · {state} · {get_readable_file_size(current)} / {get_readable_file_size(total)}"
-            if state == MirrorStatus.STATUS_DOWNLOAD:
-                detail += f" · {view.speed()}"
-            if view.queue_mid in queued_up:
-                position = next((i for i, key in enumerate(queued_up, 1) if key == view.queue_mid), None)
-                if position:
-                    detail += f" · UL queue #{position}"
-            return detail
-        if next_:
-            total = sum(f["size"] for f in next_.get("batch", []))
-            return f"#{next_['number']} · Saved ({next_.get('stage', 'planned')}) · {get_readable_file_size(total)}"
-        return ""
+            progress = f"{100 * current / total:.1f}%" if total else "—"
+            return {
+                "batch": view.job.get("batch_number") or 1,
+                "final": final,
+                "progress": progress,
+                "data": f"{get_readable_file_size(current)} / {get_readable_file_size(total)}",
+                "speed": view.speed(),
+                "eta": view.eta(),
+            }
+
+        def saved_text(doc):
+            total = sum(f["size"] for f in doc.get("batch", []))
+            return f"#{doc['number']} · Saved ({doc.get('stage', 'planned')}) · {get_readable_file_size(total)}"
+
+        # batch_number is persisted when the current batch is planned or
+        # promoted. Count it only after all of its entries are confirmed
+        # delivered; an empty current batch means the previous one finished.
+        batch = self.job.get("batch", [])
+        number = self.job.get("batch_number") or int(bool(batch))
+        confirmed = set(self.job.get("done", []))
+        batch_finished = bool(batch) and all(f["index"] in confirmed for f in batch)
+        completed = max(0, number - int(bool(batch) and not batch_finished))
+        rows = []
+        # Only the verified eligible-file count can establish that this is
+        # the final upload. A dynamic batch size or byte estimate cannot.
+        total_files = self.job.get("total_files") or 0
+        final_upload = bool(
+            batch and not batch_finished and self.job.get("manifest")
+            and total_files and not next_ and child is None
+            and len(confirmed | {f["index"] for f in batch}) == total_files
+        )
+
+        mid = mid_of(self)
+        phase = self.phase
+        # Only display the actual live transfer metrics. Pending stages still
+        # get a short queue/preparation label instead of an idle speed row.
+        if mid in non_queued_up and batch:
+            if not batch_finished:
+                if phase == MirrorStatus.STATUS_UPLOAD:
+                    rows.append(("UPLOAD", transfer(self, final=final_upload)))
+                else:
+                    rows.append(("UL STATE", batch_line(self, "up", f"Preparing ({phase})")))
+        elif mid in queued_up and batch and not batch_finished:
+            rows.append(("UL QUEUE", batch_line(self, "up", f"Queued · #{position(mid, queued_up)}")))
+        elif mid in non_queued_dl:
+            if phase == MirrorStatus.STATUS_DOWNLOAD:
+                rows.append(("DOWNLOAD", transfer(self)))
+            else:
+                rows.append(("DL STATE", batch_line(self, "dl", f"Preparing ({phase})")))
+        elif mid in queued_dl:
+            rows.append(("DL QUEUE", batch_line(self, "dl", f"Queued · #{position(mid, queued_dl)}")))
+        elif batch and not batch_finished:
+            kind = "up" if self.job.get("stage") in ("downloaded", "uploading") else "dl"
+            rows.append(("BATCH STATE", batch_line(self, kind, "Saved checkpoint")))
+
+        if child is not None:
+            mid = mid_of(child)
+            if mid in non_queued_dl:
+                if child.phase == MirrorStatus.STATUS_DOWNLOAD:
+                    rows.append(("DOWNLOAD", transfer(child)))
+                else:
+                    rows.append(("DL STATE", batch_line(child, "dl", f"Preparing ({child.phase})")))
+            elif mid in queued_dl:
+                rows.append(("DL QUEUE", batch_line(child, "dl", f"Queued · #{position(mid, queued_dl)}")))
+            elif mid in queued_up or mid in non_queued_up:
+                pos = position(mid, queued_up)
+                ready = f"Ready · UL queue #{pos}" if pos is not None else "Ready · starting"
+                rows.append(("NEXT BATCH", batch_line(child, "dl", ready, ready=True)))
+            elif next_:
+                rows.append(("NEXT BATCH", saved_text(next_)))
+        elif next_:
+            rows.append(("NEXT BATCH", saved_text(next_)))
+
+        if self.job.get("pause_requested"):
+            rows.append(("STATE", "Pause requested"))
+        return {"completed_batches": completed, "rows": rows}
+
+    def pipeline_status_rows(self):
+        """Compact text rows for the private AutoCycle details panel."""
+        snapshot = self.pipeline_status_snapshot()
+        if snapshot is None:
+            return None
+        rows = [("BATCHES", f"{snapshot['completed_batches']} uploaded")]
+        for label, value in snapshot["rows"]:
+            if isinstance(value, dict):
+                direction = "UL" if label == "UPLOAD" else "DL"
+                state = "Uploading" if label == "UPLOAD" else "Downloading"
+                final = " · Final" if value["final"] else ""
+                rows.append((f"{direction} BATCH",
+                             f"#{value['batch']} · {state}{final} · {value['data']} · {value['progress']}"))
+                rows.append((label, f"{value['speed']} · ETA {value['eta']}"))
+            else:
+                rows.append((label, value))
+        return rows
 
     def progress(self):
         return f"{100 * self.job['completed_bytes'] / max(1, self.job['total_bytes']):.1f}%"

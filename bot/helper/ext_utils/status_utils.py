@@ -348,11 +348,15 @@ async def render_status_task(task, index, status, compact=False):
         msg += f"\n├ <b>Sub Name</b>  <code>{escape(short_status_text(task.listener.subname, 256))}</code>"
     elapsed = time() - task.listener.message.date.timestamp()
 
+    is_cycle = callable(getattr(task, "cycle_files", None))
+    pipeline_snapshot = getattr(task, "pipeline_status_snapshot", None) if is_cycle else None
+    pipeline = pipeline_snapshot() if callable(pipeline_snapshot) else None
+
     queue_mid = task.listener.mid
     if callable(getattr(task, "status_queue_mid", None)):
         queue_mid = task.status_queue_mid()
     queue_line = status_queue_line(queue_mid, tstatus)
-    if not queue_line and getattr(Config, "QUEUE_FCFS", False):
+    if pipeline is None and not queue_line and getattr(Config, "QUEUE_FCFS", False):
         from .task_manager import queue_position
         position = queue_position(queue_mid)
         if position:
@@ -360,18 +364,43 @@ async def render_status_task(task, index, status, compact=False):
     batch = getattr(task.listener, "batch", None)
     if batch is not None:
         msg += f"\n├ <b>{batch.doc['kind'].title()}</b>  {len(batch.doc['results'])}/{len(batch.items)} processed"
-    if callable(getattr(task, "cycle_files", None)):
+    if is_cycle:
         progress = task.progress()
         msg += f"\n├ <code>{get_progress_bar_string(progress, '▰')}</code> <b>{escape(str(progress))}</b>"
-        msg += f"\n├ <b>DATA</b>  <code>{escape(str(task.processed_bytes()))} / {escape(str(task.size()))}</code>"
-        msg += f"\n├ <b>FILES</b>  <code>{escape(str(task.cycle_files()))}</code>"
-        msg += f"\n├ <b>BATCH</b>  <code>{escape(str(task.batch_text()))}</code>"
-        pipeline = getattr(task, "pipeline_text", None)
-        if callable(pipeline) and (detail := pipeline()):
-            msg += f"\n├ <b>NEXT BATCH</b> <code>{escape(str(detail))}</code>"
-        active = tstatus in (MirrorStatus.STATUS_DOWNLOAD, MirrorStatus.STATUS_UPLOAD)
-        msg += queue_line or f"\n├ <b>{escape(str(tstatus).upper())}</b> │ <code>{escape(str(task.speed() if active else '—'))}</code>"
-        msg += status_timing_line(task.eta(), elapsed)
+        data = f"{escape(str(task.processed_bytes()))} / {escape(str(task.size()))}"
+        files = escape(str(task.cycle_files()))
+        if pipeline is not None:
+            msg += f"\n├ <b>DELIVERED</b> <code>{data}</code>"
+            msg += (f"\n├ <b>FILES</b> <code>{files}</code> · <b>BATCHES</b> "
+                    f"<code>{pipeline['completed_batches']} done</code>")
+            previous_live = False
+            for label, value in pipeline["rows"]:
+                live = isinstance(value, dict)
+                if live or previous_live:
+                    msg += "\n│"
+                if live:
+                    final = " · Final" if value["final"] else ""
+                    pct = escape(str(value["progress"]))
+                    bar = get_progress_bar_string(value["progress"], "▰")
+                    msg += (f"\n├ <b>{escape(label)}</b> · <code>Batch #{value['batch']}{final}</code>"
+                            f"\n│ <code>{bar}</code> <code>{pct}</code>"
+                            f"\n│ <code>{escape(str(value['data']))}</code>"
+                            f"\n│ <code>{escape(str(value['speed']))}</code> · <b>ETA</b> "
+                            f"<code>{escape(str(value['eta']))}</code>")
+                else:
+                    msg += f"\n├ <b>{escape(label)}</b>  <code>{escape(str(value))}</code>"
+                previous_live = live
+            if previous_live:
+                msg += "\n│"
+            # Each live stage has its own ETA, never an estimated job ETA.
+            msg += f"\n├ <b>RUN</b> <code>{status_duration(elapsed)}</code>"
+        else:
+            msg += f"\n├ <b>DATA</b>  <code>{data}</code>"
+            msg += f"\n├ <b>FILES</b>  <code>{files}</code>"
+            msg += f"\n├ <b>BATCH</b>  <code>{escape(str(task.batch_text()))}</code>"
+            active = tstatus in (MirrorStatus.STATUS_DOWNLOAD, MirrorStatus.STATUS_UPLOAD)
+            msg += queue_line or f"\n├ <b>{escape(str(tstatus).upper())}</b> │ <code>{escape(str(task.speed() if active else '—'))}</code>"
+            msg += status_timing_line(task.eta(), elapsed)
     elif tstatus == MirrorStatus.STATUS_SELECTION:
         selection = getattr(task.listener, "selection_session", None)
         msg += f"\n├ <b>Status</b>  <b>{tstatus}</b>"
@@ -423,8 +452,8 @@ async def render_status_task(task, index, status, compact=False):
             msg += f"\n├ <b>Status</b>  <b>{escape(str(tstatus))}</b>"
         msg += f"\n├ <b>RUN</b>  <code>{status_duration(elapsed)}</code>"
     msg += f"\n├ <b>MODE</b>  {escape(str(task.listener.mode[0]))} → {escape(str(task.listener.mode[1]))}"
-    if callable(getattr(task, "cycle_files", None)):
-        msg += " · #AutoCycle"
+    if is_cycle:
+        msg += " · #Pipeline" if pipeline is not None else " · #AutoCycle"
     msg += f"\n├ <b>Task By {task.listener.message.from_user.mention(style='html')}</b> · #ID{task.listener.message.from_user.id}"
     if task.listener.is_super_chat:
         msg += f" [<a href='{task.listener.message.link}'>Link</a>]"

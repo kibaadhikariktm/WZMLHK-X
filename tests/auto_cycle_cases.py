@@ -1288,7 +1288,7 @@ class StatusAndNetworkTests(unittest.IsolatedAsyncioTestCase):
                      resource_snapshot=AsyncMock(return_value=(20,40,1024,25)),DOWNLOAD_DIR=".",
                      bot_start_time=time()-60, SIZE_UNITS=["B","KB"])
             load_functions("bot/helper/ext_utils/status_utils.py",
-                {"get_readable_message","stats_footer","get_readable_time","get_readable_file_size",
+                {"MirrorStatus","get_readable_message","stats_footer","get_readable_time","get_readable_file_size",
                  "get_progress_bar_string","status_units","short_status_text","compact_status_task",
                  "render_status_task", "status_header", "status_monitor", "status_queue_line",
                  "status_time_seconds", "status_duration", "status_timing_line"},env)
@@ -1312,6 +1312,193 @@ class StatusAndNetworkTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("20/s",msg)
             self.assertIn("DL 00 · UL 00 · Q 01",msg)
             self.assertIn("<b>QUEUED UL</b> │ Position 1",msg)
+
+            # An Auto Cycle transfer has two separate tickets but one task card.
+            child = controller.CycleStatus(dict(job, batch=[dict(index=2, size=100)],
+                                                batch_number=3), FakeJobs(job))
+            cycle.queue_mid = cycle.mid - (1 << 64)
+            child.queue_mid = cycle.mid - (2 << 64)
+            cycle.pipeline_queue_ids = (cycle.queue_mid, child.queue_mid)
+            cycle.prefetch_status = child
+            cycle.phase = "Upload"
+            cycle.last_update = controller.monotonic()
+            child.phase = "Download"
+            child.dlspeed = 10
+            child.batch_downloaded = 40
+            env["queued_up"].clear()
+            env["non_queued_up"].add(cycle.queue_mid)
+            env["non_queued_dl"].add(child.queue_mid)
+
+            with patch.multiple(controller, get_readable_time=env["get_readable_time"],
+                                non_queued_up=env["non_queued_up"], non_queued_dl=env["non_queued_dl"],
+                                queued_up=env["queued_up"], queued_dl=env["queued_dl"]):
+                msg, _ = await env["get_readable_message"](1, False)
+                self.assertIn("DL 01 · UL 01 · Q 00", msg)
+                self.assertIn("DL 01 · UL 01 · Q 00", env["status_header"](12))
+                self.assertIn("<b>FILES</b> <code>1/5</code> · <b>BATCHES</b> <code>1 done</code>", msg)
+                self.assertIn("<b>DELIVERED</b> <code>100 / 500</code>", msg)
+                self.assertIn("<b>UPLOAD</b> · <code>Batch #2</code>\n│ <code>▰▰▰▰▰▰▱▱▱▱</code> <code>66.7%</code>\n│ <code>200 / 300</code>", msg)
+                self.assertIn("<b>DOWNLOAD</b> · <code>Batch #3</code>\n│ <code>▰▰▰▰▱▱▱▱▱▱</code> <code>40.0%</code>\n│ <code>40 / 100</code>", msg)
+                self.assertIn("<code>20/s</code> · <b>ETA</b> <code>10s</code>", msg)
+                self.assertIn("<code>10/s</code> · <b>ETA</b> <code>6s</code>", msg)
+                self.assertIn("#Pipeline", msg)
+                self.assertNotIn("#AutoCycle", msg)
+                self.assertNotIn("Final", msg)
+
+                # Ensure both themes style the real expanded card, without
+                # changing its dynamic data or introducing another logo.
+                import runpy
+                panel = runpy.run_path(str(ROOT / "bot/helper/telegram_helper/panel_theme.py"))
+                for theme in ("ghost", "black_ops"):
+                    with patch.dict(env, render_panel=panel["render_panel"],
+                                    normalize_theme=panel["normalize_theme"]):
+                        env["Config"].BOT_THEME = theme
+                        styled, _ = await env["get_readable_message"](1, False)
+                    self.assertIn("<code>Batch #2</code>", styled)
+                    self.assertIn("<code>Batch #3</code>", styled)
+                    self.assertIn("<code>66.7%</code>", styled)
+                    self.assertIn("<code>40.0%</code>", styled)
+                    self.assertIn("<code>20/s</code>", styled)
+                    self.assertIn("<code>10/s</code>", styled)
+                    self.assertIn("ᴜᴘʟᴏᴀᴅ" if theme == "ghost" else "<code>UPLOAD</code> ::", styled)
+                    self.assertIn("ᴇᴛᴀ" if theme == "ghost" else "<code>ETA</code> ::", styled)
+                    self.assertLess(env["status_units"](styled), 3900)
+                self.assertIn(("UL BATCH", "#2 · Uploading · 200 / 300 · 66.7%"),
+                              cycle.pipeline_status_rows())
+                self.assertNotIn("NEXT BATCH", msg)
+
+                # Mixed /status: one pipeline card plus ordinary download
+                # and upload queue cards, with actual slot counters.
+                def ordinary(mid, title, status):
+                    listener = types.SimpleNamespace(
+                        mid=mid, user_id=99, subname="", is_super_chat=False,
+                        message=types.SimpleNamespace(date=cycle.listener.message.date,
+                            from_user=types.SimpleNamespace(id=99, mention=lambda **_: "Other")),
+                        progress=True, is_torrent=True, is_qbit=True, mode=("#qBit", "#Leech"))
+                    return types.SimpleNamespace(
+                        name=lambda: title, status=lambda: status, listener=listener,
+                        progress=lambda: "50%", processed_bytes=lambda: "2GB",
+                        size=lambda: "4GB", speed=lambda: "10MB/s", eta=lambda: "20s",
+                        seeders_num=lambda: 10, leechers_num=lambda: 5,
+                        gid=lambda: str(mid).zfill(8))
+                normal_dl = ordinary(101, "Ordinary download", "Download")
+                normal_up = ordinary(102, "Waiting upload", "QueueUp")
+                env["task_dict"].update({101: normal_dl, 102: normal_up})
+                env["non_queued_dl"].add(101)
+                env["queued_up"][102] = object()
+                env["get_specific_tasks"].return_value = [cycle, normal_dl, normal_up]
+                mixed, _ = await env["get_readable_message"](1, False)
+                self.assertIn("DL 02 · UL 01 · Q 01", mixed)
+                self.assertIn("Ordinary download", mixed)
+                self.assertIn("Waiting upload", mixed)
+                self.assertIn("<b>DATA</b>  <code>2GB / 4GB</code>", mixed)
+                self.assertIn("<b>QUEUED UL</b> │ Position 1", mixed)
+                self.assertEqual(mixed.count("#Pipeline"), 1)
+                self.assertEqual(mixed.count("<b>DELIVERED</b>"), 1)
+                self.assertLess(env["status_units"](mixed), 3900)
+                env["non_queued_dl"].discard(101)
+                env["queued_up"].pop(102)
+                env["task_dict"].pop(101)
+                env["task_dict"].pop(102)
+                env["get_specific_tasks"].return_value = [cycle]
+
+                # A downloaded successor waits in the upload queue, not a second UL.
+                child.phase = "QueueUp"
+                env["non_queued_dl"].clear()
+                env["queued_up"][child.queue_mid] = object()
+                msg, _ = await env["get_readable_message"](1, False)
+                self.assertIn("DL 00 · UL 01 · Q 01", msg)
+                self.assertIn("<b>NEXT BATCH</b>  <code>#3 · Ready · UL queue #1 · 100 / 100 · 100.0%</code>", msg)
+                self.assertNotIn("<b>DOWNLOAD</b>", msg)
+                self.assertNotIn("<b>DL BATCH</b>", msg)
+                self.assertIn("<b>FILES</b> <code>1/5</code> · <b>BATCHES</b> <code>1 done</code>", msg)
+                self.assertNotIn("10/s", msg)
+
+                # The reported case: the first upload has finished while the
+                # successor is still downloading. No phantom upload.
+                env["queued_up"].clear()
+                env["non_queued_up"].clear()
+                env["non_queued_dl"].add(child.queue_mid)
+                cycle.job["batch"] = []
+                cycle.phase = controller.MirrorStatus.STATUS_PAUSED
+                child.phase = "Download"
+                msg, _ = await env["get_readable_message"](1, False)
+                self.assertIn("DL 01 · UL 00 · Q 00", msg)
+                self.assertIn("<b>BATCHES</b> <code>2 done</code>", msg)
+                self.assertNotIn("<b>UL BATCH</b>", msg)
+                self.assertNotIn("<b>UPLOAD</b>", msg)
+                self.assertIn("<b>DOWNLOAD</b> · <code>Batch #3</code>\n│ <code>▰▰▰▰▱▱▱▱▱▱</code> <code>40.0%</code>\n│ <code>40 / 100</code>", msg)
+                self.assertEqual(msg.count("10/s"), 1)
+                self.assertNotIn("20/s", msg)
+
+                # Last upload was committed, but its ticket may still be
+                # active during cleanup. Do not display stale upload metrics.
+                cycle.job["batch"] = [dict(index=1, size=200)]
+                cycle.job["done"] = [0, 1]
+                cycle.phase = "Upload"
+                env["non_queued_up"].add(cycle.queue_mid)
+                msg, _ = await env["get_readable_message"](1, False)
+                self.assertIn("<b>BATCHES</b> <code>2 done</code>", msg)
+                self.assertNotIn("<b>UPLOAD</b>", msg)
+                self.assertNotIn("<b>UL BATCH</b>", msg)
+
+                # After promotion or restart, don't count a planned batch as
+                # complete. Keep its queue state visible without a speed row.
+                cycle.prefetch_status = None
+                cycle.job["batch"] = [dict(index=2, size=100)]
+                cycle.job["batch_number"] = 3
+                cycle.queue_mid = child.queue_mid
+                cycle.phase = "QueueUp"
+                env["non_queued_dl"].clear()
+                env["non_queued_up"].clear()
+                env["queued_up"][cycle.queue_mid] = object()
+                msg, _ = await env["get_readable_message"](1, False)
+                self.assertIn("<b>BATCHES</b> <code>2 done</code>", msg)
+                self.assertIn("<b>UL QUEUE</b>  <code>#3 · Queued · #1", msg)
+                self.assertNotIn("<b>UPLOAD</b>", msg)
+                self.assertNotIn("<b>DOWNLOAD</b>", msg)
+
+                # First batch not yet selected or delivered.
+                cycle.job["batch"] = []
+                cycle.job.pop("batch_number")
+                cycle.job["done"] = []
+                cycle.phase = controller.MirrorStatus.STATUS_METADATA
+                env["queued_up"].clear()
+                env["non_queued_dl"].add(cycle.queue_mid)
+                msg, _ = await env["get_readable_message"](1, False)
+                self.assertIn("<b>BATCHES</b> <code>0 done</code>", msg)
+                self.assertIn("<b>DL STATE</b>  <code>#1 · Preparing (Metadata)</code>", msg)
+                self.assertNotIn("<b>UPLOAD</b>", msg)
+                self.assertNotIn("<b>DOWNLOAD</b>", msg)
+
+                # The final upload is proven by the verified manifest's
+                # eligible file count, not by guessing from the batch number.
+                cycle.job.update(batch=[dict(index=4, size=100)], batch_number=5,
+                                 done=[0, 1, 2, 3], completed_bytes=400, total_files=5,
+                                 manifest="verified")
+                cycle.phase = "Upload"
+                cycle.source_size = cycle.payload_size = 100
+                cycle.part_offset = 0
+                cycle.current_bytes = 30
+                cycle.upload_rate = 20
+                cycle.last_update = controller.monotonic()
+                env["non_queued_dl"].clear()
+                env["non_queued_up"].add(cycle.queue_mid)
+                msg, _ = await env["get_readable_message"](1, False)
+                self.assertIn("DL 00 · UL 01 · Q 00", msg)
+                self.assertIn("<b>DELIVERED</b> <code>400 / 500</code>", msg)
+                self.assertIn("<b>FILES</b> <code>4/5</code> · <b>BATCHES</b> <code>4 done</code>", msg)
+                self.assertIn("<b>UPLOAD</b> · <code>Batch #5 · Final</code>\n│ <code>▰▰▰▱▱▱▱▱▱▱</code> <code>30.0%</code>", msg)
+                self.assertNotIn("<b>DOWNLOAD</b>", msg)
+                self.assertTrue(any("Final" in value for _, value in cycle.pipeline_status_rows()))
+                cycle.job.pop("manifest")
+                msg, _ = await env["get_readable_message"](1, False)
+                self.assertIn("<b>UPLOAD</b> · <code>Batch #5</code>", msg)
+                self.assertNotIn("Final", msg)
+                cycle.job["manifest"] = "verified"
+                cycle.job["total_files"] = 6
+                msg, _ = await env["get_readable_message"](1, False)
+                self.assertNotIn("Final", msg)
 
     async def test_cgroup_v1_and_v2(self):
         mod=self.module("resources","bot/helper/ext_utils/resource_stats.py")

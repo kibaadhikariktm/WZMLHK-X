@@ -51,7 +51,7 @@ DB_DEADLINE = 8
 LEASE_MARGIN = 5
 NOTICE_TIMEOUT = 8
 METADATA_ATTEMPTS = 3
-PENDING_STATES = ("queued", "running", "waiting", "review")
+PENDING_STATES = ("queued", "running", "waiting", "review", "paused")
 RUNNABLE_STATES = ("queued", "running", "waiting")
 TERMINAL_STATES = ("cancelled", "completed", "failed")
 
@@ -372,10 +372,11 @@ class CycleStatus:
 
     def batch_text(self):
         if not self.job.get("batch"):
-            return "—"
+            return "Paused" if self.job.get("status") == "paused" else "—"
         current, total = self.batch_values()
         return (f"#{self.job.get('batch_number', 1)} · "
-                f"{get_readable_file_size(current)} / {get_readable_file_size(total)}")
+                f"{get_readable_file_size(current)} / {get_readable_file_size(total)}"
+                + (" · Pause requested" if self.job.get("pause_requested") else ""))
 
     def progress(self):
         return f"{100 * self.job['completed_bytes'] / max(1, self.job['total_bytes']):.1f}%"
@@ -472,6 +473,7 @@ async def check_cancel(status):
 
 
 async def save(cycle, **fields):
+    fields["checkpoint_at"] = time()
     if cycle.guard:
         await cycle.guard.verify()
     result = await cycle.jobs.update_one(
@@ -485,15 +487,45 @@ async def save(cycle, **fields):
     cycle.job.update(fields)
 
 
+async def pause_at_boundary(status):
+    """Pause only before a new batch, never cancel a live upload or download."""
+    if status.job.get("batch") or (status.job.get("manifest") and
+                                   len(status.job["done"]) == status.job["total_files"]):
+        return False
+    await check_cancel(status)
+    row = await asyncio.wait_for(status.jobs.find_one({"_id": status.gid()}, {"pause_requested": 1}), DB_DEADLINE)
+    if not row or not row.get("pause_requested"):
+        status.job["pause_requested"] = False
+        return False
+    now = time()
+    result = await status.jobs.update_one(
+        {"_id": status.gid(), "status": {"$in": list(RUNNABLE_STATES)},
+         "pause_requested": True, **owned_filter(status)},
+        {"$set": {"status": "paused", "pause_requested": False,
+                  "checkpoint_at": now}},
+    )
+    if not result.matched_count:
+        # A simultaneous resume may have withdrawn the request. Never pause
+        # based on a stale read; a lost lease is handled by check_cancel.
+        await check_cancel(status)
+        return False
+    status.job.update(status="paused", pause_requested=False, checkpoint_at=now)
+    status.phase = MirrorStatus.STATUS_PAUSED
+    await publish_progress(status)
+    return True
+
+
 async def commit_entry(status, entry):
     job = status.job
     if entry["index"] in job["done"]:
         return
     await check_cancel(status)
+    checkpoint_at = time()
     result = await status.jobs.update_one(
         {"_id": job["_id"], "status": {"$ne": "cancelled"},
          "done": {"$ne": entry["index"]}, **owned_filter(status)},
-        {"$addToSet": {"done": entry["index"]}, "$inc": {"completed_bytes": entry["size"]}},
+        {"$addToSet": {"done": entry["index"]}, "$inc": {"completed_bytes": entry["size"]},
+         "$set": {"checkpoint_at": checkpoint_at}},
     )
     if not result.matched_count:
         if status.guard:
@@ -502,9 +534,12 @@ async def commit_entry(status, entry):
         if not fresh or fresh.get("status") == "cancelled" or entry["index"] not in fresh.get("done", []):
             raise LeaseLost("Auto Cycle file checkpoint rejected") if status.guard else Cancelled()
         job["done"], job["completed_bytes"] = fresh["done"], fresh["completed_bytes"]
+        if "checkpoint_at" in fresh:
+            job["checkpoint_at"] = fresh["checkpoint_at"]
     else:
         job["done"].append(entry["index"])
         job["completed_bytes"] += entry["size"]
+        job["checkpoint_at"] = checkpoint_at
     status.source_size = status.payload_size = status.part_offset = 0
     await publish_progress(status)
 
@@ -605,6 +640,14 @@ async def metadata(qb, status, batch_dir):
                             raise
                         except Exception:
                             LOGGER.info("Auto Cycle will reuse the original torrent source")
+                # Private UI convenience only. Index failure never prevents a transfer.
+                try:
+                    from .manifest_details import remember_manifest
+                    await remember_manifest(database, getattr(TgClient, "ID", None), job, files)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    LOGGER.debug("Auto Cycle details index unavailable (%s)", type(exc).__name__)
                 return row, files, piece
         elif row and row.get("state") in ("error", "missingFiles"):
             raise RuntimeError("qBittorrent metadata failed")
@@ -799,6 +842,8 @@ async def _run_cycle(qb, status, receipts):
     if scratch.exists():
         await asyncio.to_thread(rmtree, scratch)
     await check_cancel(status)
+    if await pause_at_boundary(status):
+        return True
     status.validate_dump()
     # Reconcile before metadata or a DL queue slot. A crash after remote
     # confirmation but before the separate job checkpoint must not redownload.
@@ -843,6 +888,8 @@ async def _run_cycle(qb, status, receipts):
                         await save(status, batch=batch, verified=None, stage="planned")
                         record_event(status, "replanned")
             else:
+                if await pause_at_boundary(status):
+                    return True
                 batch = plan_batch(files, done, disk_usage(ROOT).free,
                                    reserve_bytes(Config.STORAGE_LIMIT), job["cap"],
                                    job["max_files"], piece, job["split_size"],
@@ -971,6 +1018,8 @@ async def process(job, jobs, receipts, guard=None):
     try:
         async with Qbit.session_context() as session:
             qb = Qbit(session)
+            if await pause_at_boundary(status):
+                return
             status.validate_dump()
             try:
                 await qb.check_version()
@@ -999,7 +1048,7 @@ async def process(job, jobs, receipts, guard=None):
         else:
             job.update(fresh)
             detail = str(exc)[:500]
-            fields = {"error": detail, "retry_at": time() + RETRY_SECONDS,
+            fields = {"error": detail, "error_type": type(exc).__name__, "retry_at": time() + RETRY_SECONDS,
                       "last_warning": detail, "status": "waiting",
                       "retry_count": job.get("retry_count", 0) + 1}
             if isinstance(exc, ReviewRequired):
@@ -1300,7 +1349,7 @@ async def cancel_persisted(gid, message):
     try:
         jobs, _ = collections()
         matches = [row async for row in jobs.find(
-            {"_id": {"$regex": "^" + gid}, "status": {"$in": ["queued", "running", "waiting", "review", "failed"]}}
+            {"_id": {"$regex": "^" + gid}, "status": {"$in": [*PENDING_STATES, "failed"]}}
         ).limit(2)]
     except Exception:
         return False

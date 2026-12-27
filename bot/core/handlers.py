@@ -12,7 +12,7 @@ from ..helper.telegram_helper.filters import CustomFilters
 from ..modules import *
 from ..modules.speedtest import speedtest
 from ..helper.batches import retry_failed
-from ..helper.auto_cycle import resolve_review
+from ..helper.auto_cycle import resolve_review, control_callback
 from .tg_client import TgClient
 
 
@@ -430,6 +430,9 @@ def add_handlers():
     )
     TgClient.bot.add_handler(
         CallbackQueryHandler(status_pages, filters=regex("^status"))
+    )
+    TgClient.bot.add_handler(
+        CallbackQueryHandler(control_callback, filters=regex(r"^acctl "))
     )
     TgClient.bot.add_handler(CallbackQueryHandler(stats_pages, filters=regex("^stats")))
     TgClient.bot.add_handler(CallbackQueryHandler(log_cb, filters=regex("^log")))

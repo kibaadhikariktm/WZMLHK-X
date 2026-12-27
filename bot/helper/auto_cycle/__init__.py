@@ -40,3 +40,8 @@ async def shutdown(timeout=10):
 async def resolve_review(client, message):
     from .controller import resolve_review as resolve
     await resolve(client, message)
+
+
+async def control_callback(client, query):
+    from .controls import handle_callback
+    await handle_callback(client, query)

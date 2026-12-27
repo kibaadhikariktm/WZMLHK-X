@@ -1290,8 +1290,12 @@ class StatusAndNetworkTests(unittest.IsolatedAsyncioTestCase):
                  "get_progress_bar_string","status_units","short_status_text","compact_status_task",
                  "render_status_task", "status_header", "status_monitor", "status_queue_line",
                  "status_time_seconds", "status_duration", "status_timing_line"},env)
+            buttons = unittest.mock.Mock()
+            env["ButtonMaker"] = lambda: buttons
             with patch.object(controller, "get_readable_time", env["get_readable_time"]):
                 msg,_=await env["get_readable_message"](1,False)
+            buttons.data_button.assert_any_call("AC 01 · Details", f"acctl open {cycle.gid()}", position="l_body")
+            self.assertIn("#AutoCycle", msg)
             self.assertIn("A &lt; B",msg)
             self.assertIn("#2 · 200 / 300",msg)
             self.assertIn("<b>UPLOAD</b> │ <code>20/s</code>",msg)
@@ -2129,6 +2133,105 @@ class DurableRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(phase,controller.MirrorStatus.STATUS_DOWNLOAD)
         self.assertEqual(speed,cycle.speed())
         self.assertTrue(engine.startswith("Auto Cycle"))
+
+
+
+class AutoCycleControlTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        from unittest.mock import Mock
+        config.Config.OWNER_ID = 1
+        config.Config.DISABLE_TORRENTS = False
+        stub("bot.helper.telegram_helper.button_build", ButtonMaker=Mock)
+        msg = sys.modules["bot.helper.telegram_helper.message_utils"]
+        msg.edit_message = AsyncMock()
+        msg.delete_message = AsyncMock()
+        self.controls = importlib.import_module("bot.helper.auto_cycle.controls")
+        self.job = DurableRecoveryTests().job([{"index": 0, "name": "a", "size": 8}])
+        self.job.update(user_id=40, done=[], batch=[], total_files=2, total_bytes=16, pause_requested=False)
+
+    async def test_owner_and_submitter_only_and_private(self):
+        c = self.controls
+        self.assertTrue(c.can_control(self.job, 1))
+        self.assertTrue(c.can_control(self.job, 40))
+        self.assertFalse(c.can_control(self.job, 41))
+        self.assertFalse(c.can_control(self.job, -1))
+        q = types.SimpleNamespace(data=f"acctl pause {self.job['_id']}",
+                from_user=types.SimpleNamespace(id=41),
+                message=types.SimpleNamespace(chat=types.SimpleNamespace(id=41)),
+                answer=AsyncMock())
+        jobs = types.SimpleNamespace(find_one=AsyncMock(return_value=self.job),
+                                     update_one=AsyncMock())
+        with patch.object(controller, "collections", return_value=(jobs, None)):
+            await c.handle_callback(None, q)
+            jobs.update_one.assert_not_awaited()
+            q.answer.assert_awaited_once_with("Task unavailable or not yours.", show_alert=True)
+            q.from_user.id = 40
+            q.message.chat.id = -100
+            q.answer.reset_mock()
+            await c.handle_callback(None, q)
+            jobs.update_one.assert_not_awaited()
+            q.answer.assert_awaited_once_with("Open the private details first.", show_alert=True)
+
+    async def test_open_authorized_sends_private_not_group(self):
+        c = self.controls
+        for uid in (1, 40):
+            q = types.SimpleNamespace(data=f"acctl open {self.job['_id']}",
+                from_user=types.SimpleNamespace(id=uid),
+                message=types.SimpleNamespace(chat=types.SimpleNamespace(id=-100)),
+                answer=AsyncMock())
+            jobs = types.SimpleNamespace(find_one=AsyncMock(return_value=self.job))
+            with patch.object(controller, "collections", return_value=(jobs, None)), \
+                 patch.object(c, "send_message", AsyncMock(return_value=object())) as send, \
+                 patch.object(c, "edit_message", AsyncMock()) as edit:
+                await c.handle_callback(None, q)
+                self.assertEqual(send.await_args.args[0], uid)
+                edit.assert_not_awaited()
+
+    async def test_pause_boundary_and_resume_preserve_checkpoint(self):
+        c = self.controls
+        job = dict(self.job, done=[0], completed_bytes=8, pause_requested=True,
+                   batch=[{"index": 1, "name": "b", "size": 8}])
+        jobs = FakeJobs(job)
+        status = controller.CycleStatus(job, jobs)
+        self.assertFalse(await controller.pause_at_boundary(status))
+        self.assertEqual(jobs.job["status"], "running")
+        jobs.job["batch"] = status.job["batch"] = []
+        with patch.object(controller, "publish_progress", AsyncMock()):
+            self.assertTrue(await controller.pause_at_boundary(status))
+        self.assertEqual(jobs.job["status"], "paused")
+        self.assertEqual(jobs.job["done"], [0])
+        self.assertEqual(jobs.job["completed_bytes"], 8)
+        self.assertNotIn("paused", controller.RUNNABLE_STATES)
+        self.assertIn("paused", controller.PENDING_STATES)
+        with patch.object(controller, "ensure_worker"):
+            self.assertEqual(await c.request_resume(jobs, jobs.job), "Resume queued.")
+        self.assertEqual(jobs.job["status"], "queued")
+        self.assertEqual(jobs.job["done"], [0])
+        self.assertEqual(jobs.job["completed_bytes"], 8)
+
+    async def test_leased_pause_sets_flag_not_state(self):
+        jobs = types.SimpleNamespace(update_one=AsyncMock(side_effect=[
+            types.SimpleNamespace(matched_count=0), types.SimpleNamespace(matched_count=1)]))
+        self.assertEqual(await self.controls.request_pause(jobs, self.job),
+                         "Pause requested after current batch.")
+        first, second = jobs.update_one.await_args_list
+        self.assertIn("$or", first.args[0])
+        self.assertEqual(second.args[1], {"$set": {"pause_requested": True}})
+        self.assertNotIn("review", second.args[0]["status"]["$in"])
+
+    def test_callback_validation(self):
+        c = self.controls
+        gid = self.job["_id"]
+        self.assertEqual(c.parse_callback(f"acctl remaining {gid} 2"), ("remaining", gid, 2))
+        for data in (f"acctl confirm {gid} 1", f"acctl pause {gid[:8]}",
+                     f"acctl delivered {gid} -1", f"acctl delete {gid}"):
+            self.assertIsNone(c.parse_callback(data))
+
+    async def test_legacy_file_list_reports_incomplete(self):
+        from bot.helper.auto_cycle.manifest_details import file_page
+        job = dict(self.job, batch=[{"index":0,"name":"a","size":8}])
+        rows, page, count, complete = await file_page(types.SimpleNamespace(), 123, job, False, 10)
+        self.assertEqual((len(rows), page, count, complete), (1, 0, 1, False))
 
 
 if __name__=="__main__":

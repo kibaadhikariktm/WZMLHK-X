@@ -412,6 +412,8 @@ async def render_status_task(task, index, status, compact=False):
             msg += f"\n├ <b>Status</b>  <b>{escape(str(tstatus))}</b>"
         msg += f"\n├ <b>RUN</b>  <code>{status_duration(elapsed)}</code>"
     msg += f"\n├ <b>MODE</b>  {escape(str(task.listener.mode[0]))} → {escape(str(task.listener.mode[1]))}"
+    if callable(getattr(task, "cycle_files", None)):
+        msg += " · #AutoCycle"
     msg += f"\n├ <b>Task By {task.listener.message.from_user.mention(style='html')}</b> · #ID{task.listener.message.from_user.id}"
     if task.listener.is_super_chat:
         msg += f" [<a href='{task.listener.message.link}'>Link</a>]"
@@ -525,6 +527,16 @@ async def get_readable_message(sid, is_user, page_no=1, status="All", page_step=
 
     msg = header + msg + monitor
     buttons = ButtonMaker()
+    # Use the same visible page's task numbers and full, durable job IDs.
+    # Authorization happens at the callback, since /status is often shared.
+    first, last = boundaries[page_no - 1]
+    for index in range(first, last):
+        task = tasks[index]
+        if callable(getattr(task, "cycle_files", None)):
+            gid = str(task.gid())
+            if len(gid) == 32 and all(c in "0123456789abcdef" for c in gid):
+                buttons.data_button(f"AC {index + 1:02d} · Details",
+                                    f"acctl open {gid}", position="l_body")
     if not is_user:
         buttons.data_button(
             "📜 TStats",

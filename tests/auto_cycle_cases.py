@@ -1952,6 +1952,103 @@ class PhotoAlbumTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(Path(paths[-1]).exists())
         self.assertEqual(path.read_bytes(), original)
 
+    async def test_correct_extension_from_content_without_reencoding(self):
+        from PIL import Image, features
+        cases = [("No image extension (2017)", "JPEG", ".jpg"),
+                 ("PNG mislabeled.jpg", "PNG", ".png"),
+                 ("JPEG mislabeled.png", "JPEG", ".jpg")]
+        if features.check("webp"):
+            cases.append(("WebP without extension", "WEBP", ".webp"))
+        for name, image_format, suffix in cases:
+            with self.subTest(name=name):
+                path = Path(self.folder, name)
+                Image.new("RGB", (120, 80), "blue").save(path, format=image_format)
+                original = path.read_bytes()
+                self.assertTrue(self.helpers.eligible_photo(str(path), len(original)))
+                seen = []
+                progress = AsyncMock()
+                async def sender(candidate, callback):
+                    seen.append(candidate)
+                    self.assertNotEqual(candidate, str(path))
+                    self.assertEqual(Path(candidate).suffix, suffix)
+                    self.assertEqual(Path(candidate).read_bytes(), original)
+                    self.assertIs(callback, progress)
+                    await callback(len(original), len(original))
+                    return "photo-id"
+                with patch.object(self.helpers, "_repair_photo", side_effect=AssertionError("unnecessary decode")):
+                    result = await self.helpers.send_photo_with_repair(
+                        str(path), sender, progress, lambda: None)
+                self.assertEqual(result, "photo-id")
+                self.assertEqual(len(seen), 1)
+                self.assertFalse(Path(seen[0]).exists())
+                self.assertEqual(path.read_bytes(), original)
+                progress.assert_awaited_once_with(len(original), len(original))
+
+    async def test_extensionless_rejected_photo_repairs_then_preserves_original(self):
+        from PIL import Image
+        from pyrogram.errors import BadRequest
+        path = Path(self.folder, "Image without extension")
+        Image.new("RGB", (120, 80), "blue").save(path, format="PNG")
+        original = path.read_bytes()
+        attempts = []
+        async def sender(candidate, callback):
+            attempts.append(candidate)
+            if len(attempts) == 1:
+                self.assertEqual(Path(candidate).suffix, ".png")
+                self.assertEqual(Path(candidate).read_bytes(), original)
+                raise BadRequest("PHOTO_INVALID_DIMENSIONS")
+            self.assertEqual(Path(candidate).suffix, ".jpg")
+            with Image.open(candidate) as img:
+                self.assertEqual(img.format, "JPEG")
+            return "photo-id"
+        result = await self.helpers.send_photo_with_repair(str(path), sender, None, lambda: None)
+        self.assertEqual(result, "photo-id")
+        self.assertEqual(len(attempts), 2)
+        self.assertTrue(all(not Path(candidate).exists() for candidate in attempts))
+        self.assertEqual(path.read_bytes(), original)
+        # A transport timeout is not a definite photo rejection.
+        uncertain = AsyncMock(side_effect=TimeoutError("unknown delivery"))
+        with self.assertRaises(TimeoutError):
+            await self.helpers.send_photo_with_repair(str(path), uncertain, None, lambda: None)
+        uncertain.assert_awaited_once()
+
+    async def test_real_input_limit_prevents_decoder_and_photo_upload(self):
+        from PIL import Image
+        path = self.photo("too-big.jpg")
+        with path.open("r+b") as stream:
+            stream.truncate(self.helpers._MAX_REPAIR_BYTES + 1024**2)
+        send = AsyncMock()
+        with patch.object(Image, "open", side_effect=AssertionError("unsafe header read")):
+            self.assertFalse(self.helpers.eligible_photo(str(path), path.stat().st_size))
+            with self.assertRaisesRegex(self.helpers.PhotoRepairError, r"65.00 MiB.*64 MiB"):
+                await self.helpers.send_photo_with_repair(str(path), send, None, lambda: None)
+        send.assert_not_awaited()
+
+    async def test_actual_pixel_budget_and_unsupported_format_reasons(self):
+        from pyrogram.errors import BadRequest
+        send = AsyncMock(side_effect=BadRequest("PHOTO_INVALID_DIMENSIONS"))
+        with patch.object(self.helpers, "_inspect_photo",
+                          return_value=((100, 5000, 4000, "PNG"), None, False)), \
+             patch.object(self.helpers, "_repair_photo", side_effect=AssertionError("over-limit decode")):
+            with self.assertRaisesRegex(self.helpers.PhotoRepairError, r"PNG 5000x4000.*20.0 MP.*16 MP"):
+                await self.helpers.send_photo_with_repair("large.png", send, None, lambda: None)
+        send.assert_awaited_once()
+        fake = Path(self.folder, "unrecognized")
+        fake.write_bytes(b"not a supported image")
+        send.reset_mock()
+        with self.assertRaisesRegex(self.helpers.PhotoRepairError, "Unsupported or unrecognized image format"):
+            await self.helpers.send_photo_with_repair(str(fake), send, None, lambda: None)
+        send.assert_awaited_once()
+
+    async def test_suffixless_photos_group_with_ordinary_photos(self):
+        file = self.photo("1.jpg")
+        file.rename(file.with_suffix(""))
+        self.photo("2.jpg")
+        await self.u.upload()
+        self.assertEqual(self.sizes, [2])
+        self.assertEqual(self.singles, [])
+        self.assertEqual(self.staged, ["1", "2.jpg"])
+
     async def test_single_upload_retries_photo_then_document_if_needed(self):
         from pyrogram.errors import BadRequest
         path = self.photo("single.jpg")

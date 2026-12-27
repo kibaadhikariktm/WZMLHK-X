@@ -4,6 +4,7 @@ from contextlib import suppress
 from logging import getLogger
 from tempfile import TemporaryDirectory
 from pathlib import Path
+from shutil import copyfile
 
 from PIL import Image, ImageOps
 
@@ -29,20 +30,49 @@ class PhotoRepairError(Exception):
     """Safe local preparation failure: no visible message was sent."""
 
 
-def _photo_info(path):
-    if Path(path).suffix.lower() not in (".jpg", ".jpeg", ".png", ".webp"):
-        return None
+_PHOTO_EXTENSIONS = {"JPEG": (".jpg", ".jpeg"), "PNG": (".png",), "WEBP": (".webp",)}
+
+
+def _inspect_photo(path):
+    """Return (info, reason, blocked); inspect content without loading pixels."""
     try:
-        size = Path(path).stat().st_size
-        with Image.open(path) as img:
-            w, h = img.size
-            if (img.format not in ("JPEG", "PNG", "WEBP")
-                    or getattr(img, "is_animated", False)
-                    or min(w, h) <= 0 or size <= 0):
-                return None
-            return size, w, h, img.format
-    except (OSError, ValueError, Image.DecompressionBombError):
-        return None
+        source = Path(path)
+        size = source.stat().st_size
+        if size <= 0:
+            return None, "Image file is empty", True
+        # In particular Pillow's WebP reader can buffer the compressed
+        # file while opening its header. Bound that input before opening.
+        if size > _MAX_REPAIR_BYTES:
+            return (None, f"Image input {size / 1024**2:.2f} MiB exceeds the local repair limit "
+                    f"of {_MAX_REPAIR_BYTES / 1024**2:.0f} MiB", True)
+        with source.open("rb") as stream:
+            signature = stream.read(12)
+            # Cheap rejection of other media (including video and archives).
+            # Restrict Pillow's format plugins even for suffixless files.
+            if signature.startswith(b"\xff\xd8\xff"):
+                kind = "JPEG"
+            elif signature.startswith(b"\x89PNG\r\n\x1a\n"):
+                kind = "PNG"
+            elif signature[:4] == b"RIFF" and signature[8:12] == b"WEBP":
+                kind = "WEBP"
+            else:
+                return None, "Unsupported or unrecognized image format (JPEG/PNG/WebP supported)", False
+            stream.seek(0)
+            with Image.open(stream, formats=(kind,)) as img:
+                w, h = img.size
+                if getattr(img, "is_animated", False):
+                    return None, "Animated image; preserving original file", False
+                if min(w, h) <= 0:
+                    return None, "Invalid image dimensions", False
+                return (size, w, h, kind), None, False
+    except (Image.DecompressionBombError, Image.DecompressionBombWarning) as exc:
+        return None, f"Image decoder safety limit: {exc}", True
+    except (OSError, ValueError, SyntaxError, OverflowError) as exc:
+        return None, f"Cannot read image header ({type(exc).__name__}): {exc}", False
+
+
+def _photo_info(path):
+    return _inspect_photo(path)[0]
 
 
 def _fits_photo(info):
@@ -50,11 +80,21 @@ def _fits_photo(info):
     return size <= _PHOTO_BYTES and w + h <= 10000 and max(w, h) <= 20 * min(w, h)
 
 
-def _repairable(info):
+def _repair_limit_reason(info):
     size, w, h, kind = info
-    # JPEG draft decoding reduces large JPEGs before decoding the pixel buffer.
-    # PNG and WebP cannot use that path, so cap their original pixel count.
-    return size <= _MAX_REPAIR_BYTES and w * h <= (100_000_000 if kind == "JPEG" else _MAX_PIXELS)
+    if size > _MAX_REPAIR_BYTES:
+        return (f"{kind} input {size / 1024**2:.1f} MiB exceeds the local repair limit "
+                f"of {_MAX_REPAIR_BYTES / 1024**2:.0f} MiB")
+    # JPEG can downsample natively before decoding; PNG and WebP cannot.
+    limit = 100_000_000 if kind == "JPEG" else _MAX_PIXELS
+    if w * h > limit:
+        return (f"{kind} {w}x{h} ({w * h / 1_000_000:.1f} MP) exceeds the local "
+                f"repair limit of {limit / 1_000_000:.0f} MP")
+    return None
+
+
+def _repairable(info):
+    return _repair_limit_reason(info) is None
 
 
 def eligible_photo(path, size):
@@ -65,11 +105,13 @@ def eligible_photo(path, size):
 
 
 def _repair_photo(source, dest):
-    info = _photo_info(source)
-    if not info or not _repairable(info):
-        raise PhotoRepairError("Photo is unsupported or exceeds the safe image decode budget")
+    info, reason, _ = _inspect_photo(source)
+    if info is None:
+        raise PhotoRepairError(reason)
+    if (reason := _repair_limit_reason(info)):
+        raise PhotoRepairError(reason)
     try:
-        with Image.open(source) as img:
+        with Image.open(source, formats=(info[3],)) as img:
             source_width, source_height = img.size
             if img.format == "JPEG":
                 # JPEG draft chooses its reduction from the SMALLER of the
@@ -113,8 +155,9 @@ def _repair_photo(source, dest):
         repaired = _photo_info(dest)
         if not repaired or not _fits_photo(repaired):
             raise PhotoRepairError("Prepared photo still exceeds Telegram limits")
-    except (OSError, ValueError, Image.DecompressionBombError) as exc:
-        raise PhotoRepairError(str(exc)) from exc
+    except (OSError, ValueError, SyntaxError, OverflowError,
+            Image.DecompressionBombError, Image.DecompressionBombWarning) as exc:
+        raise PhotoRepairError(f"Could not decode/prepare image: {exc}") from exc
 
 
 def _is_photo_rejection(error):
@@ -125,39 +168,79 @@ def _is_photo_rejection(error):
     ))
 
 
+async def _temp_work(function, *args):
+    # Do not remove the temporary directory while a thread is still writing.
+    task = create_task(to_thread(function, *args))
+    try:
+        return await shield(task)
+    except CancelledError:
+        with suppress(Exception):
+            await task
+        raise
+
+
 async def send_photo_with_repair(path, sender, progress, cancelled):
-    """Upload unchanged if possible, otherwise use one bounded temporary JPEG."""
+    """Send original bytes if possible, then one bounded temporary JPEG."""
     from pyrogram.errors import BadRequest
     cancelled()
-    info = await to_thread(_photo_info, path)
-    if info is None or _fits_photo(info):
+    info, reason, blocked = await to_thread(_inspect_photo, path)
+    cancelled()
+    if blocked:
+        raise PhotoRepairError(reason)
+    needs_extension = bool(info and Path(path).suffix.lower() not in _PHOTO_EXTENSIONS[info[3]])
+    if info is None or (_fits_photo(info) and not needs_extension):
         try:
             return await sender(path, progress)
         except BadRequest as exc:
             if not _is_photo_rejection(exc):
                 raise
-            LOGGER.warning("Telegram rejected image; retrying with a temporary photo: %s", path)
-    if not info or not _repairable(info):
-        raise PhotoRepairError("Photo cannot be prepared within the safe image decode budget")
+            if info is None:
+                raise PhotoRepairError(f"Telegram rejected photo; {reason}") from exc
+            LOGGER.warning("Telegram rejected image; retrying with a temporary photo: %s (%s)", path, exc)
+
+    # A wrong or missing suffix does not require decoding or recompression.
+    # If the content fits the photo limits, use a correctly named byte-for-byte
+    # copy first (at most 10 MiB), then repair only on explicit rejection.
+    rename_only = needs_extension and _fits_photo(info)
+    if not rename_only and (reason := _repair_limit_reason(info)):
+        raise PhotoRepairError(reason)
     with TemporaryDirectory(prefix="tg-photo-") as temp:
+        if rename_only:
+            corrected = str(Path(temp, "original" + _PHOTO_EXTENSIONS[info[3]][0]))
+            LOGGER.info("Correcting temporary photo extension to %s without re-encoding: %s",
+                        _PHOTO_EXTENSIONS[info[3]][0], path)
+            cancelled()
+            try:
+                await _temp_work(copyfile, path, corrected)
+            except OSError as exc:
+                raise PhotoRepairError(f"Could not prepare temporary photo filename: {exc}") from exc
+            cancelled()
+            try:
+                return await sender(corrected, progress)
+            except BadRequest as exc:
+                if not _is_photo_rejection(exc):
+                    raise
+                LOGGER.warning("Telegram rejected correctly named photo; trying bounded JPEG repair: %s (%s)",
+                               path, exc)
+        if (reason := _repair_limit_reason(info)):
+            raise PhotoRepairError(reason)
         repaired = str(Path(temp, "photo.jpg"))
-        # Bound CPU/RAM even when multiple upload slots are active. Do not
-        # leave a worker writing into a removed directory on cancellation.
+        # One bounded decode at a time, even with multiple upload slots.
         async with _resize_lock:
             cancelled()
-            task = create_task(to_thread(_repair_photo, path, repaired))
-            try:
-                await shield(task)
-            except CancelledError:
-                with suppress(Exception):
-                    await task
-                raise
+            await _temp_work(_repair_photo, path, repaired)
         cancelled()
+
         async def mapped_progress(current, total, *args):
             if progress:
                 source_size = info[0]
                 await progress(min(source_size, int(current * source_size / max(1, total))), source_size, *args)
-        return await sender(repaired, mapped_progress if progress else None)
+        try:
+            return await sender(repaired, mapped_progress if progress else None)
+        except BadRequest as exc:
+            if not _is_photo_rejection(exc):
+                raise
+            raise PhotoRepairError(f"Telegram rejected prepared JPEG: {exc}") from exc
 
 
 def check_cancelled(listener):

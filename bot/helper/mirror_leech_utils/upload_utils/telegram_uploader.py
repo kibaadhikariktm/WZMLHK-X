@@ -1113,9 +1113,15 @@ class TelegramUploader:
                 and await aiopath.exists(thumb)
             ):
                 await remove(thumb)
+            if isinstance(err, PhotoRepairError) and key == "photos":
+                # The photo was definitely rejected or never sent. A document
+                # is a normal, lossless fallback, not a failed upload.
+                LOGGER.warning("Sending original as document (photo preparation): %s. Path: %s",
+                               err, self._up_path)
+                return await self._upload_file(cap_mono, file, o_path, True)
             err_type = "RPCError: " if isinstance(err, RPCError) else ""
             LOGGER.error(f"{err_type}{err}. Path: {self._up_path}", exc_info=True)
-            if isinstance(err, (BadRequest, PhotoRepairError)) and key in ("photos", "videos", "audios"):
+            if isinstance(err, BadRequest) and key in ("photos", "videos", "audios"):
                 LOGGER.error(f"Retrying As Document. Path: {self._up_path}")
                 return await self._upload_file(cap_mono, file, o_path, True)
             raise err

@@ -186,7 +186,8 @@ class YoutubeDLHelper:
                 realName = ydl.prepare_filename(result, outtmpl=outtmpl_)
                 ext = ospath.splitext(realName)[-1]
                 self._listener.name = (
-                    f"{self._listener.name}{ext}" if self._listener.name else realName
+                    (self._listener.name if self._listener.name.lower().endswith(ext.lower())
+                     else f"{self._listener.name}{ext}") if self._listener.name else realName
                 )
                 if not self._ext:
                     self._ext = ext

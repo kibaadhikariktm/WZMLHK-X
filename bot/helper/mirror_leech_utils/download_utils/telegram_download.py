@@ -19,6 +19,7 @@ from .... import (
 from ....core.tg_client import TgClient
 from ....core.config_manager import Config
 from ...ext_utils.task_manager import check_running_tasks, stop_duplicate_check
+from ...ext_utils.filename_extension import preserve_extension
 from ...mirror_leech_utils.status_utils.queue_status import QueueStatus
 from ...mirror_leech_utils.status_utils.telegram_status import TelegramStatus
 from ...telegram_helper.message_utils import send_status_message
@@ -167,6 +168,12 @@ class TelegramDownloadHelper:
                     else:
                         self._listener.name = "None"
                 else:
+                    if getattr(self._listener, "custom_name", ""):
+                        mime = getattr(media, "mime_type", None)
+                        if not mime and message.media.value == "photo":
+                            mime = "image/jpeg"
+                        self._listener.name = preserve_extension(
+                            self._listener.name, getattr(media, "file_name", None), mime)
                     path = path + self._listener.name
                 filt = for_listener(self._listener)
                 try:

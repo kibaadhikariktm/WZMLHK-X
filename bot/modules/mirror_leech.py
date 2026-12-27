@@ -31,6 +31,7 @@ from ..helper.telegram_helper.button_build import ButtonMaker
 from ..helper.telegram_helper.bot_commands import BotCommands
 from ..helper.telegram_helper.filters import CustomFilters
 from ..helper.ext_utils.exceptions import DirectDownloadLinkException
+from ..helper.ext_utils.filename_extension import missing_extension, preserve_extension
 from ..helper.ext_utils.links_utils import (
     is_gdrive_id,
     is_gdrive_link,
@@ -411,18 +412,27 @@ class Mirror(TaskListener):
         ):
             from ..helper.ext_utils.file_filters import for_listener, NO_ELIGIBLE
             filt = for_listener(self)
-            if filt.active:
+            source_name = None
+            needs_extension = bool(self.custom_name and missing_extension(self.name))
+            if filt.active or needs_extension:
                 content_type, source_name = await get_content_type(self.link, include_filename=True)
-                try:
-                    if (source_name and not source_name.lower().endswith(".torrent")
-                            and filt.match(source_name, early=True)):
-                        await self.on_download_error(NO_ELIGIBLE)
+                if filt.active:
+                    try:
+                        if (source_name and not source_name.lower().endswith(".torrent")
+                                and filt.match(source_name, early=True)):
+                            await self.on_download_error(NO_ELIGIBLE)
+                            return
+                    except ValueError as exc:
+                        await self.on_download_error(str(exc))
                         return
-                except ValueError as exc:
-                    await self.on_download_error(str(exc))
-                    return
             else:
                 content_type = await get_content_type(self.link)
+            # Use the existing response metadata, not an extra request. Do
+            # not treat landing pages or torrent metadata as payload filenames.
+            kind = (content_type or "").split(";", 1)[0].strip().lower()
+            if (needs_extension and kind not in ("", "text/html", "text/plain", "application/x-bittorrent")
+                    and not (source_name or "").lower().endswith(".torrent")):
+                self.name = preserve_extension(self.name, source_name, kind)
             if (self.file_limit is not None or self.select) and content_type and "application/x-bittorrent" in content_type.lower():
                 self.file_limit_torrent_url = True
             if content_type is None or re_match(r"text/html|text/plain", content_type):

@@ -1,5 +1,6 @@
 from ..telegram_helper.panel_theme import themed_message
 from ..ext_utils.file_filters import for_listener, NO_ELIGIBLE
+from ..ext_utils.filename_extension import missing_extension, restore_download_extension
 from asyncio import gather, sleep
 from html import escape
 from functools import wraps
@@ -41,6 +42,7 @@ from ..ext_utils.files_utils import (
     clean_unwanted,
     create_recursive_symlink,
     get_path_size,
+    get_mime_type,
     join_files,
     remove_excluded_files,
     move_and_merge,
@@ -246,6 +248,28 @@ class TaskListener(TaskConfig):
             except Exception as exc:
                 await self.on_download_error(f"Could not verify selected torrent files: {exc}")
                 return
+        # Direct servers may omit Content-Disposition or provide a generic
+        # MIME type. Recover a known extension from the completed file before
+        # folder merging, filename filters, extraction or upload. Never rename
+        # torrent payloads (including seeding), folders or unrelated files.
+        restored_name = None
+        custom = getattr(self, "custom_name", "")
+        if (custom and ospath.basename(custom) == custom and missing_extension(custom)
+                and not (self.seed or self.is_torrent or self.is_qbit)):
+            candidate = f"{self.dir}{self.folder_name}/{custom}"
+            try:
+                if await aiopath.isfile(candidate):
+                    fixed = await sync_to_async(restore_download_extension, candidate, get_mime_type)
+                    if ospath.basename(fixed) != custom:
+                        restored_name = ospath.basename(fixed)
+                        self.name = restored_name
+                        LOGGER.info("Restored extension for explicit rename: %s -> %s", custom, restored_name)
+            except Exception as exc:
+                # Keep the unchanged file if its type cannot be identified or
+                # the filesystem cannot provide a safe no-overwrite rename.
+                LOGGER.warning("Could not restore missing file extension: %s", exc)
+            if self.is_cancelled:
+                return
         if hasattr(self, "batch") and self.folder_name:
             try:
                 if not await self.batch.collect(self):
@@ -292,7 +316,7 @@ class TaskListener(TaskConfig):
             if self.mid not in task_dict:
                 return
             download = task_dict[self.mid]
-            self.name = download.name()
+            self.name = restored_name or download.name()
             gid = download.gid()
         LOGGER.info(f"Download completed: {self.name}")
 

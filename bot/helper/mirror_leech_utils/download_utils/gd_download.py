@@ -3,6 +3,7 @@ from secrets import token_hex
 
 from .... import task_dict, task_dict_lock, LOGGER
 from ...ext_utils.bot_utils import sync_to_async
+from ...ext_utils.filename_extension import preserve_extension
 from ...ext_utils.task_manager import (
     check_running_tasks,
     stop_duplicate_check,
@@ -27,6 +28,9 @@ async def add_gd_download(listener, path):
         await listener.on_download_error(name)
         return
 
+    if (getattr(listener, "custom_name", "") and mime_type != "Folder"
+            and not mime_type.startswith("application/vnd.google-apps.")):
+        listener.name = preserve_extension(listener.name, name, mime_type)
     if filt.active and (not file_count or (mime_type != "Folder" and filt.match(listener.name or name, early=True))):
         await listener.on_download_error(NO_ELIGIBLE)
         return

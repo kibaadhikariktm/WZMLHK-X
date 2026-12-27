@@ -81,6 +81,7 @@ async def restart_notification():
             with open(".restartmsg") as f:
                 chat_id, msg_id = map(int, f)
         except (OSError, ValueError):
+            LOGGER.warning("Restart notification marker unreadable", exc_info=True)
             chat_id, msg_id = 0, 0
     else:
         chat_id, msg_id = 0, 0
@@ -110,10 +111,14 @@ async def restart_notification():
 └ <b>Version:</b> {get_version()} (<code>{commit_hash}</code>)"""),
             ), 10)
         except Exception as e:
-            LOGGER.error(e)
+            LOGGER.warning("Restart confirmation could not be edited (%s); marker retained",
+                           type(e).__name__, exc_info=True)
         else:
-            await remove(".restartmsg")
-
+            LOGGER.info("Restart confirmation delivered")
+            try:
+                await remove(".restartmsg")
+            except OSError:
+                LOGGER.warning("Could not remove delivered restart notification marker", exc_info=True)
 
     chat_id, msg_id = 0, 0
     if (

@@ -1,4 +1,5 @@
 """Exercise the actual shell entrypoint without network or real updater."""
+import ast
 import os
 from pathlib import Path
 import subprocess
@@ -33,6 +34,45 @@ class RestartUpdatePolicy(unittest.TestCase):
                                     cwd=root, env=env, capture_output=True,
                                     text=True, timeout=5)
             return result, calls.read_text().splitlines()
+
+    def test_restart_marker_survives_real_git_update(self):
+        # Use the actual staging command from update.py, not a mock.
+        tree = ast.parse((ROOT / "update.py").read_text())
+        commands = [ast.literal_eval(node) for node in ast.walk(tree)
+                    if isinstance(node, ast.List) and len(node.elts) >= 2
+                    and all(isinstance(e, ast.Constant) for e in node.elts)
+                    and [e.value for e in node.elts[:2]] in (["git", "add"], ["git", "rm"])]
+        self.assertEqual([cmd[1] for cmd in commands], ["add", "rm"])
+        for old_ignore in (True, False):
+            with self.subTest(old_ignore=old_ignore), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                def git(*args):
+                    return subprocess.run(["git", *args], cwd=root, check=True,
+                                          capture_output=True, text=True, timeout=10).stdout.strip()
+
+                git("init", "-q")
+                git("config", "user.email", "test@example.invalid")
+                git("config", "user.name", "Test")
+                (root / "source.py").write_text("old")
+                (root / ".gitignore").write_text("log.txt\n" if old_ignore else
+                                                  (ROOT / ".gitignore").read_text())
+                git("add", ".")
+                git("commit", "-qm", "upstream")
+                upstream = git("rev-parse", "HEAD")
+                marker = root / ".restartmsg"
+                pending = root / ".restartmsg.tmp"
+                marker.write_text("-100123\n456\n")
+                pending.write_text("temporary")
+                (root / "source.py").write_text("modified")
+                for command in commands:
+                    git(*command[1:])
+                git("commit", "-qm", "temporary update snapshot")
+                self.assertNotIn(".restartmsg", git("ls-files").splitlines())
+                self.assertNotIn(".restartmsg.tmp", git("ls-files").splitlines())
+                git("reset", "--hard", upstream)
+                self.assertEqual(marker.read_text(), "-100123\n456\n")
+                self.assertEqual(pending.read_text(), "temporary")
+                self.assertEqual((root / "source.py").read_text(), "old")
 
     def test_automatic_heroku_boot_skips_updates(self):
         result, calls = self.launch()

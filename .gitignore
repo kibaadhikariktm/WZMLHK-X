@@ -24,3 +24,7 @@ downloads/*
 graphify-out/*
 .graphify_*
 __pycache__/
+
+# Runtime restart notification handoff (never track in Git).
+/.restartmsg
+/.restartmsg.tmp

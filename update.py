@@ -187,6 +187,10 @@ if UPSTREAM_REPO:
                 "SilentDemonSD",
             ],
             ["git", "add", "."],
+            # The local restart notification must survive the temporary
+            # commit and hard reset, even with an older .gitignore.
+            ["git", "rm", "--cached", "--ignore-unmatch", "--",
+             ".restartmsg", ".restartmsg.tmp"],
             ["git", "commit", "-sm", "update", "-q"],
             ["git", "remote", "add", "origin", UPSTREAM_REPO],
             ["git", "fetch", "origin", "-q"],

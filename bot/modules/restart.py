@@ -2,14 +2,13 @@ import asyncio
 import os
 from asyncio import create_subprocess_exec, gather
 from datetime import datetime
+from html import escape
 from os import execl as osexecl
 from sys import executable
 
 from aiofiles import open as aiopen
 from aiofiles.os import path as aiopath, remove
 from pytz import timezone
-
-from bot.version import get_version
 
 from .. import LOGGER, intervals, sabnzbd_client, scheduler
 from ..core.config_manager import Config, BinConfig
@@ -88,6 +87,9 @@ async def restart_notification():
 
     now = datetime.now(timezone("Asia/Kolkata"))
 
+    # Git is reset to the configured remote ref; the local branch name may
+    # still be master after the runtime updater reinitializes the repository.
+    branch_name = escape(str(Config.UPSTREAM_BRANCH or "").strip() or "wzv3")
     commit_hash = "N/A"
     if await aiopath.exists(".git"):
         try:
@@ -95,7 +97,7 @@ async def restart_notification():
                 ["git", "rev-parse", "--short=7", "HEAD"]
             )
             if code == 0 and commit:
-                commit_hash = commit
+                commit_hash = escape(commit)
         except OSError:
             pass
 
@@ -108,7 +110,7 @@ async def restart_notification():
 ├ <b>Date:</b> {now.strftime("%d/%m/%y")}
 ├ <b>Time:</b> {now.strftime("%I:%M:%S %p")}
 ├ <b>TimeZone:</b> Asia/Kolkata
-└ <b>Version:</b> {get_version()} (<code>{commit_hash}</code>)"""),
+└ <b>Branch:</b> {branch_name} (<code>{commit_hash}</code>)"""),
             ), 10)
         except Exception as e:
             LOGGER.warning("Restart confirmation could not be edited (%s); marker retained",
@@ -132,7 +134,7 @@ async def restart_notification():
 ├ <b>Date:</b> {now.strftime("%d/%m/%y")}
 ├ <b>Time:</b> {now.strftime("%I:%M:%S %p")}
 ├ <b>TimeZone:</b> Asia/Kolkata
-└ <b>Version:</b> {get_version()} (<code>{commit_hash}</code>)"""
+└ <b>Branch:</b> {branch_name} (<code>{commit_hash}</code>)"""
                 for tag, links in data.items():
                     msg += f"\n\n{tag}: "
                     for index, link in enumerate(links, start=1):

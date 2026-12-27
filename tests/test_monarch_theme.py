@@ -70,6 +70,27 @@ class ThemeTests(unittest.IsolatedAsyncioTestCase):
         bot.send_message.assert_awaited_once_with(chat_id=-10012, text=RENDER(other),
             disable_web_page_preview=True, disable_notification=True)
 
+    async def test_restart_shows_configured_remote_branch_and_commit(self):
+        import asyncio
+        import logging
+        from datetime import datetime, timezone
+        bot = NS(edit_message_text=AsyncMock())
+        remove = AsyncMock()
+        env = load_functions("bot/modules/restart.py", {"restart_notification"},
+            dict(aiopath=NS(isfile=AsyncMock(return_value=True), exists=AsyncMock(return_value=True)),
+                 open=lambda *_: io.StringIO("-10011\n23\n"), datetime=datetime,
+                 timezone=lambda _: timezone.utc, escape=html.escape, asyncio=asyncio,
+                 Config=NS(UPSTREAM_BRANCH="wzv3.1.7", INCOMPLETE_TASK_NOTIFIER=False,
+                           INCOMPLETE_TASK_RESUME=False, DATABASE_URL=""),
+                 cmd_exec=AsyncMock(return_value=("6d64fe1", "", 0)), TgClient=NS(bot=bot),
+                 remove=remove, themed_message=RENDER, LOGGER=logging.getLogger("test")))
+        await env["restart_notification"]()
+        message = bot.edit_message_text.await_args.kwargs["text"]
+        self.assertIn("wzv3.1.7 (<code>6d64fe1</code>)", message)
+        self.assertNotIn("v3.1.3-x", message)
+        env["cmd_exec"].assert_awaited_once_with(["git", "rev-parse", "--short=7", "HEAD"])
+        remove.assert_awaited_once_with(".restartmsg")
+
     def test_help_uses_brand_without_changing_command_suffix_or_urls(self):
         command = types.ModuleType("bot.helper.telegram_helper.bot_commands")
         command.BotCommands = NS(get_commands=lambda: {"Leech": "leech"},

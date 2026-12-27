@@ -106,7 +106,11 @@ async def confirm_selection(_, query):
     except Exception:
         LOGGER.exception('Selector engine operation failed')
         return await send_message(message, 'Could not verify or resume the selection. Check the task before retrying.')
-    await send_message(message, f'<b>[ MONARCH // CLOUD ]</b>\n<b>SELECTION SAVED</b>\nSelected {count} files · {get_readable_file_size(size)}. ' +
-                       ('Waiting in download queue.' if task.queued else 'Download resumed.'))
-    await send_status_message(message)
-    await delete_message(message)
+    confirmation = await send_message(message, f'<b>[ MONARCH // CLOUD ]</b>\n<b>SELECTION SAVED</b>\nSelected {count} files · {get_readable_file_size(size)}. ' +
+                                      ('Waiting in download queue.' if task.queued else 'Download resumed.'))
+    try:
+        await send_status_message(message)
+    finally:
+        # The live status panel replaces the success notice. Do not delete
+        # confirmation errors: those return earlier and remain visible.
+        await delete_message(message, confirmation)

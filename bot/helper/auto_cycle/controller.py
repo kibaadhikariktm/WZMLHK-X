@@ -237,6 +237,7 @@ async def start_cycle(listener, args):
             destinations = [dump]
             from ..mirror_leech_utils.upload_utils.photo_albums import album_size
             job.update(kind="telegram", destinations=destinations, as_doc=bool(listener.as_doc),
+                       bot_pm=bool(getattr(Config, "BOT_PM", False) or listener.user_dict.get("BOT_PM")),
                        photo_album_size=album_size(getattr(listener, "user_dict", {}).get(
                            "PHOTO_ALBUM_SIZE", getattr(Config, "PHOTO_ALBUM_SIZE", 0))),
                        user_transmission=bool(listener.user_transmission),
@@ -1180,7 +1181,14 @@ async def process(job, jobs, receipts, guard=None):
                 await qb.check_version()
             except ValueError as exc:
                 raise DumpChanged(str(exc)) from exc
-            await save(status, status="running", retry_at=0, retry_dump_at=0)
+            # Jobs admitted before PM support did not have a saved preference.
+            # Snapshot their current effective setting once, before recovery.
+            pm_upgrade = {}
+            if job.get("kind") == "telegram" and "bot_pm" not in job:
+                from ... import user_data
+                pm_upgrade["bot_pm"] = bool(getattr(Config, "BOT_PM", False)
+                    or user_data.get(job["user_id"], {}).get("BOT_PM"))
+            await save(status, status="running", retry_at=0, retry_dump_at=0, **pm_upgrade)
             while True:
                 await check_cancel(status)
                 if (getattr(Config, "AUTO_CYCLE_PIPELINE", False)

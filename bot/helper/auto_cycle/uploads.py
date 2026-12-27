@@ -72,6 +72,77 @@ class Uploads:
                 raise LeaseLost("Auto Cycle receipt ownership changed") from exc
             raise
 
+    async def copy_to_pm(self, key, receipt):
+        """Copy an already-confirmed dump delivery, without reuploading bytes.
+
+        PM is optional, so its journal states deliberately do not participate
+        in the primary delivery, completion list, or review/retry decisions.
+        Never replay an ambiguous PM RPC after a restart.
+        """
+        if not self.job.get("bot_pm") or self.job.get("kind") != "telegram":
+            return
+        user_id = self.job.get("user_id")
+        destinations = self.job.get("destinations", [])
+        if (not isinstance(user_id, int) or isinstance(user_id, bool) or user_id <= 0
+                or len(destinations) != 1
+                or receipt.get("state") != "confirmed"
+                or receipt.get("chat") != destinations[0]["chat"]
+                or not receipt.get("message_id")):
+            return
+        from ... import LOGGER
+
+        album_key = receipt.get("album_key")
+        try:
+            await self.owned()
+            if self.status:
+                self.status.validate_dump()
+            source = receipt
+            count = 1
+            if album_key:
+                journal = await asyncio.wait_for(self.receipts.find_one({"_id": album_key}), 8)
+                if journal and journal.get("state") == "album_rejected":
+                    # Legacy single-file fallback kept the pending album_key.
+                    album_key = None
+                else:
+                    items = journal.get("items", []) if journal and journal.get("state") == "album_confirmed" else []
+                    if (len(items) < 2 or not any(item.get("key") == key and
+                            item.get("message_id") == receipt["message_id"] for item in items)
+                            or any(item.get("chat") != receipt["chat"] or
+                                   item.get("state") != "confirmed" or not item.get("message_id")
+                                   for item in items)):
+                        LOGGER.warning("Auto Cycle PM album receipt unavailable job=%s", self.job["_id"][:8])
+                        return
+                    source, count = items[0], len(items)
+            pm_key = self.key("pm:" + (album_key or key).split(":", 1)[1])
+            old = await asyncio.wait_for(self.receipts.find_one({"_id": pm_key}), 8)
+            if old:
+                return
+
+            # Durable intent before any RPC: a crash cannot produce a second copy.
+            await asyncio.wait_for(self.record(pm_key, state="pm_sending",
+                chat=user_id, source_chat=source["chat"], source_message_id=source["message_id"]), 8)
+            kwargs = dict(chat_id=user_id, from_chat_id=source["chat"],
+                          message_id=source["message_id"], disable_notification=True)
+            if count > 1:
+                from ..mirror_leech_utils.upload_utils.photo_albums import confirmed_group
+                sent = await asyncio.wait_for(flood_retry(TgClient.bot.copy_media_group,
+                    before_attempt=self.owned, **kwargs), 20)
+                ids = [msg.id for msg in confirmed_group(sent, count)]
+            else:
+                sent = await asyncio.wait_for(flood_retry(TgClient.bot.copy_message,
+                    before_attempt=self.owned, **kwargs), 20)
+                if not sent or not getattr(sent, "id", None):
+                    raise RuntimeError("Telegram did not confirm PM copy")
+                ids = [sent.id]
+            await asyncio.wait_for(self.record(pm_key, state="pm_confirmed", message_ids=ids), 8)
+        except (LeaseLost, asyncio.CancelledError):
+            raise
+        except Exception as exc:
+            # Keep an uncertain send intent intact. A blocked bot, PM FloodWait,
+            # or a failed copy must not pause/re-download the successful dump.
+            LOGGER.warning("Auto Cycle Bot PM copy unavailable job=%s (%s); dump remains confirmed",
+                           self.job["_id"][:8], type(exc).__name__)
+
     async def ensure_plan(self, index, plan):
         key = self.key(f"plan:{index}")
         old = await self.receipts.find_one({"_id": key})
@@ -125,6 +196,8 @@ class Uploads:
                         return False
                 elif row.get("chat") != dest["chat"] or not row.get("message_id"):
                     raise ReviewRequired(self.key(f"tg:{index}:{part}:{n}"), "Receipt destination mismatch")
+                elif n == 0:
+                    await self.copy_to_pm(self.key(f"tg:{index}:{part}:{n}"), row)
         return complete
 
     async def upload(self, entry, source):
@@ -145,6 +218,7 @@ class Uploads:
                 data = next((r for r in journal["items"] if r["key"] == key), None)
                 if data:
                     fields = {k: v for k, v in data.items() if k != "key"}
+                    fields["album_key"] = receipt["album_key"]
                     await self.record(key, **fields)
                     return fields
             if journal and journal.get("state") == "album_sending":
@@ -171,6 +245,8 @@ class Uploads:
                     "split": split, "count": 1, "media_parts": [],
                 })
                 pending.append((entry, source))
+            else:
+                await self.copy_to_pm(key, receipt)
         if not pending:
             return
         if len(pending) == 1:
@@ -225,7 +301,7 @@ class Uploads:
             raise ReviewRequired(self.key(f"tg:{pending[0][0]['index']}:0:0"), "Album response could not be confirmed") from exc
         records = [
             dict(key=self.key(f"tg:{entry['index']}:0:0"), state="confirmed",
-                 chat=dest["chat"], message_id=message.id, name=source.name,
+                 chat=dest["chat"], message_id=message.id, name=source.name, album_key=album_key,
                  link=getattr(message, "link", None), file_index=entry["index"], part=0)
             for (entry, source), message in zip(pending, sent)
         ]
@@ -234,6 +310,7 @@ class Uploads:
         await self.record(album_key, state="album_confirmed", items=records)
         for data in records:
             await self.record(data["key"], **{k: v for k, v in data.items() if k != "key"})
+        await self.copy_to_pm(records[0]["key"], records[0])
 
     async def telegram(self, entry, source):
         size, index = entry["size"], entry["index"]
@@ -299,6 +376,7 @@ class Uploads:
                     if receipt and receipt.get("state") == "confirmed":
                         if n == 0:
                             primary = receipt
+                            await self.copy_to_pm(key, receipt)
                         continue
                     kwargs = {"chat_id": dest["chat"], "disable_notification": True}
                     if dest.get("topic"):
@@ -360,10 +438,12 @@ class Uploads:
                         "chat": dest["chat"], "message_id": sent.id, "state": "confirmed",
                         "name": getattr(media, "file_name", None) or payload.name,
                         "link": getattr(sent, "link", None), "file_index": index, "part": part,
+                        "album_key": None,
                     }
                     await self.record(key, **primary_data)
                     if n == 0:
                         primary = primary_data
+                        await self.copy_to_pm(key, primary_data)
             finally:
                 if payload != source:
                     payload.unlink(missing_ok=True)

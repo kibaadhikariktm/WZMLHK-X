@@ -205,6 +205,7 @@ bot_module.queued_up={}
 bot_module.non_queued_dl=set()
 bot_module.non_queued_up=set()
 bot_module.intervals={"stopAll":False}
+bot_module.user_data={}
 config=sys.modules["bot.core.config_manager"]
 config.Config=types.SimpleNamespace(STORAGE_LIMIT=0, TORRENT_TIMEOUT=0,
                                     QUEUE_FCFS=False, QUEUE_ALL=0, QUEUE_DOWNLOAD=0, QUEUE_UPLOAD=0)
@@ -265,6 +266,101 @@ class FakeJobs:
         for key,value in update.get("$inc",{}).items(): self.job[key]+=value
         return types.SimpleNamespace(matched_count=1)
 
+
+class AutoCyclePMTests(unittest.IsolatedAsyncioTestCase):
+    def job(self, enabled=True):
+        return {"_id": "d"*32, "user_id": 9876, "kind": "telegram",
+                "bot_pm": enabled, "split_size": 4,
+                "destinations": [{"chat": -1001234567890, "topic": 42}]}
+
+    async def test_split_copies_and_recovery_do_not_reupload(self):
+        job, receipts = self.job(), FakeReceipts()
+        bot.send_document = AsyncMock(side_effect=[types.SimpleNamespace(id=10), types.SimpleNamespace(id=11)])
+        bot.copy_message = AsyncMock(side_effect=[types.SimpleNamespace(id=20), types.SimpleNamespace(id=21)])
+        with tempfile.TemporaryDirectory() as d:
+            source = Path(d, "file.bin")
+            source.write_bytes(b"123456")
+            entry = dict(index=0, name=source.name, size=6)
+            uploader = Uploads(job, receipts, Path(d, "scratch"))
+            await uploader.upload(entry, source)
+            self.assertEqual(bot.send_document.await_count, 2)
+            self.assertEqual(bot.copy_message.await_count, 2)
+            for call, message_id in zip(bot.copy_message.await_args_list, [10, 11]):
+                self.assertEqual(call.kwargs, dict(chat_id=9876, from_chat_id=-1001234567890,
+                                                 message_id=message_id, disable_notification=True))
+            self.assertTrue(await uploader.delivered(entry))
+            await uploader.upload(entry, source)
+            self.assertEqual(bot.send_document.await_count, 2)
+            self.assertEqual(bot.copy_message.await_count, 2)
+            self.assertEqual(sum(r["state"] == "confirmed" for r in receipts.rows.values()), 2)
+            self.assertEqual(sum(r["state"] == "pm_confirmed" for r in receipts.rows.values()), 2)
+
+    async def test_disabled_pm_never_copies(self):
+        job, receipts = self.job(False), FakeReceipts()
+        bot.send_document = AsyncMock(return_value=types.SimpleNamespace(id=10))
+        bot.copy_message = AsyncMock()
+        with tempfile.TemporaryDirectory() as d:
+            source = Path(d, "file.bin")
+            source.write_bytes(b"1234")
+            uploader = Uploads(job, receipts, Path(d, "scratch"))
+            await uploader.upload(dict(index=0, name=source.name, size=4), source)
+            bot.copy_message.assert_not_awaited()
+
+    async def test_pm_reconciles_primary_and_does_not_repeat_ambiguous_copy(self):
+        job, receipts = self.job(), FakeReceipts()
+        entry = dict(index=0, name="file.bin", size=4)
+        uploader = Uploads(job, receipts, Path("/tmp"))
+        key = uploader.key("tg:0:0:0")
+        await uploader.record(key, state="confirmed", chat=job["destinations"][0]["chat"], message_id=42)
+        bot.copy_message = AsyncMock(side_effect=TimeoutError("PM unavailable"))
+        bot.send_document = AsyncMock()
+        with self.assertLogs("ac-test", level="WARNING"):
+            self.assertTrue(await uploader.delivered(entry))
+        self.assertEqual(receipts.rows[uploader.key("pm:tg:0:0:0")]["state"], "pm_sending")
+        self.assertTrue(await Uploads(job, receipts, Path("/tmp")).delivered(entry))
+        bot.copy_message.assert_awaited_once()
+        bot.send_document.assert_not_awaited()
+
+    async def test_mongo_int64_user_id_and_legacy_album_fallback(self):
+        # PyMongo decodes large Telegram IDs using the int subclass Int64.
+        class Int64(int):
+            pass
+        job, receipts = self.job(), FakeReceipts()
+        job["user_id"] = Int64(5_000_000_000)
+        uploader = Uploads(job, receipts, Path("/tmp"))
+        key, album_key = uploader.key("tg:0:0:0"), uploader.key("photo_album:legacy")
+        await uploader.record(album_key, state="album_rejected")
+        await uploader.record(key, state="confirmed", chat=job["destinations"][0]["chat"],
+                              message_id=42, album_key=album_key)
+        bot.copy_message = AsyncMock(return_value=types.SimpleNamespace(id=51))
+        bot.copy_media_group = AsyncMock()
+        self.assertTrue(await uploader.delivered(dict(index=0, name="file.bin", size=4)))
+        bot.copy_message.assert_awaited_once_with(chat_id=job["user_id"],
+            from_chat_id=job["destinations"][0]["chat"], message_id=42, disable_notification=True)
+        bot.copy_media_group.assert_not_awaited()
+
+    async def test_album_copied_once_preserving_group(self):
+        from bot.helper.auto_cycle import telegram
+        job, receipts = self.job(), FakeReceipts()
+        job["split_size"] = 100
+        bot.copy_media_group = AsyncMock(return_value=[types.SimpleNamespace(id=20), types.SimpleNamespace(id=21)])
+        bot.copy_message = AsyncMock()
+        async def send_album(job, items, dest, scratch, status, before_publish=None):
+            await before_publish()
+            return [types.SimpleNamespace(id=10), types.SimpleNamespace(id=11)]
+        with tempfile.TemporaryDirectory() as d:
+            items = [(dict(index=i, name=f"{i}.jpg", size=4), Path(d, f"{i}.jpg")) for i in range(2)]
+            uploader = Uploads(job, receipts, Path(d, "scratch"))
+            with patch.object(telegram, "send_album", AsyncMock(side_effect=send_album)) as send:
+                await uploader.telegram_album(items)
+                for entry, _ in items:
+                    self.assertTrue(await uploader.delivered(entry))
+                await uploader.telegram_album(items)
+                send.assert_awaited_once()
+            bot.copy_media_group.assert_awaited_once_with(chat_id=9876, from_chat_id=-1001234567890,
+                                                         message_id=10, disable_notification=True)
+            bot.copy_message.assert_not_awaited()
+            self.assertEqual(sum(r["state"] == "confirmed" for r in receipts.rows.values()), 2)
 
 class ControllerTests(unittest.IsolatedAsyncioTestCase):
     async def test_resume_after_partial_batch(self):

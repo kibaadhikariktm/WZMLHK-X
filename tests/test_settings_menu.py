@@ -39,7 +39,7 @@ def environment():
     cfg.OWNER_ID = 123
     env = dict(MENU, Config=cfg, CONFIG_DEFAULTS=DEFAULTS, DEFAULT_VALUES={},
                sessions=MENU["MenuSessions"](), pending_inputs={}, deepcopy=deepcopy,
-               ButtonMaker=Buttons, ButtonStyle=NS(DANGER=1, PRIMARY=2), escape=escape,
+               _auto_update_lock=asyncio.Lock(), ButtonMaker=Buttons, ButtonStyle=NS(DANGER=1, PRIMARY=2), escape=escape,
                partial=partial, literal_eval=ast.literal_eval,
                THEMES={"ghost":"Ghost Protocol","black_ops":"Black Ops"},
                normalize_theme=lambda t:t, LOGGER=Mock(), update_buttons=AsyncMock(),
@@ -51,7 +51,7 @@ def environment():
                sabnzbd_client=NS(), aria2_options={}, qbit_options={}, nzb_options={})
     names = {"default_value", "read_only", "config_detail", "page_buttons", "get_buttons",
              "cancel_input", "edit_bot_settings", "apply_variable", "admin_password_owner",
-             "search_settings", "is_bot_command"}
+             "search_settings", "is_bot_command", "change_auto_update"}
     tree = ast.parse((ROOT/"bot/modules/bot_settings.py").read_text())
     nodes = [n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name in names]
     for n in nodes:
@@ -165,6 +165,44 @@ class MenuFlow(unittest.IsolatedAsyncioTestCase):
         await env["edit_bot_settings"](None, self.query("resetvar AUTO_CYCLE_PIPELINE"))
         self.assertFalse(cfg.AUTO_CYCLE_PIPELINE)
         self.assertEqual(env["database"].update_config.await_args.args[0], {"AUTO_CYCLE_PIPELINE": False})
+
+    async def test_auto_update_switch_saves_before_activation_and_reset(self):
+        cfg, env = self.setup_flow()
+        cfg.DATABASE_URL = "mongodb://test"
+        self.assertTrue(cfg.AUTO_UPDATE)
+        msg, buttons = await env["get_buttons"]("AUTO_UPDATE", "detail")
+        self.assertIn("Owner only", msg)
+        self.assertIn(("Turn OFF", "botset toggle AUTO_UPDATE"), buttons)
+        async def save(values):
+            self.assertNotEqual(cfg.AUTO_UPDATE, values["AUTO_UPDATE"])
+        env["database"].update_config.side_effect = save
+        await env["edit_bot_settings"](None, self.query("toggle AUTO_UPDATE"))
+        self.assertFalse(cfg.AUTO_UPDATE)
+        env["database"].update_config.assert_awaited_once_with({"AUTO_UPDATE": False})
+        await env["edit_bot_settings"](None, self.query("resetvar AUTO_UPDATE"))
+        self.assertTrue(cfg.AUTO_UPDATE)
+        self.assertEqual(env["database"].update_config.await_args.args[0], {"AUTO_UPDATE": True})
+
+    async def test_auto_update_write_failure_keeps_old_value(self):
+        cfg, env = self.setup_flow()
+        cfg.DATABASE_URL = "mongodb://test"
+        env["database"].update_config.side_effect = OSError("offline")
+        q = self.query("toggle AUTO_UPDATE")
+        await env["edit_bot_settings"](None, q)
+        self.assertTrue(cfg.AUTO_UPDATE)
+        self.assertIn("Could not save", q.answer.await_args.args[0])
+
+    async def test_auto_update_requires_db_and_owner(self):
+        cfg, env = self.setup_flow()
+        q = self.query("toggle AUTO_UPDATE")
+        await env["edit_bot_settings"](None, q)
+        self.assertIn("MongoDB required", q.answer.await_args.args[0])
+        cfg.DATABASE_URL = "mongodb://test"
+        q = self.query("toggle AUTO_UPDATE", msg=panel(mid=2), user=456)
+        await env["edit_bot_settings"](None, q)
+        self.assertIn("owner", q.answer.await_args.args[0])
+        self.assertTrue(cfg.AUTO_UPDATE)
+        env["database"].update_config.assert_not_awaited()
 
     async def test_reset_restores_boolean_and_queue(self):
         cfg, env = self.setup_flow()

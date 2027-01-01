@@ -6,7 +6,6 @@ import importlib.util
 import logging
 import os
 import runpy
-import subprocess
 import sys
 import tempfile
 import types
@@ -74,6 +73,18 @@ class ConfigTests(unittest.TestCase):
             self.assertEqual(c.get(key), SAVED[key], key)
         self.assertEqual(c.TORRENT_TIMEOUT, 600)
         self.assertEqual(c.get("WEB_SINGLE_PROCESS"), False)
+
+    def test_auto_update_defaults_to_on_and_bot_saved_setting_wins(self):
+        local = LOCAL | {MODE_KEY: False, "OWNER_ID": 123, "TELEGRAM_HASH": "hash", "AUTO_UPDATE": False}
+        for source in (LOCAL, local):
+            with self.subTest(mode=source[MODE_KEY]):
+                c = load_config(source, {"AUTO_UPDATE": "false"})
+                self.assertTrue(c.AUTO_UPDATE)
+                c.load_dict(SAVED | {"AUTO_UPDATE": False})
+                self.assertFalse(c.AUTO_UPDATE)
+                self.assertFalse(c.persisted_values()["AUTO_UPDATE"])
+                c.load_dict(SAVED | {"AUTO_UPDATE": "on"})
+                self.assertTrue(c.AUTO_UPDATE)
 
     def test_env_precedence_only_for_deployment_keys(self):
         c = load_config(LOCAL, {"BASE_URL": "https://env.example/", "BOT_TOKEN": "321:another",
@@ -239,6 +250,16 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
         self.deploy.replace_one.assert_awaited_once()
         self.assertNotIn(MODE_KEY, self.deploy.replace_one.call_args.args[1])
 
+    async def test_legacy_deployment_change_does_not_reset_auto_update(self):
+        local = LOCAL | {MODE_KEY: False, "OWNER_ID": 123, "TELEGRAM_HASH": "hash",
+                         "AUTO_UPDATE": True}
+        self.config.find_one.return_value = SAVED | {"AUTO_UPDATE": False}
+        self.env["Config"] = load_config(local)
+        with patch.dict(sys.modules, {"config": config_module(local)}):
+            await self.env["_load_legacy_config"]("123")
+        self.assertFalse(self.env["Config"].AUTO_UPDATE)
+        self.assertNotIn("AUTO_UPDATE", self.deploy.replace_one.call_args.args[1])
+
     async def test_legacy_unchanged_uses_saved_values(self):
         local = LOCAL | {MODE_KEY: False, "OWNER_ID": 123, "TELEGRAM_HASH": "hash"}
         self.env["Config"] = load_config(local)
@@ -287,8 +308,8 @@ class PersistenceTests(unittest.IsolatedAsyncioTestCase):
 
 
 class UpdaterTests(unittest.TestCase):
-    def run_updater(self, *, local=LOCAL, saved=SAVED, env=None, git_overwrites=False,
-                    config_exists=True, expected_exit=None, transient=0):
+    def run_updater(self, *, local=LOCAL, saved=SAVED, env=None,
+                    config_exists=True, expected_exit=0, transient=0, snapshot=None):
         with tempfile.TemporaryDirectory() as directory:
             cwd = os.getcwd()
             os.chdir(directory)
@@ -304,30 +325,25 @@ class UpdaterTests(unittest.TestCase):
                     db_config.find_one.return_value = saved
                 db = types.SimpleNamespace(settings=types.SimpleNamespace(
                     config=db_config, deployConfig=Mock()))
-                db.settings.deployConfig.find_one.return_value = None
+                db.settings.deployConfig.find_one.return_value = snapshot
                 conn = Mock(wzmlx=db)
                 conn.__enter__ = Mock(return_value=conn)
                 conn.__exit__ = Mock(return_value=False)
                 client = Mock(return_value=conn)
-                def run(command, **kwargs):
-                    if git_overwrites and command[:2] == ["git", "reset"]:
-                        fp.write_bytes(b"# upstream replacement")
-                    return types.SimpleNamespace()
-                runner = Mock(side_effect=run)
+                # The transaction itself is exercised against real local Git
+                # repositories in test_restart_update_policy.py.
+                runner = Mock(return_value=0)
                 modules = {"config":config_module(local),
                            "pymongo":types.ModuleType("pymongo"),
                            "pymongo.mongo_client":types.SimpleNamespace(MongoClient=client),
                            "pymongo.server_api":types.SimpleNamespace(ServerApi=Mock()),
                            "pymongo.errors":types.SimpleNamespace(PyMongoError=FakePyMongoError)}
                 with patch.dict(sys.modules, modules), patch.dict(os.environ, env or {}, clear=True), \
-                     patch.object(subprocess, "run", runner), patch("time.sleep"), \
+                     patch("runtime_update.update_release", runner), patch("time.sleep"), \
                      patch("logging.basicConfig"), patch("logging.FileHandler", return_value=logging.NullHandler()):
-                    if expected_exit is not None:
-                        with self.assertRaises(SystemExit) as cm:
-                            runpy.run_path(str(ROOT / "update.py"))
-                        self.assertEqual(cm.exception.code, expected_exit)
-                    else:
+                    with self.assertRaises(SystemExit) as cm:
                         runpy.run_path(str(ROOT / "update.py"))
+                    self.assertEqual(cm.exception.code, expected_exit)
                 if config_exists:
                     self.assertEqual(fp.read_bytes(), original)
                 else:
@@ -338,32 +354,56 @@ class UpdaterTests(unittest.TestCase):
 
     def test_db_disables_local_git_and_package_update(self):
         runner, config, deploy, client = self.run_updater()
-        runner.assert_not_called()
+        runner.assert_called_once()
+        self.assertEqual(runner.call_args.args[1:], ("", "saved-branch", False, True))
         config.find_one.assert_called_once_with({"_id":"123"}, {"_id":0})
         deploy.find_one.assert_not_called()
         self.assertEqual(client.call_args.args[0], "mongodb://local")
 
-    def test_saved_upstream_and_git_restore(self):
+    def test_disabled_saved_setting_skips_both_git_and_packages(self):
+        for mode in (True, False):
+            for snapshot in (None, {"changed": True}):
+                with self.subTest(mode=mode, snapshot=snapshot):
+                    saved = SAVED | {"AUTO_UPDATE": False, "UPSTREAM_REPO": "repo", "UPDATE_PKGS": True}
+                    runner, *_ = self.run_updater(local=LOCAL | {MODE_KEY: mode, "AUTO_UPDATE": True},
+                        saved=saved, env={"AUTO_UPDATE": "true", "WZ_RUNTIME_UPDATES": "1"},
+                        expected_exit=11, snapshot=snapshot)
+                    runner.assert_not_called()
+
+    def test_reenabled_saved_setting_resumes_updates(self):
+        saved = SAVED | {"AUTO_UPDATE": True, "UPSTREAM_REPO": "repo", "UPDATE_PKGS": False}
+        runner, *_ = self.run_updater(local=LOCAL | {"AUTO_UPDATE": False}, saved=saved,
+                                     env={"AUTO_UPDATE": "false"})
+        self.assertEqual(runner.call_args.args[1:], ("repo", "saved-branch", False, True))
+
+    def test_missing_auto_update_defaults_to_on(self):
+        saved = SAVED | {"UPSTREAM_REPO": "repo", "UPDATE_PKGS": False}
+        runner, *_ = self.run_updater(saved=saved)
+        self.assertEqual(runner.call_args.args[1:], ("repo", "saved-branch", False, True))
+
+    def test_invalid_saved_auto_update_never_enables_updates(self):
+        runner, *_ = self.run_updater(saved=SAVED | {"AUTO_UPDATE": "invalid"}, expected_exit=11)
+        runner.assert_not_called()
+
+    def test_saved_upstream_and_package_policy(self):
         saved = SAVED | {"UPSTREAM_REPO":"https://db.example/repo.git","UPDATE_PKGS":True}
-        runner, *_ = self.run_updater(saved=saved, git_overwrites=True)
-        commands = [call.args[0] for call in runner.call_args_list]
-        self.assertIn(["git","remote","add","origin","https://db.example/repo.git"], commands)
-        self.assertIn(["git","reset","--hard","-q","origin/saved-branch"],commands)
-        self.assertTrue(any(cmd[:3] == ["uv","pip","install"] for cmd in commands))
+        runner, *_ = self.run_updater(saved=saved)
+        self.assertEqual(runner.call_args.args[1:],
+                         ("https://db.example/repo.git", "saved-branch", True, True))
 
     def test_repository_update_does_not_enable_package_updates(self):
         saved = SAVED | {"UPSTREAM_REPO": "https://db.example/repo.git", "UPDATE_PKGS": False}
-        runner, *_ = self.run_updater(saved=saved, git_overwrites=True)
-        commands = [call.args[0] for call in runner.call_args_list]
-        self.assertIn(["git", "fetch", "origin", "-q"], commands)
-        self.assertIn(["git", "reset", "--hard", "-q", "origin/saved-branch"], commands)
-        self.assertFalse(any(cmd[:3] == ["uv", "pip", "install"] for cmd in commands))
+        runner, *_ = self.run_updater(saved=saved)
+        self.assertEqual(runner.call_args.args[1:],
+                         ("https://db.example/repo.git", "saved-branch", False, True))
 
-    def test_git_restore_env_only(self):
+    def test_env_only_uses_mongodb_transaction(self):
         saved = SAVED | {"UPSTREAM_REPO":"https://db.example/repo.git"}
-        self.run_updater(local={}, saved=saved, git_overwrites=True, config_exists=False,
+        runner, *_ = self.run_updater(local={}, saved=saved, config_exists=False,
                          env={"BOT_TOKEN":"123:local", "DATABASE_URL":"mongodb://env",
                               "USE_MONGODB_CONFIG":"true"})
+        self.assertEqual(runner.call_args.args[1:],
+                         ("https://db.example/repo.git", "saved-branch", False, True))
 
     def test_missing_document_no_command(self):
         runner, *_ = self.run_updater(saved=None, expected_exit=1)
@@ -372,7 +412,7 @@ class UpdaterTests(unittest.TestCase):
     def test_retry(self):
         runner, config, *_ = self.run_updater(transient=2)
         self.assertEqual(config.find_one.call_count, 3)
-        runner.assert_not_called()
+        runner.assert_called_once()
 
     def test_unavailable_db_no_command(self):
         runner, config, *_ = self.run_updater(transient=3, expected_exit=1)
@@ -383,7 +423,7 @@ class UpdaterTests(unittest.TestCase):
         runner, config, deploy, _ = self.run_updater(local=LOCAL | {MODE_KEY:False})
         deploy.find_one.assert_called_once()
         self.assertEqual(config.find_one.call_args.args[0], {"_id":"123"})
-        runner.assert_not_called()
+        self.assertEqual(runner.call_args.args[1:], ("", "saved-branch", False, False))
 
 
 if __name__ == "__main__":

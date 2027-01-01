@@ -28,7 +28,7 @@ With True, startup does not overwrite the saved deployment snapshot and
 does not write the four deployment-specific keys back into saved settings.
 MongoDB's stored config.py backup is not restored over the supplied file.
 Other private files, users, RSS, engine options and task state follow the
-existing startup paths. Git checkout preserves the original config.py (or
+existing startup paths. The staged Git update preserves the original config.py (or
 its absence for an environment-only deployment).
 
 Config edits through /bsetting still work for ordinary variables and persist.
@@ -41,8 +41,13 @@ stops with a clear message. Transient MongoDB read errors are retried three
 times with bounded read time and no local-config fallback. This is deliberate:
 starting with defaults could permanently overwrite customized settings.
 
-The Git/package updater also follows the same policy. If you have auto Git
-updates enabled, ensure the **MongoDB-saved** upstream repository and branch
+The Git/package updater also follows the same policy. Every full restart checks
+the saved, owner-controlled AUTO_UPDATE setting (default True if absent), and
+UPDATE_PKGS separately controls dependency updates. Turn AUTO_UPDATE off in
+/bsettings → Web & Deployment to skip both update actions. A connected MongoDB
+is required to change this preference; a missing record in legacy mode defaults
+to ON. The switch is not taken from deployment environment or config.py in
+either mode. If you have automatic updates enabled, ensure the **MongoDB-saved** upstream repository and branch
 contain this patch; an older checkout could remove the new feature. As with
 any startup dependency, a prolonged MongoDB outage can prevent a Heroku
 dyno from becoming ready; this mode does not change Heroku's restart policy.

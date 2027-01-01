@@ -166,7 +166,8 @@ WZ_ADMIN_PASSWORD|Web admin password (minimum 16 characters); empty disables adm
 WEB_PINCODE|Require PIN for file selection where supported.
 UPSTREAM_REPO|Repository URL used for updates.
 UPSTREAM_BRANCH|Repository branch used for updates.
-UPDATE_PKGS|Allow runtime package updates subject to deployment policy.
+AUTO_UPDATE|Fetch the latest repository on every full restart. OFF skips Git and package updates. Saved in MongoDB; owner only.
+UPDATE_PKGS|Refresh dependencies when AUTO_UPDATE is ON; OFF still allows repository updates.
 """),
     "integrations": ("Integrations", """
 DEBRID_LINK_API|Debrid-Link API credential.
@@ -227,6 +228,7 @@ ALIASES = {
     "LOG_ARCHIVE_ENABLED": "restart logs mongodb archive",
     "BOT_THEME": "font style ghost black ops",
     "KEEPALIVE_ENABLED": "keep alive heroku ping",
+    "AUTO_UPDATE": "automatic upstream github git repo restart dyno fetch update",
     "LEECH_SPLIT_SIZE": "split filesize telegram",
 }
 REQUIRED = frozenset({"BOT_TOKEN", "OWNER_ID", "TELEGRAM_API", "TELEGRAM_HASH"})
@@ -235,7 +237,7 @@ RESTART_KEYS = frozenset({
     "CMD_SUFFIX", "OWNER_ID", "USER_SESSION_STRING", "TELEGRAM_HASH",
     "TELEGRAM_API", "BOT_TOKEN", "TG_PROXY", "HELPER_TOKENS", "TIMEZONE",
     "SET_COMMANDS", "LOG_ARCHIVE_ENABLED", "LOG_ARCHIVE_INTERVAL",
-    "LOG_ARCHIVE_RETENTION_HOURS", "UPDATE_PKGS", "SYNC_WORKERS",
+    "LOG_ARCHIVE_RETENTION_HOURS", "AUTO_UPDATE", "UPDATE_PKGS", "SYNC_WORKERS",
 })
 _SECRET_PARTS = {"TOKEN", "TOKENS", "PASSWORD", "PASS", "HASH", "KEY", "API", "SECRET", "SESSION", "USERNAME", "EMAIL", "PROXY", "AUTH", "CREDENTIAL", "CREDENTIALS"}
 _SECRET_KEYS = {"DATABASE_URL", "UPSTREAM_REPO", "USENET_SERVERS", "RCLONE_FLAGS", "SEARCH_API_LINK", "SEARCH_PLUGINS", "RCLONE_SERVE_USER", "YT_DLP_OPTIONS", "UPLOAD_PATHS", "FFMPEG_CMDS"}

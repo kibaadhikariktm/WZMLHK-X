@@ -4,7 +4,7 @@ from os import getenv
 from re import fullmatch
 
 from deployment_config import (
-    MODE_KEY, deployment_values, editable_key, mongo_mode,
+    MODE_KEY, auto_update_enabled, deployment_values, editable_key, mongo_mode,
     persistable_values, read_local_config,
 )
 
@@ -209,6 +209,7 @@ class Config:
     UPLOAD_PATHS = {}
     UPSTREAM_REPO = ""
     UPSTREAM_BRANCH = "master"
+    AUTO_UPDATE = True  # Bot-managed; saved in MongoDB, not deployment config.
     UPDATE_PKGS = True
     USENET_SERVERS = []
     USER_SESSION_STRING = ""
@@ -287,7 +288,7 @@ class Config:
         except ModuleNotFoundError:
             return
         for attr in dir(settings):
-            if attr != MODE_KEY and hasattr(cls, attr):
+            if attr not in (MODE_KEY, "AUTO_UPDATE") and hasattr(cls, attr):
                 value = getattr(settings, attr)
                 if attr == "WZ_ADMIN_PASSWORD":
                     setattr(cls, attr, cls._convert_env_type(attr, value))
@@ -326,8 +327,8 @@ class Config:
     def load_env(cls):
         config_vars = cls.get_all()
         for key in config_vars:
-            if key in (MODE_KEY, "WZ_ADMIN_PASSWORD"):
-                continue  # Admin password is managed via config.py / MongoDB only.
+            if key in (MODE_KEY, "WZ_ADMIN_PASSWORD", "AUTO_UPDATE"):
+                continue  # These settings are not controlled by environment variables.
             env_value = getenv(key)
             if env_value is not None:
                 converted_value = cls._convert_env_type(key, env_value)
@@ -335,6 +336,8 @@ class Config:
 
     @classmethod
     def _convert_env_type(cls, key, value):
+        if key == "AUTO_UPDATE":
+            return auto_update_enabled(value)
         if key == "WZ_ADMIN_PASSWORD":
             value = value.strip() if isinstance(value, str) else ""
             return value if len(value) >= 16 else ""

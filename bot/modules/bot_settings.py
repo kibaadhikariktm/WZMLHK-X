@@ -71,6 +71,7 @@ from .search import initiate_search_tools
 sessions = MenuSessions()
 pending_inputs = {}
 _admin_password_lock = Lock()
+_auto_update_lock = Lock()
 DEFAULT_VALUES = {
     "LEECH_SPLIT_SIZE": TgClient.MAX_SPLIT_SIZE,
     "RSS_DELAY": 600,
@@ -135,7 +136,9 @@ def config_detail(buttons, key):
             buttons.data_button("Reset to Default", f"botset resetvar {key}")
         if sensitive(key):
             msg += "\n\n<i>Credentials are hidden; edit in the owner's private chat.</i>"
-        if key in RESTART_KEYS:
+        if key == "AUTO_UPDATE":
+            msg += "\n\n<i>Owner only. Requires MongoDB; applies at the next full restart.</i>"
+        elif key in RESTART_KEYS:
             msg += "\n\n<i>May require a bot restart to take effect.</i>"
     if not sensitive(key) and len(str(value)) > 850:
         buttons.data_button("Full Value", f"botset full {key}")
@@ -371,6 +374,21 @@ def admin_password_owner(user, chat):
             and Config.OWNER_ID > 0)
 
 
+async def change_auto_update(action):
+    """Keep the previous setting on an unsuccessful database write."""
+    async with _auto_update_lock:
+        if not Config.DATABASE_URL or getattr(database, "_return", True):
+            return "Connected MongoDB required. Setting not changed."
+        value = True if action == "resetvar" else not Config.AUTO_UPDATE
+        try:
+            await database.update_config({"AUTO_UPDATE": value})
+        except Exception:
+            LOGGER.warning("Could not save automatic update preference")
+            return "Could not save update preference. Try again."
+        Config.set("AUTO_UPDATE", value)
+        return None
+
+
 async def change_admin_password(value):
     """Persist before activation; only reload the web child, not the bot."""
     if not isinstance(value, str) or (value and len(value.strip()) < 16):
@@ -428,6 +446,9 @@ async def apply_variable(pre_message, key, value):
     if Config.DATABASE_URL and getattr(database, "_return", False):
         await send_message(pre_message, "Database unavailable. Setting not changed.")
         return await update_buttons(pre_message, key, "detail")
+    if key == "AUTO_UPDATE":
+        await send_message(message, "Use the owner's ON/OFF button.")
+        return await update_buttons(message, key, "detail")
     if key == "WZ_ADMIN_PASSWORD":
         value = value.strip()
         if len(value) < 16:
@@ -909,6 +930,16 @@ async def edit_bot_settings(client, query):
                 return await query.answer("Change this setting through deployment configuration.", show_alert=True)
             if sensitive(key) and not admin_password_owner(query.from_user, message.chat):
                 return await query.answer("Change credentials in the bot owner's private chat.", show_alert=True)
+        if key == "AUTO_UPDATE" and action in ("change", "toggle", "resetvar"):
+            if query.from_user.id != Config.OWNER_ID:
+                return await query.answer("Only the bot owner can change automatic updates.", show_alert=True)
+            if action == "change":
+                return await query.answer("Use the ON/OFF button.", show_alert=True)
+            error = await change_auto_update(action)
+            if error:
+                return await query.answer(error, show_alert=True)
+            await query.answer("Saved. Applies at the next full restart.")
+            return await update_buttons(message, key, "detail")
         if action == "resetvar" and Config.DATABASE_URL and getattr(database, "_return", False):
             return await query.answer("Database unavailable. Setting not changed.", show_alert=True)
         if action == "resetvar" and key in REQUIRED:

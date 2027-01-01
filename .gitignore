@@ -28,3 +28,6 @@ __pycache__/
 # Runtime restart notification handoff (never track in Git).
 /.restartmsg
 /.restartmsg.tmp
+
+# Staged runtime updates, rollback data and private update outcomes.
+/.runtime-update/

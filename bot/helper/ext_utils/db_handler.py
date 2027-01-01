@@ -51,6 +51,7 @@ class DbManager:
             if not key.startswith("__")
         }
         config_file.pop(MODE_KEY, None)
+        config_file.pop("AUTO_UPDATE", None)
         await self.db.settings.deployConfig.replace_one(
             {"_id": TgClient.ID}, config_file, upsert=True
         )

@@ -13,6 +13,11 @@ DB_TIMEOUT = 6  # seconds per configuration read
 DB_RETRY_DELAY = 1
 
 
+def auto_update_enabled(value=True):
+    """A missing setting defaults to ON; invalid saved values never enable updates."""
+    return str(value).strip().lower() in ("true", "1", "yes", "on")
+
+
 def read_local_config():
     try:
         settings = import_module("config")

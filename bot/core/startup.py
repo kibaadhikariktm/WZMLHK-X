@@ -126,11 +126,13 @@ async def _load_legacy_config(BOT_ID):
     )
 
     config_file.pop(MODE_KEY, None)
+    config_file.pop("AUTO_UPDATE", None)
     old_config = await database.db.settings.deployConfig.find_one(
         {"_id": BOT_ID}, {"_id": 0}
     )
     if old_config is not None:
         old_config.pop(MODE_KEY, None)
+        old_config.pop("AUTO_UPDATE", None)
     if old_config is None:
         await database.db.settings.deployConfig.replace_one(
             {"_id": BOT_ID}, config_file, upsert=True

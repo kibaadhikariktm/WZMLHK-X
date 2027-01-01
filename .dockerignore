@@ -1,0 +1,4 @@
+# Never bake runtime update state or an old restart notification into an image.
+.runtime-update/
+.restartmsg
+.restartmsg.tmp

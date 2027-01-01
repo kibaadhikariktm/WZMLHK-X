@@ -2,6 +2,8 @@
 import ast
 import html
 import io
+import json
+import os
 import re
 import runpy
 import sys
@@ -70,26 +72,54 @@ class ThemeTests(unittest.IsolatedAsyncioTestCase):
         bot.send_message.assert_awaited_once_with(chat_id=-10012, text=RENDER(other),
             disable_web_page_preview=True, disable_notification=True)
 
-    async def test_restart_shows_configured_remote_branch_and_commit(self):
+    async def restart_panel(self, update, branch, commit, *, has_git=True, outcome=None):
         import asyncio
         import logging
         from datetime import datetime, timezone
         bot = NS(edit_message_text=AsyncMock())
         remove = AsyncMock()
+        cmd = AsyncMock(side_effect=[(branch, "", 0), (commit, "", 0)])
         env = load_functions("bot/modules/restart.py", {"restart_notification"},
-            dict(aiopath=NS(isfile=AsyncMock(return_value=True), exists=AsyncMock(return_value=True)),
+            dict(aiopath=NS(isfile=AsyncMock(return_value=True), exists=AsyncMock(return_value=has_git)),
                  open=lambda *_: io.StringIO("-10011\n23\n"), datetime=datetime,
                  timezone=lambda _: timezone.utc, escape=html.escape, asyncio=asyncio,
                  Config=NS(UPSTREAM_BRANCH="wzv3.1.7", INCOMPLETE_TASK_NOTIFIER=False,
                            INCOMPLETE_TASK_RESUME=False, DATABASE_URL=""),
-                 cmd_exec=AsyncMock(return_value=("6d64fe1", "", 0)), TgClient=NS(bot=bot),
-                 remove=remove, themed_message=RENDER, LOGGER=logging.getLogger("test")))
-        await env["restart_notification"]()
-        message = bot.edit_message_text.await_args.kwargs["text"]
-        self.assertIn("wzv3.1.7 (<code>6d64fe1</code>)", message)
-        self.assertNotIn("v3.1.3-x", message)
-        env["cmd_exec"].assert_awaited_once_with(["git", "rev-parse", "--short=7", "HEAD"])
+                 cmd_exec=cmd, TgClient=NS(bot=bot), os=os, json=json,
+                 Path=lambda *_: NS(read_text=lambda: json.dumps(outcome)),
+                 remove=remove, themed_message=lambda text: text, LOGGER=logging.getLogger("test")))
+        with patch.dict(os.environ, {"WZ_RESTART_UPDATE": update}):
+            await env["restart_notification"]()
         remove.assert_awaited_once_with(".restartmsg")
+        return bot.edit_message_text.await_args.kwargs["text"], cmd
+
+    async def test_restart_shows_actual_branch_and_commit(self):
+        message, cmd = await self.restart_panel("completed", "wzv3.1.7", "6d64fe1",
+            outcome={"status":"applied", "git":"applied", "packages":"skipped"})
+        self.assertIn("wzv3.1.7 (<code>6d64fe1</code>)", message)
+        self.assertIn("<b>Git:</b> Applied", message)
+        self.assertIn("<b>Packages:</b> Skipped", message)
+        self.assertEqual([c.args[0] for c in cmd.await_args_list],
+                         [["git", "symbolic-ref", "--short", "HEAD"], ["git", "rev-parse", "--short=7", "HEAD"]])
+
+    async def test_restart_failed_update_shows_old_branch_and_target(self):
+        message, _ = await self.restart_panel("failed", "previous", "abc1234")
+        self.assertIn("Restarted — Update Failed", message)
+        self.assertIn("previous (<code>abc1234</code>)", message)
+        self.assertIn("<b>Target:</b> wzv3.1.7", message)
+        self.assertIn("previous release retained", message)
+
+    async def test_restart_shows_disabled_update_setting(self):
+        message, _ = await self.restart_panel("disabled", "candidate", "abc1234")
+        self.assertIn("Disabled in Bot Settings", message)
+        self.assertIn("Restarted Successfully!", message)
+
+    async def test_restart_without_git_does_not_invent_branch(self):
+        message, cmd = await self.restart_panel("", "", "", has_git=False)
+        self.assertIn("Unavailable (<code>N/A</code>)", message)
+        self.assertIn("<b>Target:</b> wzv3.1.7", message)
+        self.assertIn("Not verified", message)
+        cmd.assert_not_awaited()
 
     def test_help_uses_brand_without_changing_command_suffix_or_urls(self):
         command = types.ModuleType("bot.helper.telegram_helper.bot_commands")

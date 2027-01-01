@@ -1,5 +1,7 @@
 import asyncio
 import os
+import json
+from pathlib import Path
 from asyncio import create_subprocess_exec, gather
 from datetime import datetime
 from html import escape
@@ -87,30 +89,53 @@ async def restart_notification():
 
     now = datetime.now(timezone("Asia/Kolkata"))
 
-    # Git is reset to the configured remote ref; the local branch name may
-    # still be master after the runtime updater reinitializes the repository.
-    branch_name = escape(str(Config.UPSTREAM_BRANCH or "").strip() or "wzv3")
-    commit_hash = "N/A"
+    target_branch = escape(str(Config.UPSTREAM_BRANCH or "").strip() or "wzv3")
+    branch_name, commit_hash = "Unavailable", "N/A"
     if await aiopath.exists(".git"):
         try:
-            commit, _, code = await cmd_exec(
-                ["git", "rev-parse", "--short=7", "HEAD"]
-            )
+            branch, _, code = await asyncio.wait_for(
+                cmd_exec(["git", "symbolic-ref", "--short", "HEAD"]), 5)
+            if code == 0 and branch:
+                branch_name = escape(branch)
+            commit, _, code = await asyncio.wait_for(
+                cmd_exec(["git", "rev-parse", "--short=7", "HEAD"]), 5)
             if code == 0 and commit:
                 commit_hash = escape(commit)
-        except OSError:
+        except (OSError, TimeoutError):
             pass
+
+    # The configured target is not proof that this version was fetched.
+    revision_line = f"├ <b>Branch:</b> {branch_name} (<code>{commit_hash}</code>)"
+    if branch_name != target_branch:
+        revision_line += f"\n├ <b>Target:</b> {target_branch}"
+    run = os.getenv("WZ_RESTART_UPDATE", "")
+    update_line = "└ <b>Update:</b> Not verified"
+    if run == "failed":
+        update_line = "└ <b>Update:</b> Failed; previous release retained"
+    elif run == "disabled":
+        update_line = "└ <b>Update:</b> Disabled in Bot Settings"
+    elif run == "completed":
+        try:
+            result = json.loads(Path(".runtime-update/result.json").read_text())
+            git = {"applied": "Applied", "skipped": "Skipped"}.get(result.get("git"))
+            packages = {"installed": "Installed", "skipped": "Skipped"}.get(result.get("packages"))
+            if git and packages and result.get("status") in ("applied", "skipped"):
+                update_line = f"├ <b>Git:</b> {git}\n└ <b>Packages:</b> {packages}"
+        except (OSError, ValueError, TypeError, AttributeError):
+            pass
+    heading = "Restarted — Update Failed" if run == "failed" else "Restarted Successfully!"
 
     if msg_id:
         try:
             await asyncio.wait_for(TgClient.bot.edit_message_text(
                 chat_id=chat_id,
                 message_id=msg_id,
-                text=themed_message(f"""<b>[ MONARCH // CLOUD ]</b>\n<b>Restarted Successfully!</b>
+                text=themed_message(f"""<b>[ MONARCH // CLOUD ]</b>\n<b>{heading}</b>
 ├ <b>Date:</b> {now.strftime("%d/%m/%y")}
 ├ <b>Time:</b> {now.strftime("%I:%M:%S %p")}
 ├ <b>TimeZone:</b> Asia/Kolkata
-└ <b>Branch:</b> {branch_name} (<code>{commit_hash}</code>)"""),
+{revision_line}
+{update_line}"""),
             ), 10)
         except Exception as e:
             LOGGER.warning("Restart confirmation could not be edited (%s); marker retained",
@@ -134,7 +159,8 @@ async def restart_notification():
 ├ <b>Date:</b> {now.strftime("%d/%m/%y")}
 ├ <b>Time:</b> {now.strftime("%I:%M:%S %p")}
 ├ <b>TimeZone:</b> Asia/Kolkata
-└ <b>Branch:</b> {branch_name} (<code>{commit_hash}</code>)"""
+{revision_line}
+{update_line}"""
                 for tag, links in data.items():
                     msg += f"\n\n{tag}: "
                     for index, link in enumerate(links, start=1):
@@ -231,6 +257,7 @@ async def confirm_restart(_, query):
                 osexecl("/bin/bash", "bash", "start.sh", "--manual-restart")
             except OSError:
                 LOGGER.exception("Restart exec failed, retrying directly")
+                os.environ.pop("WZ_RESTART_UPDATE", None)
                 osexecl(executable, executable, "-m", "bot")
     else:
         await delete_message(message, reply_to)

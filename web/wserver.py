@@ -9,6 +9,8 @@ bot_loop = new_event_loop()
 set_event_loop(bot_loop)
 
 from asyncio import TimeoutError
+from base64 import b64decode
+from hmac import compare_digest
 from os import getenv
 from urllib.parse import urlparse
 from logging import INFO, WARNING, FileHandler, StreamHandler, basicConfig, getLogger
@@ -139,7 +141,7 @@ async def protected_proxy(service: str, path: str, request: Request):
         raise HTTPException(status_code=404, detail="Service disabled")
     service_info = SERVICES[service]
     base = service_info["url"]
-    url = f"{base}/{path}" if path else base
+    url = f"{base.rstrip('/')}/{path}" if path else base
     headers = {k: v for k, v in request.headers.items() if k.lower() not in {"host", "authorization", "proxy-authorization", "content-length"}}
     body = await request.body()
     return await proxy_fetch(

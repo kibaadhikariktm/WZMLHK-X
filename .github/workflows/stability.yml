@@ -1,0 +1,46 @@
+name: Stability checks
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  offline-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ['3.12', '3.13']
+
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: requirements-test.txt
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Install offline test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+          ffmpeg -version
+          ffprobe -version
+          python -m pip install -r requirements-test.txt
+      - name: Check syntax and undefined names
+        run: |
+          python -m compileall -q bot web tests myjd sabnzbdapi plugins *.py
+          python -m ruff check --select F821,F822,F823 .
+      - name: Run Python regression tests
+        run: python -m pytest -q
+      - name: Run selector UI tests
+        run: node tests/test_selector_ui.js

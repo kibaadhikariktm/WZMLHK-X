@@ -1,6 +1,7 @@
 """Offline regression tests; fake bot modules are isolated in a subprocess."""
 import asyncio
 import ast
+import logging
 import os
 from pathlib import Path
 import subprocess
@@ -226,27 +227,46 @@ if __name__ == "__main__":
                         return setter
                     def build(self):
                         return self.data
-                class Event:
+                class Event(asyncio.Event):
                     async def wait(self):
                         calls.append(("slot", None))
+                        self.set()
+                        return await super().wait()
+
+                class QueueStatus:
+                    def __init__(self, listener, gid, state):
+                        self.listener, self._gid = listener, gid
                 l = listener(mid=123, name="", link="magnet:test", message=None, multi=1,
                              is_rss=False, select=manual, custom_name="", on_download_start=AsyncMock(),
                              on_download_error=AsyncMock())
                 p = ROOT / "bot/helper/mirror_leech_utils/download_utils/qbit_download.py"
-                fn = next(node for node in ast.parse(p.read_text()).body
-                          if isinstance(node, ast.AsyncFunctionDef) and node.name == "_add_filtered_qb")
+                # Exercise the real registration/cleanup helpers alongside the
+                # filtered path. Only the external services and queue are faked.
+                names = {"PendingQbitStatus", "QbitRegistrationTimeout", "_pending_status",
+                         "_add_and_find_torrent", "_remove_owned_registration",
+                         "_abort_registration", "_add_filtered_qb"}
+                constants = {"QB_REGISTRATION_TIMEOUT", "QB_CLEANUP_TIMEOUT"}
+                nodes = [node for node in ast.parse(p.read_text()).body
+                         if getattr(node, "name", None) in names
+                         or (isinstance(node, ast.Assign) and any(
+                             isinstance(target, ast.Name) and target.id in constants
+                             for target in node.targets))]
                 env = dict(TorrentManager=types.SimpleNamespace(qbittorrent=types.SimpleNamespace(
                     torrents=q, app=types.SimpleNamespace(version=AsyncMock(return_value="v5.1.0")))),
                     AddFormBuilder=Form, aiopath=types.SimpleNamespace(exists=AsyncMock(return_value=False)),
                     check_running_tasks=AsyncMock(return_value=(queued, Event() if queued else None)),
                     task_dict_lock=asyncio.Lock(), task_dict={}, QbittorrentStatus=lambda *a, **k: object(),
-                    QueueStatus=lambda *a: object(), send_status_message=AsyncMock(), monotonic=monotonic,
+                    QueueStatus=QueueStatus, send_status_message=AsyncMock(), monotonic=monotonic,
+                    current_task=asyncio.current_task, timeout=asyncio.timeout,
+                    TimeoutError=TimeoutError, CancelledError=asyncio.CancelledError,
+                    LOGGER=logging.getLogger("qbit-filter-test"),
+                    release_download_reservation=AsyncMock(),
                     Path=Path, suppress=suppress, Config=types.SimpleNamespace(BASE_URL="mock", TORRENT_TIMEOUT=120),
                     filter_qbit=tf.filter_qbit, check_blacklisted_keywords=AsyncMock(return_value=(False, None)),
                     stop_duplicate_check=AsyncMock(return_value=(None, None)), limit_checker=AsyncMock(return_value=None),
                     on_download_start=AsyncMock(), send_message=AsyncMock(), bt_selection_buttons=lambda *a: None,
                     qb_torrents={}, sleep=AsyncMock(), AQError=RuntimeError)
-                exec(compile(ast.Module(body=[fn], type_ignores=[]), str(p), "exec"), env)
+                exec(compile(ast.Module(body=nodes, type_ignores=[]), str(p), "exec"), env)
                 await env["_add_filtered_qb"](l, "/tmp/filter-test", None, None)
                 return q, l, calls, env
 
@@ -254,11 +274,12 @@ if __name__ == "__main__":
             self.assertEqual(calls[0], ("slot", None))
             self.assertEqual(calls[1][1]["stop_condition"], "MetadataReceived")
             self.assertEqual(calls[-1], ("start", [0, 1]))
+            self.assertEqual([c for c in calls if c[0] == "start"], [("start", [0, 1])])
             l.on_download_error.assert_not_awaited()
             q, l, calls, _ = await simulate(all_excluded=True)
             self.assertFalse(any(c[0] == "start" for c in calls))
             l.on_download_error.assert_awaited_once()
-            q.delete.assert_awaited_once()
+            q.delete.assert_awaited_once_with(["hash"], True)
             q, l, calls, env = await simulate(manual=True)
             self.assertFalse(any(c[0] == "start" for c in calls))
             env["send_message"].assert_awaited_once()

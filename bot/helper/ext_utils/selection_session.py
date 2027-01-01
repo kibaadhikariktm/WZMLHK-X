@@ -402,7 +402,8 @@ async def rename(task, session, rows, data, bulk=False):
     if not plan:
         return {'requested': 0, 'renamed': 0, 'warning': ''}, None
     # The path lookup is no longer needed while verifying the engine.
-    del add, paths
+    del add
+    paths.clear()
     # Precompute expected manifest in one pass for file-only batches.
     if plan[0][2]:
         old, new, _ = plan[0]

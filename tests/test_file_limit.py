@@ -320,8 +320,14 @@ if __name__ == "__main__":
         async def test_snapshot_persisted_and_never_resliced_on_restart(self):
             class PermanentError(Exception): pass
             async def save(status, **fields): status.job.update(fields)
+            # The optional manifest index is independent of the transfer plan.
+            # Exercise the actual index writer for both success and failure.
+            coll = NS(find_one=AsyncMock(return_value=None), update_one=AsyncMock())
+            db = NS(db=NS(auto_cycle_details={"123": coll}))
             metadata = code_from("bot/helper/auto_cycle/controller.py", "metadata", {
                 "__package__": "bot.helper.auto_cycle",
+                "database": db, "TgClient": NS(ID=123),
+                "LOGGER": logging.getLogger("cycle-file-limit-test"),
                 "Config": NS(TORRENT_TIMEOUT=120, TORRENT_LIMIT=1, DIRECT_LIMIT=0, LEECH_LIMIT=0),
                 "monotonic": monotonic, "check_cancel": AsyncMock(), "STOPPED": {"stoppedDL"},
                 "normalize_files": normalize_files, "sha256": sha256, "json": json, "GIB": GIB,
@@ -345,12 +351,24 @@ if __name__ == "__main__":
                 self.assertEqual(job["total_files"],2)
                 self.assertEqual(job["total_bytes"],200)
                 self.assertEqual(set(job["skipped"]),set(range(100))-{1,2})
+                key = f"{job['_id']}:{job['manifest']}"
+                coll.find_one.assert_awaited_once_with({"_id": key}, {"_id": 1})
+                self.assertEqual(coll.update_one.await_count, 2)
+                self.assertEqual(coll.update_one.await_args_list[0].args[1]["$setOnInsert"]["files"], files)
+                coll.update_one.assert_awaited_with({"_id": key},
+                    {"$setOnInsert": {"count": len(files)}}, upsert=True)
                 batch = plan_batch(files,set(job["skipped"]),10*GIB,2*GIB,1*GIB,1,piece)
                 self.assertEqual([x["index"] for x in batch],[1])
                 # JSON-equivalent MongoDB recovered state. Alter filters to prove persisted selection wins.
                 restored = dict(job)
                 restored["excluded"] = ["mp4"]
-                _, files, piece = await metadata(qb,NS(job=restored,validate_dump=lambda:None),Path(d))
+                # A failure to refresh the details index must not discard a
+                # valid persisted manifest or re-slice the original selection.
+                coll.find_one.side_effect = OSError("test database unavailable")
+                with self.assertLogs("cycle-file-limit-test", level="DEBUG") as logs:
+                    _, files, piece = await metadata(qb,NS(job=restored,validate_dump=lambda:None),Path(d))
+                self.assertIn("details index unavailable (OSError)", logs.output[0])
+                self.assertEqual(coll.update_one.await_count, 2)
                 batch = plan_batch(files,set(restored["skipped"])|{1},10*GIB,2*GIB,1*GIB,1,piece)
                 self.assertEqual([x["index"] for x in batch],[2])
                 self.assertEqual(restored["total_files"],2)
